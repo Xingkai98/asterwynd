@@ -256,6 +256,24 @@ Config precedence: explicit CLI arguments > process environment variables > `.en
 
 ---
 
+## Agentic Serving: Router Client Integration (Optional)
+
+When the OpenAI-compatible endpoint points at a multi-replica router (for example, the nanoserve
+router):
+
+- Set `OPENAI_BASE_URL=http://<router>:<port>/v1`; no business-code changes are needed.
+- Set `serving.emit_metadata_headers: true` in `asterwynd.yaml` (default false) to send the
+  canonical `x-asterwynd-*` headers and `x-request-id` from the A contract; when disabled, the
+  request body/headers stay byte-identical to the baseline.
+- An HTTP 200 in-band SSE error frame, or EOF before `[DONE]` without a `finish_reason`, raises
+  `LLMStreamError` instead of silently producing an empty/partial success.
+- Router-side behavior (session/prefix affinity, load fallback, health checks, SSE forwarding and
+  retries) lives in the nanoserve repository; see
+  [Agentic Serving Router](./docs/agentic-serving-router.md) for the client contract and
+  cross-repo table.
+
+---
+
 ## Project Structure
 
 ```text
@@ -468,6 +486,7 @@ The report gains a separate workflow orchestration section (redundancy / graph s
 | [Change Backlog](./docs/openspec-change-backlog.md) | Unimplemented OpenSpec changes and suggested order |
 | [Benchmark Plan](./docs/benchmark-plan.md) | Task set, runner, metrics, and result design |
 | [Agentic Serving](./docs/agentic-serving.md) | A/B/C/D contract, trace/replay, cache/scheduling/router, benchmarks, reproduction |
+| [Agentic Serving Router](./docs/agentic-serving-router.md) | Router client integration, canonical header contract, SSE error/truncation semantics |
 
 ## Tech Stack
 

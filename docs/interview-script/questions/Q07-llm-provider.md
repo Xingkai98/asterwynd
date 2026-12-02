@@ -59,3 +59,15 @@ AgentLoop._call_llm (loop.py:1026) → BaseLLM.chat/stream_chat
 - **成本与 trace 分离**：ledger 是财务记录（session/phase/tool 账单），trace 是过程记录（每步耗时/成败）；分开设计让成本可出账单、trace 可做时序分析，互不污染（#78）。
 - **错误在产生点打标**（#89）：数据源接入而非文本猜测——错误类型在工具层就知道（Bash 超时 = timeout、registry deny = permission_denied），打标后 trace/告警直接用，比 loop 事后猜 status 可靠。
 - **多 provider 可讲**：Anthropic + OpenAI 兼容（DeepSeek 走兼容路径），面试可讲"我处理过 provider 差异"。
+
+## 追问：多副本 router 与请求级 serving metadata
+
+当 OpenAI-compatible 端点指向多副本 router 时，可在 LLM Provider 抽象上继续讲：
+
+- **路由标签**：`x-asterwynd-session-id` 做 session 粘性；`x-asterwynd-prefix-group` 由
+  provider-neutral `StablePrefixPlan` 计算为 `sha256:<64 hex>`（Anthropic/OpenAI 同一函数，
+  不依赖 tokenizer），用于新 session 的 rendezvous。metadata 走 per-request ContextVar，
+  默认关闭，关闭时请求字节不变。
+- **SSE 失败语义**：HTTP 200 的体内仍可能失败；客户端对 in-band error frame 与 `[DONE]` 前
+  无 `finish_reason` 的 EOF 抛 `LLMStreamError`，不能把半截回复当成功。
+- 细节与跨仓库契约表见 [Agentic Serving Router](../../agentic-serving-router.md)。
