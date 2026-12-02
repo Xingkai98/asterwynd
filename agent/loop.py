@@ -64,18 +64,22 @@ from agent.subagent.context import (
 )
 from agent.request_trace import (
     RequestMetadata,
+    ServingSessionState,
     begin_serving_request,
     build_stable_prefix_plan,
     current_metadata_overrides,
     current_root_session_id,
+    current_serving_session_state,
     ensure_root_session_id,
     new_request_id,
     provider_name_for,
     reset_request_metadata,
     reset_request_trace,
     reset_root_session_id,
+    reset_serving_session_state,
     set_request_metadata,
     set_request_trace,
+    set_serving_session_state,
     trace_sink_active,
 )
 from agent.subagent.manager import SubAgentManager
@@ -167,6 +171,12 @@ def _llm_exception_error_type(exc: Exception) -> str:
     if isinstance(exc, (asyncio.TimeoutError, ConnectionError, TimeoutError)):
         return "network_timeout"
     return "model_error"
+
+
+#: Sentinel for "this run has not issued a serving request yet" so the first
+#: request never bumps the epoch, while a later null prefix group still counts
+#: as a change.
+_NO_SERVING_GROUP_YET = object()
 
 
 class AgentLoop:
@@ -268,6 +278,12 @@ class AgentLoop:
         self._execution_todos: list[PlanItem] = []
         self._todo_next_id = 1
         self._iteration = 0
+        # Serving cache state (change agentic-serving-cache): ``last_group`` is
+        # per-loop/per-run — never on the shared ServingSessionState — so
+        # sibling subagents with different prefix groups cannot bump the epoch.
+        self._serving_run_session_id: str | None = None
+        self._serving_last_group: object | str | None = _NO_SERVING_GROUP_YET
+        self._serving_pending_epoch_bump = False
         self._retry = RetryHook(max_retries=3, base_delay=1.0)
         self._user_system_prompt = ""
         if self.runtime_state.current_mode is AgentMode.PLAN:
@@ -688,6 +704,24 @@ class AgentLoop:
         # subagent loop inherits the parent's value and MUST NOT overwrite it
         # with its process-local ``subagent_id``.
         root_session_token = ensure_root_session_id(session_id)
+        # Serving session state (change agentic-serving-cache): only the
+        # root/session-owner loop installs it, and only when metadata headers
+        # are actually enabled. Subagents inherit the parent's state (or run
+        # with none) and never fabricate a session from their process-local
+        # subagent id.
+        self._serving_run_session_id = session_id
+        self._serving_last_group = _NO_SERVING_GROUP_YET
+        self._serving_pending_epoch_bump = False
+        serving_state_token = None
+        if (
+            session_id
+            and not self.artifact_scope_is_run
+            and current_serving_session_state() is None
+            and bool(getattr(self.llm, "emit_metadata_headers", False))
+        ):
+            serving_state_token = set_serving_session_state(
+                self._init_serving_session_state(session_id, resume_snapshot)
+            )
         try:
             return await self._run(
                 messages,
@@ -715,6 +749,15 @@ class AgentLoop:
                     self._save_session(messages, session_id, resolved_run_id, resume_snapshot)
                 except Exception:
                     logger.warning("Failed to save session", exc_info=True)
+            if serving_state_token is not None:
+                try:
+                    reset_serving_session_state(serving_state_token)
+                except ValueError:
+                    # Same cross-context teardown as the root session above.
+                    pass
+            self._serving_run_session_id = None
+            self._serving_last_group = _NO_SERVING_GROUP_YET
+            self._serving_pending_epoch_bump = False
             self._active_on_event = previous_on_event
             self._active_trace_recorder = previous_trace_recorder
             if sink_token is not None:
@@ -1192,6 +1235,10 @@ class AgentLoop:
             before_tokens = self.memory.count_tokens(messages)
             compacted = await self.memory.compact_if_needed(messages, iteration=self._iteration)
             if compacted:
+                # Serving epoch (root-only): compaction invalidates the stable
+                # prefix. The bump is applied + write-ahead at the next request,
+                # never by a subagent.
+                self._note_serving_compaction()
                 if on_event:
                     await on_event("memory_compaction", {
                         "total_messages": len(messages),
@@ -1459,11 +1506,25 @@ class AgentLoop:
             selector_stable_names=stable_names,
         )
         overrides = current_metadata_overrides()
+        state = current_serving_session_state()
+        # Serving identity comes from the inherited parent state. A root loop
+        # invoked directly (unit tests / embedding) may still use A's root
+        # session contextvar; a subagent loop must never fall back to its
+        # process-local subagent id.
+        session_id = state.session_id if state is not None else None
+        if session_id is None and not self.artifact_scope_is_run:
+            session_id = current_root_session_id()
+        metadata_emitted = emit_headers and bool(session_id)
+
+        epoch = overrides.prefix_epoch if overrides is not None else None
+        if state is not None:
+            epoch = self._serving_epoch_for_request(state, plan.prefix_group)
+
         metadata = RequestMetadata(
             request_id=new_request_id(),
-            session_id=current_root_session_id(),
+            session_id=session_id,
             prefix_group=plan.prefix_group,
-            prefix_epoch=overrides.prefix_epoch if overrides is not None else None,
+            prefix_epoch=epoch,
             workflow_id=current_workflow_id(),
             node_id=current_node_id(),
             priority=overrides.priority if overrides is not None else None,
@@ -1471,10 +1532,18 @@ class AgentLoop:
         )
         trace = None
         if trace_active:
+            # Trace identity split: with a serving state (metadata enabled)
+            # ``session_id`` is the run/session identity (root session, or the
+            # subagent id for a child) and ``serving_session_id`` carries the
+            # parent serving session. Without a state, keep A's stable
+            # root-session identity (null on benchmark paths).
+            trace_session_id = metadata.session_id
+            if state is not None and self._serving_run_session_id is not None:
+                trace_session_id = self._serving_run_session_id
             trace = begin_serving_request(
                 request_id=metadata.request_id,
                 run_id=self._serving_run_id(),
-                session_id=metadata.session_id,
+                session_id=trace_session_id,
                 iteration=self._iteration,
                 workflow_id=metadata.workflow_id,
                 node_id=metadata.node_id,
@@ -1485,8 +1554,79 @@ class AgentLoop:
                 prefix_epoch=metadata.prefix_epoch,
                 priority=metadata.priority,
                 deadline_ms=metadata.deadline_ms,
+                serving_session_id=session_id if metadata_emitted else None,
+                metadata_emitted=metadata_emitted,
             )
         return metadata, trace
+
+    def _init_serving_session_state(
+        self,
+        session_id: str,
+        resume_snapshot: SessionSnapshot | None,
+    ) -> ServingSessionState:
+        """Initialize the session epoch from durable state without regressing.
+
+        ``max(snapshot, sidecar, wall_clock_high_water)`` on resume; a fresh
+        session starts at 0 (any bump is write-ahead persisted before use).
+        """
+        snapshot_epoch = 0
+        if resume_snapshot is not None:
+            value = getattr(resume_snapshot, "serving_prefix_epoch", 0)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                snapshot_epoch = value
+        sidecar_epoch = 0
+        if self.session_store is not None:
+            try:
+                sidecar_epoch = self.session_store.load_serving_epoch(session_id) or 0
+            except Exception:  # noqa: BLE001 - corrupt sidecar must not break resume
+                sidecar_epoch = 0
+        epoch = max(snapshot_epoch, sidecar_epoch)
+        if resume_snapshot is not None:
+            epoch = max(epoch, int(time.time() * 1000))
+        return ServingSessionState(
+            session_id=session_id,
+            owner_session_id=session_id,
+            epoch=epoch,
+        )
+
+    def _serving_epoch_for_request(
+        self,
+        state: ServingSessionState,
+        prefix_group: str | None,
+    ) -> int:
+        """Return the epoch for this request, bumping only for the owner root.
+
+        Subagents return the inherited epoch unchanged even when their prefix
+        group changes (the new group is simply sent under the same epoch).
+        """
+        if not state.can_bump_epoch(self._serving_run_session_id):
+            return state.epoch
+
+        group_changed = (
+            self._serving_last_group is not _NO_SERVING_GROUP_YET
+            and prefix_group != self._serving_last_group
+        )
+        if self._serving_pending_epoch_bump or group_changed:
+            state.epoch += 1
+            self._serving_pending_epoch_bump = False
+            self._write_serving_epoch_ahead(state)
+        self._serving_last_group = prefix_group
+        return state.epoch
+
+    def _note_serving_compaction(self) -> None:
+        """Mark the owner root's stable prefix invalid; bump at next request."""
+        state = current_serving_session_state()
+        if state is None or not state.can_bump_epoch(self._serving_run_session_id):
+            return
+        self._serving_pending_epoch_bump = True
+
+    def _write_serving_epoch_ahead(self, state: ServingSessionState) -> None:
+        if self.session_store is None:
+            return
+        try:
+            self.session_store.save_serving_epoch(state.session_id, state.epoch)
+        except Exception:  # noqa: BLE001 - best effort; log, do not break the run
+            logger.warning("Failed to write serving epoch sidecar", exc_info=True)
 
     def _serving_run_id(self) -> str | None:
         recorder = self._active_trace_recorder
@@ -2015,6 +2155,23 @@ class AgentLoop:
             return
         now = datetime.now(timezone.utc).isoformat()
         created_at = resume_snapshot.created_at if resume_snapshot else now
+        # Only the session-owner root writes the serving epoch; if serving
+        # metadata is disabled for this run, preserve the durable value already
+        # loaded by the resume snapshot instead of zeroing it.
+        state = current_serving_session_state()
+        if state is not None and state.can_bump_epoch(session_id):
+            serving_prefix_epoch = state.epoch
+        else:
+            durable_epoch = (
+                getattr(resume_snapshot, "serving_prefix_epoch", 0)
+                if resume_snapshot
+                else 0
+            )
+            serving_prefix_epoch = (
+                durable_epoch
+                if isinstance(durable_epoch, int) and durable_epoch >= 0
+                else 0
+            )
         snapshot = SessionSnapshot(
             schema_version=CURRENT_SCHEMA_VERSION,
             session_id=session_id,
@@ -2029,6 +2186,7 @@ class AgentLoop:
             user_system_prompt=self._user_system_prompt,
             runtime_fingerprint=self._build_runtime_fingerprint(),
             kind=self.session_kind,
+            serving_prefix_epoch=serving_prefix_epoch,
         )
         self.session_store.save(snapshot)
 

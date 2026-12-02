@@ -12,6 +12,11 @@ from agent.run_config import AgentMode
 
 CURRENT_SCHEMA_VERSION = "1.0"
 
+#: Serving prefix epoch 的 write-ahead sidecar 文件名（change
+#: ``agentic-serving-cache``，Decision 6）。与 snapshot 分开原子写：epoch 递增后、
+#: 首次用新 epoch 发请求前先落盘，崩溃窗口最多丢失尚未发送的 epoch。
+SERVING_EPOCH_FILENAME = "serving_epoch.json"
+
 # ---------------------------------------------------------------------------
 # 会话 kind 与内部会话 id 前缀（change ``web-agent-group-chat``，Decision 8）
 # ---------------------------------------------------------------------------
@@ -87,6 +92,10 @@ class SessionSnapshot:
     # 会话种类（change ``web-agent-group-chat``，Decision 8）：``chat`` /
     # ``persona_chat`` / ``room_member``。旧快照没有该字段 → 默认 ``chat``。
     kind: str = KIND_CHAT
+    # Serving prefix epoch（change ``agentic-serving-cache``，Decision 6）：
+    # 仅 root/session-owner loop 写入；旧快照缺省 0，resume 时再与原子 sidecar、
+    # wall-clock 高水位取 max，避免回退。
+    serving_prefix_epoch: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -106,10 +115,14 @@ class SessionSnapshot:
             "next_steps": list(self.next_steps),
             "bus_summary": self.bus_summary,
             "kind": self.kind,
+            "serving_prefix_epoch": self.serving_prefix_epoch,
         }
 
     @classmethod
     def from_dict(cls, data: dict, messages: list[Message]) -> "SessionSnapshot":
+        stored_epoch = data.get("serving_prefix_epoch", 0)
+        if not isinstance(stored_epoch, int) or isinstance(stored_epoch, bool) or stored_epoch < 0:
+            stored_epoch = 0
         return cls(
             schema_version=data.get("schema_version", "1.0"),
             session_id=data.get("session_id", ""),
@@ -128,6 +141,7 @@ class SessionSnapshot:
             next_steps=list(data.get("next_steps", [])),
             bus_summary=data.get("bus_summary", ""),
             kind=data.get("kind", KIND_CHAT),
+            serving_prefix_epoch=stored_epoch,
         )
 
 
@@ -195,6 +209,49 @@ class SessionStore:
 
         messages = [Message.from_dict(m) for m in messages_data]
         return SessionSnapshot.from_dict(snapshot_data, messages)
+
+    def save_serving_epoch(self, session_id: str, epoch: int) -> None:
+        """Write-ahead the serving prefix epoch atomically.
+
+        Root/session-owner loops call this **after** incrementing the epoch and
+        **before** the first request using it, so "the engine has seen epoch N"
+        implies "epoch N is durable". Only the atomic ``os.replace`` makes the
+        new value visible; a crash mid-write leaves the previous sidecar.
+        """
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            raise ValueError(f"Invalid serving epoch: {epoch!r}")
+        session_dir = self._validate_session_id(session_id, self._root)
+        os.makedirs(session_dir, exist_ok=True)
+        final_path = os.path.join(session_dir, SERVING_EPOCH_FILENAME)
+        tmp_path = final_path + ".tmp"
+        payload = {
+            "schema_version": "1",
+            "session_id": session_id,
+            "serving_prefix_epoch": epoch,
+            "updated_at": _now_iso(),
+        }
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_path, final_path)
+
+    def load_serving_epoch(self, session_id: str) -> int | None:
+        """Read the write-ahead epoch sidecar; missing/corrupt returns ``None``."""
+        try:
+            session_dir = self._validate_session_id(session_id, self._root)
+        except ValueError:
+            return None
+        path = os.path.join(session_dir, SERVING_EPOCH_FILENAME)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            return None
+        epoch = data.get("serving_prefix_epoch") if isinstance(data, dict) else None
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            return None
+        return epoch
 
     def list_sessions(self) -> list[dict]:
         """列出会话元数据。
