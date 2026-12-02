@@ -512,6 +512,15 @@ def export_workloads_from_trace(
             tool_args_bytes = record.get("tool_args_bytes")
             if isinstance(tool_args_bytes, int) and tool_args_bytes:
                 request_metadata["tool_args_bytes"] = tool_args_bytes
+            # Attribution only: the source trace's run identity stays in
+            # ``metadata`` and never becomes a replay header (the replay
+            # serving session is the separate ``session_id`` field above).
+            trace_session_id = record.get("session_id")
+            if isinstance(trace_session_id, str) and trace_session_id:
+                request_metadata["trace_session_id"] = trace_session_id
+            trace_run_id = record.get("run_id")
+            if isinstance(trace_run_id, str) and trace_run_id:
+                request_metadata["trace_run_id"] = trace_run_id
             started = record.get("started_at_ms")
             arrival_ms = (
                 started - part_first
@@ -530,19 +539,30 @@ def export_workloads_from_trace(
             if output_tokens is not None:
                 # Deterministic sampling identity; the driver sends it as-is.
                 request["seed"] = 0
-            if record.get("session_id") is not None:
-                request["session_id"] = record["session_id"]
+            # Serving identity is replayable only when the live request
+            # actually emitted it. Old traces without ``metadata_emitted`` are
+            # treated as false (safe boundary): never fall back to the trace
+            # ``session_id`` (run identity) or a subagent id, or replay would
+            # send headers the live run never sent and fabricate pin groups.
+            metadata_emitted = record.get("metadata_emitted") is True
+            serving_session_id = record.get("serving_session_id")
+            if (
+                metadata_emitted
+                and isinstance(serving_session_id, str)
+                and serving_session_id
+            ):
+                request["session_id"] = serving_session_id
             if record.get("workflow_id") is not None:
                 request["workflow_id"] = record["workflow_id"]
             if record.get("node_id") is not None:
                 request["node_id"] = record["node_id"]
             if record.get("prefix_group") is not None:
                 request["prefix_group"] = record["prefix_group"]
-            if record.get("prefix_epoch") is not None:
+            if metadata_emitted and record.get("prefix_epoch") is not None:
                 request["prefix_epoch"] = record["prefix_epoch"]
-            if record.get("priority") is not None:
+            if metadata_emitted and record.get("priority") is not None:
                 request["priority"] = record["priority"]
-            if record.get("deadline_ms") is not None:
+            if metadata_emitted and record.get("deadline_ms") is not None:
                 request["deadline_ms"] = record["deadline_ms"]
             if request_metadata:
                 request["metadata"] = request_metadata

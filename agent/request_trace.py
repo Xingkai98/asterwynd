@@ -170,6 +170,25 @@ class MetadataOverrides:
     deadline_ms: int | None = None
 
 
+@dataclass
+class ServingSessionState:
+    """Serving session identity shared by a root run and its subagents.
+
+    ``last_group`` deliberately lives outside this object: it is per AgentLoop
+    (per run/task) state, so sibling subagents alternating different prefix
+    groups cannot make the session epoch grow. Only the root loop whose run
+    session id equals ``owner_session_id`` may bump ``epoch``.
+    """
+
+    session_id: str
+    owner_session_id: str
+    epoch: int = 0
+
+    def can_bump_epoch(self, run_session_id: str | None) -> bool:
+        """True only for the session-owner root loop (never a subagent)."""
+        return run_session_id is not None and run_session_id == self.owner_session_id
+
+
 # ── contextvars ──────────────────────────────────────────────────────
 
 _UNSET = object()
@@ -184,6 +203,9 @@ _request_metadata: ContextVar[RequestMetadata | None] = ContextVar(
 )
 _request_trace: ContextVar["ServingRequestTrace | None"] = ContextVar(
     "asterwynd_request_trace", default=None
+)
+_serving_session_state: ContextVar[ServingSessionState | None] = ContextVar(
+    "asterwynd_serving_session_state", default=None
 )
 
 
@@ -201,6 +223,18 @@ def ensure_root_session_id(session_id: str | None) -> Any | None:
 
 def reset_root_session_id(token: Any) -> None:
     _root_session_id.reset(token)
+
+
+def current_serving_session_state() -> ServingSessionState | None:
+    return _serving_session_state.get()
+
+
+def set_serving_session_state(state: ServingSessionState | None) -> Any:
+    return _serving_session_state.set(state)
+
+
+def reset_serving_session_state(token: Any) -> None:
+    _serving_session_state.reset(token)
 
 
 def current_metadata_overrides() -> MetadataOverrides | None:
@@ -346,19 +380,16 @@ class StablePrefixPlan:
         }
 
 
-def build_stable_prefix_plan(
-    messages: list[Any],
-    tools: list[dict] | None,
-    model: str | None,
-    *,
-    selector_stable_names: set[str] | None,
-) -> StablePrefixPlan:
-    """Compute the stable prefix key from the actual outbound payload.
+def collect_stable_system_blocks(messages: list[Any]) -> list[dict]:
+    """Collect the leading system prefix blocks used by ``prefix_group``.
 
-    ``selector_stable_names`` is ``None`` when the tool selector is disabled
-    (all outbound tools are stable). When the selector is enabled it is the
-    selector's stable tool-name set; only the leading contiguous run of
-    outbound tools in that set is treated as stable.
+    This scan is deliberately **independent of ``CachePlan``**: the Anthropic
+    plan's ``stable_system_block_count`` is a ``cache_control`` breakpoint
+    position (0 when the tool selector is on, i.e. tool-only breakpoints) and
+    says nothing about which system blocks actually belong to the stable
+    outbound prefix. string system messages and ``TextBlock(cache=True)`` are
+    included; non-text structured blocks contribute a canonical digest so that
+    different images/attachments do not collide.
     """
     system_blocks: list[dict] = []
     for message in messages:
@@ -382,6 +413,24 @@ def build_stable_prefix_plan(
                         "digest": _block_digest(block),
                     }
                 )
+    return system_blocks
+
+
+def build_stable_prefix_plan(
+    messages: list[Any],
+    tools: list[dict] | None,
+    model: str | None,
+    *,
+    selector_stable_names: set[str] | None,
+) -> StablePrefixPlan:
+    """Compute the stable prefix key from the actual outbound payload.
+
+    ``selector_stable_names`` is ``None`` when the tool selector is disabled
+    (all outbound tools are stable). When the selector is enabled it is the
+    selector's stable tool-name set; only the leading contiguous run of
+    outbound tools in that set is treated as stable.
+    """
+    system_blocks = collect_stable_system_blocks(messages)
 
     tool_entries: list[dict] = []
     selector_enabled = selector_stable_names is not None
@@ -732,6 +781,8 @@ class ServingRequestTrace:
         prefix_epoch: int | None,
         priority: int | None,
         deadline_ms: int | None,
+        serving_session_id: str | None = None,
+        metadata_emitted: bool = False,
         clock: Any = time.perf_counter,
         wall_clock: Any = time.time,
     ) -> None:
@@ -739,6 +790,8 @@ class ServingRequestTrace:
         self.request_id = request_id
         self.run_id = run_id
         self.session_id = session_id
+        self.serving_session_id = serving_session_id
+        self.metadata_emitted = metadata_emitted
         self.iteration = iteration
         self.workflow_id = workflow_id
         self.node_id = node_id
@@ -903,6 +956,8 @@ class ServingRequestTrace:
             "request_id": self.request_id,
             "run_id": self.run_id,
             "session_id": self.session_id,
+            "serving_session_id": self.serving_session_id,
+            "metadata_emitted": self.metadata_emitted,
             "iteration": self.iteration,
             "workflow_id": self.workflow_id,
             "node_id": self.node_id,
@@ -958,6 +1013,8 @@ def begin_serving_request(
     prefix_epoch: int | None,
     priority: int | None,
     deadline_ms: int | None,
+    serving_session_id: str | None = None,
+    metadata_emitted: bool = False,
 ) -> ServingRequestTrace | None:
     """Create a trace handle when a sink is installed; otherwise ``None``."""
     sink = current_trace_sink()
@@ -978,4 +1035,6 @@ def begin_serving_request(
         prefix_epoch=prefix_epoch,
         priority=priority,
         deadline_ms=deadline_ms,
+        serving_session_id=serving_session_id,
+        metadata_emitted=metadata_emitted,
     )

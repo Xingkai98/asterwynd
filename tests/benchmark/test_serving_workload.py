@@ -198,7 +198,10 @@ def _synthetic_trace(path: Path, count: int = 200) -> None:
             {
                 "schema": "serving-trace/1",
                 "request_id": f"req-{i:03d}",
-                "session_id": f"s{i % 4}",
+                # Run identity vs. actually-emitted serving session.
+                "session_id": f"run-{i % 4}",
+                "serving_session_id": f"s{i % 4}",
+                "metadata_emitted": True,
                 "workflow_id": None,
                 "node_id": None,
                 "prefix_group": "sha256:" + f"{i:064x}"[-64:],
@@ -290,3 +293,125 @@ def test_export_preserves_null_sentinels(tmp_path):
     assert priorities == {None}
     assert None in epochs
     assert 0 in epochs
+
+
+# ── B: replay only actually-emitted serving identity ────────────────
+
+
+def _write_trace_records(path: Path, records: list[dict]) -> None:
+    payload = []
+    for index, record in enumerate(records):
+        base = {
+            "schema": "serving-trace/1",
+            "request_id": f"req-{index}",
+            "started_at_ms": 1000 + index,
+            "prompt_tokens": 10,
+            "output_tokens": 2,
+        }
+        base.update(record)
+        payload.append(base)
+    path.write_text(
+        "\n".join(json.dumps(item) for item in payload) + "\n", encoding="utf-8"
+    )
+
+
+def test_export_uses_serving_session_only_when_metadata_emitted(tmp_path):
+    trace = tmp_path / "t.jsonl"
+    _write_trace_records(
+        trace,
+        [
+            {
+                "session_id": "run-7",
+                "serving_session_id": "S",
+                "metadata_emitted": True,
+                "prefix_group": "sha256:" + "a" * 64,
+                "prefix_epoch": 4,
+                "priority": 0,
+                "workflow_id": "wf",
+                "node_id": "nd",
+            }
+        ],
+    )
+    manifest = export_workloads_from_trace(trace, tmp_path / "out", name="emitted")
+    workload = load_serving_workload(tmp_path / "out" / manifest["parts"][0]["file"])
+    request = workload.requests[0]
+    assert request.session_id == "S"  # not the trace run identity
+    assert request.prefix_epoch == 4
+    assert request.priority == 0
+    assert request.prefix_group == "sha256:" + "a" * 64
+    assert request.workflow_id == "wf"
+    assert request.node_id == "nd"
+    # Attribution only, not a replay header.
+    assert request.metadata["trace_session_id"] == "run-7"
+
+
+def test_export_old_trace_without_metadata_emitted_omits_serving_identity(tmp_path):
+    trace = tmp_path / "t.jsonl"
+    _write_trace_records(
+        trace,
+        [
+            {
+                # Old serving-trace/1 records have no metadata_emitted field.
+                "session_id": "run-7",
+                "serving_session_id": "S",
+                "prefix_group": "sha256:" + "b" * 64,
+                "prefix_epoch": 4,
+                "priority": 2,
+                "workflow_id": "wf",
+                "node_id": "nd",
+            }
+        ],
+    )
+    manifest = export_workloads_from_trace(trace, tmp_path / "out", name="old")
+    workload = load_serving_workload(tmp_path / "out" / manifest["parts"][0]["file"])
+    request = workload.requests[0]
+    assert request.session_id is None  # no fallback to run-7 / subagent id
+    assert request.prefix_epoch is None
+    assert request.priority is None
+    # Non-identity routing fields still flow through.
+    assert request.prefix_group == "sha256:" + "b" * 64
+    assert request.workflow_id == "wf"
+    assert request.node_id == "nd"
+    assert request.metadata["trace_session_id"] == "run-7"  # attribution only
+
+
+def test_export_four_siblings_without_serving_state_are_not_split(tmp_path):
+    trace = tmp_path / "t.jsonl"
+    _write_trace_records(
+        trace,
+        [
+            {
+                "session_id": f"run-{i}",
+                "serving_session_id": None,
+                "metadata_emitted": False,
+                "prefix_group": "sha256:" + f"{i:064x}",
+                "prefix_epoch": None,
+            }
+            for i in range(4)
+        ],
+    )
+    manifest = export_workloads_from_trace(trace, tmp_path / "out", name="siblings")
+    workload = load_serving_workload(tmp_path / "out" / manifest["parts"][0]["file"])
+    assert len(workload.requests) == 4
+    assert {request.session_id for request in workload.requests} == {None}
+    assert {request.prefix_epoch for request in workload.requests} == {None}
+
+
+def test_export_four_siblings_share_the_parent_serving_session(tmp_path):
+    trace = tmp_path / "t.jsonl"
+    _write_trace_records(
+        trace,
+        [
+            {
+                "session_id": f"run-{i}",
+                "serving_session_id": "S",
+                "metadata_emitted": True,
+                "prefix_group": "sha256:" + "c" * 64,
+                "prefix_epoch": 0,
+            }
+            for i in range(4)
+        ],
+    )
+    manifest = export_workloads_from_trace(trace, tmp_path / "out", name="shared")
+    workload = load_serving_workload(tmp_path / "out" / manifest["parts"][0]["file"])
+    assert {request.session_id for request in workload.requests} == {"S"}
