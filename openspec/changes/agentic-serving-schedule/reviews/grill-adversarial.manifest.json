@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "agentic-serving-schedule",
+  "stage": "grill-adversarial",
+  "reviewer_run_id": "grill-adversarial-agentic-serving-schedule-2026-12-03",
+  "author_run_id": "plan-agentic-serving-schedule-2026-12-03",
+  "base_sha": "43c4b9bd1fb27e3136de49f99574a061f6025896",
+  "head_sha": "94fa8085dcd67926cb1e4c0d440b07d18039e538",
+  "tasks_hash": "dc53bcd934aedbcee1c56896c095c9778ce77ba2680113d23038eb64dc7d71ee",
+  "spec_hash": "413352af3b41db15a85e0a870ee11d57cbf99ca73aed7608edce684fd537ab91",
+  "diff_hash": "e607ba9380c400da9cb22756bcc566f09be998bc5c7128cada7b41132fc725cd",
+  "report_hash": "03fc598f7a9a1cac0939b0d0200dda25b73016cd2c54f7da0094c43f6c207cb6",
+  "report_path": "reviews/grill-adversarial.md"
+}

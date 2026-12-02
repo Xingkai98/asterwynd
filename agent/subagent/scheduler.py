@@ -44,6 +44,11 @@ from agent.subagent.aggregation import (
     _distances_from_leaf,
 )
 from agent.context.summarizer import LLMSummarizer, Summarizer
+from agent.request_trace import (
+    current_metadata_overrides,
+    reset_metadata_overrides,
+    set_metadata_overrides,
+)
 from agent.subagent.bus import MessageBus
 from agent.subagent.context import (
     reset_bus,
@@ -56,6 +61,10 @@ from agent.subagent.context import (
     set_mode_ceiling,
     set_node_id,
     set_workflow_id,
+)
+from agent.subagent.serving import (
+    overrides_for_node,
+    serving_plan,
 )
 from agent.subagent.workflow import (
     REDUCERS,
@@ -574,6 +583,12 @@ class WorkflowScheduler:
         self._started_at = 0.0
         self._finished_at: float | None = None
         self._status = "declared"
+        #: serving 元数据派生（change ``agentic-serving-schedule``）：workflow 启动
+        #: 的 monotonic 时刻与绝对 deadline；priority 按节点结构懒计算并缓存。
+        #: 默认 ``None``/关闭时 ``_launch_run`` 不写 A 的 ContextVar。
+        self._serving_started_monotonic: float | None = None
+        self._serving_deadline_at: float | None = None
+        self._serving_priorities: dict[str, int] | None = None
         #: False 之后调度器不再接受新的派发/复位（取消或图级超限后）
         self._accepting = True
         #: 节点任务里抛出的图级闸门异常，由主循环冒泡成 envelope 诊断
@@ -641,6 +656,8 @@ class WorkflowScheduler:
         """Attach the parsed spec before ``StartWorkflow`` drives the graph (D1)."""
         self._spec = value
         self._plan = self._build_plan(value)
+        # 图结构变了，serving 结构优先级缓存必须重算（与 ``_expand_plan`` 同口径）。
+        self._serving_priorities = None
         self._states = {node.id: NodeState(node=node) for node in self._plan.nodes}
         self._expanded_nodes = len(self._plan.nodes)
         self._projected_expanded_nodes = len(self._plan.nodes)
@@ -657,6 +674,42 @@ class WorkflowScheduler:
     def _aggregation_config(self) -> Any:
         limits = getattr(getattr(self.manager.config, "subagents", None), "workflow", None)
         return getattr(limits, "aggregation", None)
+
+    def _serving_config(self) -> Any:
+        """``subagents.workflow.serving``（缺配置时 ``None`` = 默认关闭）。"""
+        config = getattr(self.manager, "config", None)
+        subagents = getattr(config, "subagents", None) if config is not None else None
+        workflow = getattr(subagents, "workflow", None)
+        return getattr(workflow, "serving", None)
+
+    def _serving_deadline_from(self, started_monotonic: float) -> float | None:
+        """workflow 启动 + 配置 deadline，得到绝对 monotonic deadline。"""
+        serving = self._serving_config()
+        if serving is None or not getattr(serving, "enabled", False):
+            return None
+        deadline_s = getattr(serving, "workflow_deadline_s", None)
+        if deadline_s is None:
+            return None
+        return started_monotonic + float(deadline_s)
+
+    def _serving_priority_for(self, node_id: str) -> int:
+        """按 ``ExecutionPlan`` 数据边结构 proxy 派生节点 priority（0–9）。"""
+        serving = self._serving_config()
+        plan = self._plan
+        if serving is None or plan is None:
+            return 0
+        if self._serving_priorities is None:
+            self._serving_priorities = {
+                node: entry.priority
+                for node, entry in serving_plan(
+                    plan,
+                    base_priority=int(getattr(serving, "base_priority", 0)),
+                    critical_bonus=int(getattr(serving, "critical_bonus", 3)),
+                    depth_cap=int(getattr(serving, "depth_cap", 6)),
+                ).items()
+            }
+        fallback = max(0, min(9, int(getattr(serving, "base_priority", 0))))
+        return self._serving_priorities.get(node_id, fallback)
 
     def _aggregation_max_fan_in(self) -> int:
         aggregation = self._aggregation_config()
@@ -819,6 +872,13 @@ class WorkflowScheduler:
         self._charged_expansions = {}
         self._status = "running"
         self._started_at = time.time()
+        # serving 时钟：workflow 级 deadline 必须用 monotonic 起点（与 A 的
+        # deadline_ms TTL 同一时基），不得复用 wall clock 的 ``_started_at``。
+        self._serving_started_monotonic = time.monotonic()
+        self._serving_deadline_at = self._serving_deadline_from(
+            self._serving_started_monotonic
+        )
+        self._serving_priorities = None
         self._cost_before = self._ledger_total()
         # 四维度预算账本（D1）：一个 workflow run 一份，挂钟从创建起算（Q6）。
         self._budget = WorkflowBudget(_budget_config(self.manager.config))
@@ -2104,6 +2164,10 @@ class WorkflowScheduler:
         if plan is None:
             return
         expanded = plan.with_expansion(node_id, count)
+        # serving 结构优先级来自 ``ExecutionPlan`` 的数据边：foreach 展开会插入
+        # auto aggregate 层并改变下游深度，声明期算出的缓存必须整体失效重算
+        # （否则新节点回退到 base、旧节点保留陈旧 priority）。两条替换路径共用。
+        self._serving_priorities = None
         new_ids = [
             node_id for node_id in expanded.inserted_nodes if node_id not in plan.inserted_nodes
         ]
@@ -2257,6 +2321,20 @@ class WorkflowScheduler:
         # 普通协程），故带 ``finally reset`` 是安全的；执行点 ``_execute_run_in_context``
         # 则**不能** reset（跨 context teardown 会抛 ``ValueError``）。
         token_ceiling = set_mode_ceiling(manager.effective_mode(node.mode))
+        # serving metadata 与既有身份 contextvar 同点 set：C 只把 workflow 派生值
+        # 填入 A 的 run-scoped ``MetadataOverrides``，header 发射仍由 A 顶层
+        # ``serving.emit_metadata_headers`` 唯一门控（本 change 不新增传输路径）。
+        # 必须在 ``run_subagent`` 之前 set —— manager 在入队时 ``copy_context()``。
+        token_serving = None
+        serving = self._serving_config()
+        if serving is not None and getattr(serving, "enabled", False):
+            token_serving = set_metadata_overrides(
+                overrides_for_node(
+                    self._serving_priority_for(node.id),
+                    deadline_at=self._serving_deadline_at,
+                    existing_overrides=current_metadata_overrides(),
+                )
+            )
         try:
             subagent_id = reuse_state.subagent_id if reuse_state and reuse_state.subagent_id else None
             if subagent_id is None:
@@ -2279,6 +2357,8 @@ class WorkflowScheduler:
                 edge=self._edge_for(node.id),
             )
         finally:
+            if token_serving is not None:
+                reset_metadata_overrides(token_serving)
             reset_mode_ceiling(token_ceiling)
             reset_bus(token_bus)
             reset_graph_distance(token_distance)

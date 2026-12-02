@@ -738,3 +738,38 @@ Recommended development rhythm:
 
 This avoids building unmeasured features and avoids a benchmark harness that has
 no capable agent to evaluate.
+
+## 17. Agentic Serving 调度基准（C，跨仓）
+
+C（workflow-aware priority/deadline 调度）的引擎实现与 benchmark 位于 nanoserve 仓的 `agentic-serving-engine/2026-12-03` 分支：`6f869da`（F1 接收/调度缺陷修复 + 3.7/3.8/3.10/2.1 等缺失回归）、`914c9ec`（调度/缓存 benchmark 与文档；引擎全量 127 passed、ruff clean）。asterwynd 侧只负责 workflow 派生 metadata 与 A 门控，不复制调度器或 benchmark。
+
+### 17.1 产物与复现
+
+- 脚本：nanoserve `scripts/bench_scheduling.py`
+- 产物：nanoserve `benchmarks/results/scheduling.json` / `scheduling.md`
+- 复现命令：
+
+  ```bash
+  python3 scripts/bench_scheduling.py --repeats 3 --threads 2 --requests 12 \
+    --deadline-ms 3000 --max-tokens 3 --max-num-seqs 4 \
+    --max-num-batched-tokens 128 --starvation-bound-s 2.0 --seed 400
+  ```
+
+workload 为 closed-loop 12 请求（每 3 个 1 个 `priority=9` + `deadline_ms=3000`，其余 priority=0 无 deadline），prompt 64/96 tokens、output 3 tokens；引擎配置 `max_num_seqs=4`、`max_num_batched_tokens=128`、`block_size=16`、`num_blocks=256`、prefix cache off、`starvation_bound_s=2.0`。
+
+### 17.2 结果（3 次重复取中位）
+
+| policy | TTFT p50/p99 (ms) | 高优先级 TTFT p50/p99 | 低优先级 TTFT p50/p99 | client deadline met/miss | starvation guard | preemptions | queue_full |
+|---|---|---|---|---|---|---|---|
+| fcfs | 1737.39 / 3082.08 | 1737.39 / 2598.92 | 2081.73 / 3082.08 | 4/4 每次 | 0 | 0 | 0 |
+| priority_deadline | 1311.17 / 2443.27 | 369.66 / 445.93 | 1539.91 / 2443.27 | 4/4 每次 | 1（一次重复） | 0 | 0 |
+
+解读：高优先级 TTFT 的明显下降来自排序准入；本样本中低优先级 p50/p99 也下降（3 次中的 1 次触发 starvation guard，且 loadavg 11.85 下方差大），因此**不能**据此样本声称低优先级公平性代价或收益。该表只支持机制方向（高优先级请求在 priority_deadline 下更早获得首 token），不支持吞吐/公平性结论。
+
+### 17.3 口径与边界
+
+- **CPU-only、tiny 随机初始化模型**（torch 2.15.0+cpu、threads=2），不代表 GPU/生产调度器；生成时 loadavg(1m)=11.85，绝对毫秒受后台负载影响，仅以高/低优先级差与 3 次中位判断机制方向。
+- 样本 **n=12**，p99 接近最大值、方差高，只作参考；client TTFT 是 SLO 口径，引擎 deadline 计数仅作诊断（fcfs 不观测）。
+- v1 **不主动抢占** running decode/prefill 为高优先级 waiting 释放容量：`max_num_seqs`/KV 被低优先级占满时高优先级仍会等待；本 workload 未构造该饱和边界。
+- 流式 in-band `queue_full` 由引擎单测覆盖；本 workload 未触发 queue_full。
+- asterwynd 侧配置（`subagents.workflow.serving.*`，默认关闭）只派生 per-request priority/deadline 并填入 A 的 `MetadataOverrides`；header 发射仍由 A 的 `serving.emit_metadata_headers` 唯一门控。

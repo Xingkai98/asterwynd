@@ -67,6 +67,12 @@ messages -> LLM -> tool_calls -> execute tools -> append results -> repeat
 
 **成本归因**：`CostLedger` 在既有 `by_session`/`by_phase`/`by_tool` 三维之外，增 workflow 四维归因 `by_workflow`/`by_node`/`by_depth`/`by_edge`——每个 LLM 调用携带其 workflow_id / node_id / depth / edge 归因键，可回答「哪个节点最贵、哪层重复 token 最多、动态 vs 固定 pattern 差多少」。
 
+### Workflow-aware serving metadata（C）
+
+`agent/subagent/serving.py` 从 `ExecutionPlan` 的**数据边**计算 hop-count 结构 proxy：`upstream_depth`（无数据入边节点为根，route 目标节点是新子图根）、`downstream_hops`（到数据 sink 的最长跳数，route 控制边不计入）、`slack_proxy = critical_len - upstream_depth - downstream_hops`。配置 `subagents.workflow.serving.*`（默认关闭）据此派生节点请求的 priority（`base + critical_bonus + min(depth, cap)`，钳到 0–9）与 workflow 级 deadline。
+
+`WorkflowScheduler._launch_run` 在既有 workflow/node 身份 ContextVar 旁把派生值安装到 A 的 run-scoped `MetadataOverrides`，并由 `_enqueue_run` 的 `copy_context()` 传给子 agent run（foreach 展开改变 `ExecutionPlan` 后会使优先级缓存失效重算）。header 的**唯一传输门控**是 A 的 `serving.emit_metadata_headers`（默认 false）；C 不新增第二条 header 路径，也不把 metadata 存在共享 LLM 对象上。deadline 用 monotonic 剩余时间在每次请求读取时重算，耗尽发 1 ms 近似（wire 上 0 表示无 deadline）。引擎侧 FIFO vs `priority_deadline` 的小规模结果、复现命令与 CPU-only/tiny/容量饱和边界见 `docs/benchmark-plan.md` §17。
+
 ### 运行态可视化
 
 Web 端提供 workflow 运行态 DAG 实时图（`web/static/workflow_graph.js`）：scheduler 通过独立 `workflow_graph_snapshot()` 输出完整 nodes + edges + 每节点/每边 status（**不动**父 Agent 数据契约），经 session 级事件通道推送到 WebSocket；节点八档状态、边六档状态高亮，route 控制边单列，>720 桌面横向 DAG / <720 手机纵向 DAG，复用既有断点做 pinch 缩放 + pan 平移。
