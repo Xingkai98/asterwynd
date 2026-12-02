@@ -176,7 +176,9 @@ async def test_benchmark_run_aggregates_truncation(repo, tmp_path, monkeypatch):
     metadata = await runner.run_all(tmp_path / "tasks", run_id="run-1")
     assert metadata.serving_trace_truncated is True
     assert metadata.serving_trace_truncated_tasks == ["task-1"]
-    run_json = json.loads((tmp_path / "runs" / "run-1" / "run.json").read_text(encoding="utf-8"))
+    run_json = json.loads(
+        (tmp_path / "runs" / "run-1" / "run.json").read_text(encoding="utf-8")
+    )
     assert run_json["serving_trace_truncated"] is True
     assert run_json["serving_trace_truncated_tasks"] == ["task-1"]
     summary = (tmp_path / "runs" / "run-1" / "summary.md").read_text(encoding="utf-8")

@@ -256,6 +256,20 @@ ASTERWYND_DEBUG=enabled uv run asterwynd web --port 8000  # 开启 Debug 视图
 
 ---
 
+## Agentic Serving：router 客户端接入（可选）
+
+当 OpenAI-compatible 端点指向多副本 router（例如 nanoserve router）时：
+
+- 设置 `OPENAI_BASE_URL=http://<router>:<port>/v1`，业务代码无需改动。
+- 在 `asterwynd.yaml` 设置 `serving.emit_metadata_headers: true`（默认 false）后，请求会携带
+  A 契约的 canonical `x-asterwynd-*` 与 `x-request-id`；关闭时请求 body/headers 与改动前一致。
+- 流式响应中 HTTP 200 的 in-band error frame、或 `[DONE]` 前 EOF 且无 `finish_reason`，会抛
+  `LLMStreamError`，不再静默成空/半截回复。
+- router 侧能力（session/prefix 亲和、负载兜底、健康检查、SSE 转发与重试）在 nanoserve 仓库；
+  客户端契约与跨仓库表见 [Agentic Serving Router](./docs/agentic-serving-router.md)。
+
+---
+
 ## 项目结构
 
 ```text
@@ -468,6 +482,7 @@ uv run asterwynd benchmark benchmarks/tasks \
 | [开发队列](./docs/openspec-change-backlog.md) | 未实现 OpenSpec change 与建议顺序 |
 | [Benchmark 方案](./docs/benchmark-plan.md) | 任务集、runner、评测指标与结果设计 |
 | [Agentic Serving](./docs/agentic-serving.md) | A/B/C/D 契约、trace/replay、cache/调度/router、基准与复现 |
+| [Agentic Serving Router](./docs/agentic-serving-router.md) | router 客户端接入、canonical header 契约、SSE 错误/截断语义 |
 
 ## 技术栈
 

@@ -3,7 +3,21 @@ import json as _json
 import logging
 from typing import Optional, TYPE_CHECKING
 
-from agent.llm import BaseLLM, LLMResponse, LLMStreamEvent, ToolCallDelta, Usage, raise_for_status_with_body, supports_vision, vision_mode, _messages_have_images, _is_400_error, sanitize_payload_for_logging
+from agent.llm import (
+    BaseLLM,
+    LLMResponse,
+    LLMStreamError,
+    LLMStreamEvent,
+    SSE_STREAM_END,
+    ToolCallDelta,
+    Usage,
+    raise_for_status_with_body,
+    supports_vision,
+    vision_mode,
+    _messages_have_images,
+    _is_400_error,
+    sanitize_payload_for_logging,
+)
 from agent.message import Message, ReasoningBlock, TextBlock, ImageBlock, ContentBlock, extract_text
 from agent.request_trace import (
     _safe,
@@ -236,6 +250,7 @@ class OpenAILLM(BaseLLM):
         tool_buffers: dict[int, dict[str, str]] = {}
         stop_reason = None
         usage = None
+        saw_done = False
         trace = current_request_trace()
         if trace is not None:
             _safe(trace.attempt_started)
@@ -245,9 +260,13 @@ class OpenAILLM(BaseLLM):
             payload,
             headers=self._request_headers(),
         ):
+            if data is SSE_STREAM_END:
+                # Explicit sentinel: the provider finished the stream normally.
+                saw_done = True
+                continue
+            chunk_info = classify_sse_chunk(data)
             if trace is not None:
                 _safe(trace.record_chunk)
-                chunk_info = classify_sse_chunk(data)
                 if chunk_info.is_error:
                     _safe(
                         trace.record_sse_error,
@@ -266,6 +285,13 @@ class OpenAILLM(BaseLLM):
                 if chunk_info.finish_reason:
                     _safe(trace.record_finish_reason, chunk_info.finish_reason)
             choices = data.get("choices") or []
+            if chunk_info.is_error and not choices:
+                # HTTP 200 + in-band error frame: a failure, never a silent
+                # empty "success" (agentic-serving-route F4 / SSE error spec).
+                raise LLMStreamError(
+                    chunk_info.error_message or "SSE error frame",
+                    code=chunk_info.error_code,
+                )
             if not choices:
                 # usage may arrive in a separate chunk without choices
                 stream_usage = data.get("usage")
@@ -308,6 +334,12 @@ class OpenAILLM(BaseLLM):
                     current["name"] = function["name"]
                 if function.get("arguments"):
                     current["arguments"] += function["arguments"]
+
+        if not saw_done and stop_reason is None:
+            # EOF before [DONE] and before any finish_reason: the provider or
+            # an intermediary (e.g. the router upstream) truncated the stream.
+            # A half-reply must not become a successful completion.
+            raise LLMStreamError("stream ended before [DONE]")
 
         tool_calls = [
             ToolCallDelta(

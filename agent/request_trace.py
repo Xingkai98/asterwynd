@@ -434,6 +434,7 @@ class SSEChunkInfo:
     #: records may report it), never used as the trace ``error_type``.
     provider_error_type: str | None = None
     error_message: str | None = None
+    error_code: str | int | None = None
 
 
 def _usage_from_payload(usage: Any) -> tuple[int | None, int | None, int | None]:
@@ -460,6 +461,12 @@ def classify_sse_chunk(data: dict) -> SSEChunkInfo:
     if isinstance(error, dict):
         provider_type = str(error.get("type") or "").strip()
         provider_message = str(error.get("message") or "")
+        raw_code = error.get("code")
+        error_code = (
+            raw_code
+            if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool)
+            else None
+        )
         return SSEChunkInfo(
             is_error=True,
             # The trace contract is a fixed enum; the provider type is kept
@@ -470,6 +477,7 @@ def classify_sse_chunk(data: dict) -> SSEChunkInfo:
                 f"{provider_type}: {provider_message}" if provider_type
                 else provider_message
             ),
+            error_code=error_code,
         )
     if error:
         return SSEChunkInfo(

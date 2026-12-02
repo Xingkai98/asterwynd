@@ -220,6 +220,22 @@ Anthropic / DeepSeek 兼容路径需要注意：
 - assistant 消息中 text block 必须在 tool_use block 前。
 - provider 专有字段需要保守保留，避免后续请求丢字段。
 
+### 请求级 serving metadata 与 SSE 错误
+
+- `agent/request_trace.py` 提供 A 契约的 `RequestMetadata` / `RequestMetadata.to_headers()`、
+  `StablePrefixPlan` 与 `MetadataOverrides` ContextVar。`AgentLoop._begin_serving_request` 在
+  每次 `_call_llm` 前构造 per-request metadata（root session、稳定前缀、B/C overrides）；
+  `OpenAILLM._request_headers()` 仅在 YAML `serving.emit_metadata_headers: true`（默认 false）
+  时读取并发射 `x-asterwynd-*` 与 `x-request-id`。metadata 不挂对象字段，并发 run 隔离。
+- `x-asterwynd-prefix-group` 由 provider-neutral `StablePrefixPlan` 计算为
+  `sha256:<64 hex>`（Anthropic/OpenAI 同一函数，不依赖 tokenizer）；无稳定前缀时省略。
+- SSE：`_stream_events` 显式上报 `[DONE]`（`SSE_STREAM_END`）；`_stream_chat_impl` 对
+  HTTP 200 in-band error frame（无可用 choices）与 `[DONE]` 前 EOF（无 `finish_reason`）抛
+  `LLMStreamError`；有 `finish_reason` 缺 `[DONE]` 可正常完成。正常 delta/usage 语义不变；
+  失败进入既有 run 失败路径并记录 `llm_error`。
+- router 接入：`OPENAI_BASE_URL` 可直接指向 OpenAI-compatible router；客户端契约见
+  [Agentic Serving Router](./agentic-serving-router.md)。
+
 ## Agentic Serving 跨仓架构
 
 Agentic Serving 是一条跨两个仓库的请求链路：`asterwynd` 产生请求身份与可观测数据，`nanoserve` 在网关与引擎侧消费同一组契约。四个 OpenSpec change 分别负责契约/trace（A）、prefix cache（B）、调度（C）与路由（D），完整说明见 [`docs/agentic-serving.md`](./agentic-serving.md)。

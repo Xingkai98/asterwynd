@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent.llm import LLMResponse, LLMStreamEvent, Usage
+from agent.llm import LLMResponse, LLMStreamError, LLMStreamEvent, Usage
 from agent.loop import AgentLoop
 from agent.message import ImageBlock, ImageUrl, Message, TextBlock
 from agent.openai_llm import OpenAILLM
@@ -686,7 +686,10 @@ async def test_sse_error_frame_trace_uses_fixed_error_type(tmp_path):
                     "data: [DONE]",
                 ]
             )
-            await loop.run([Message(role="user", content="hi")])
+            # D 的客户端 SSE 语义：in-band error frame 必须抛出，而不是
+            # 静默变成空回复；A 的 trace 仍须在抛错前落盘 error 记录。
+            with pytest.raises(LLMStreamError):
+                await loop.run([Message(role="user", content="hi")])
     finally:
         reset_trace_sink(token)
         sink.close()

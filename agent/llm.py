@@ -20,6 +20,38 @@ def _is_sse_stream_end(data_str: str) -> bool:
     return data_str.strip() == _SSE_STREAM_END_SENTINEL
 
 
+class _SSEStreamEndMarker:
+    """Marker yielded as the ``data`` of the explicit ``[DONE]`` sentinel.
+
+    ``_stream_events`` reports the sentinel instead of swallowing it so that
+    callers can distinguish "provider finished normally" from "connection
+    closed early" (agentic-serving-route F4).
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "SSE_STREAM_END"
+
+
+SSE_STREAM_END = _SSEStreamEndMarker()
+
+
+class LLMStreamError(RuntimeError):
+    """An HTTP 200 SSE stream failed in-band.
+
+    Raised when the provider sends an error frame inside the stream body or
+    when the connection ends before ``[DONE]`` *and* before any
+    ``finish_reason`` (a truncated response must not become a successful
+    half-reply). ``code`` carries the provider error code when available.
+    """
+
+    def __init__(self, message: str, code: str | int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
 #: HTTP error body attribute attached to ``httpx.HTTPStatusError`` (issue #304).
 #: Keeps the exception type/retry semantics unchanged while preserving the
 #: provider body for diagnostics.
@@ -172,7 +204,11 @@ class BaseLLM:
             return self._client
 
     async def _stream_events(self, url: str, json: dict, headers: dict | None = None):
-        """SSE 流式请求，yield (event_type, data_dict) tuples。"""
+        """SSE 流式请求，yield ``(event_type, data)``。
+
+        正常事件 ``data`` 是解析后的 dict；收到 ``[DONE]`` 时 ``data`` 为
+        :data:`SSE_STREAM_END` 哨兵，调用方据此区分正常结束与提前 EOF。
+        """
         client = await self._get_client()
         kwargs: dict = {"json": json}
         if headers:
@@ -190,9 +226,11 @@ class BaseLLM:
                     import json as _json
                     if _is_sse_stream_end(data_str):
                         # 流结束哨兵（OpenAI 的 `[DONE]`）不是 JSON，不该被记成
-                        # 坏行（issue #251）。放行、不告警：它本就不产生事件，
-                        # 控制流与旧行为一致。
-                        continue
+                        # 坏行（issue #251）。显式上报哨兵后结束解析，让调用方
+                        # 能区分「正常结束」与「连接提前断开」（D / F4）。
+                        yield event_type, SSE_STREAM_END
+                        event_type = None
+                        return
                     try:
                         data = _json.loads(data_str)
                     except _json.JSONDecodeError:
