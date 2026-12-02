@@ -171,10 +171,15 @@ class BaseLLM:
                 )
             return self._client
 
-    async def _stream_events(self, url: str, json: dict):
+    async def _stream_events(self, url: str, json: dict, headers: dict | None = None):
         """SSE 流式请求，yield (event_type, data_dict) tuples。"""
         client = await self._get_client()
-        async with client.stream("POST", url, json=json) as response:
+        kwargs: dict = {"json": json}
+        if headers:
+            # Per-request metadata headers are merged without touching the
+            # shared client's base headers.
+            kwargs["headers"] = headers
+        async with client.stream("POST", url, **kwargs) as response:
             await raise_for_status_with_body(response)
             event_type = None
             async for line in response.aiter_lines():

@@ -1,0 +1,83 @@
+{
+  "schema_version": "serving-workload/1",
+  "name": "tiny-agentic-smoke",
+  "seed": 0,
+  "generated_from_trace": false,
+  "source_trace_schema": null,
+  "metadata": {
+    "note": "CPU-only smoke workload; 4 requests x 8 output tokens, chat-only"
+  },
+  "defaults": {
+    "model": "tiny",
+    "stream": true,
+    "temperature": 0.0,
+    "max_tokens": 8,
+    "max_in_flight": 4,
+    "include_usage": true
+  },
+  "slo": {
+    "ttft_ms": 500,
+    "tpot_ms": 50,
+    "e2el_ms": 5000
+  },
+  "requests": [
+    {
+      "id": "smoke-1",
+      "arrival_ms": 0,
+      "session_id": "smoke-session",
+      "prefix_group": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "prefix_epoch": 0,
+      "workflow_id": "smoke-workflow",
+      "node_id": "n1",
+      "priority": 0,
+      "deadline_ms": null,
+      "messages": [
+        {"role": "system", "content": "You are a terse assistant."},
+        {"role": "user", "content": "Reply with one short sentence."}
+      ],
+      "max_tokens": 8,
+      "seed": 0,
+      "length_truncated": false,
+      "metadata": {"purpose": "serving smoke"}
+    },
+    {
+      "id": "smoke-2",
+      "arrival_ms": 50,
+      "session_id": "smoke-session",
+      "prefix_group": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "prefix_epoch": 0,
+      "workflow_id": "smoke-workflow",
+      "node_id": "n2",
+      "priority": 1,
+      "deadline_ms": 0,
+      "messages": [
+        {"role": "system", "content": "You are a terse assistant."},
+        {"role": "user", "content": "Name one primary color."}
+      ],
+      "max_tokens": 8,
+      "seed": 0,
+      "length_truncated": false,
+      "metadata": {}
+    },
+    {
+      "id": "smoke-3",
+      "arrival_ms": 100,
+      "session_id": "smoke-session-2",
+      "messages": [
+        {"role": "user", "content": "Say hello."}
+      ],
+      "max_tokens": 8,
+      "seed": 0
+    },
+    {
+      "id": "smoke-4",
+      "arrival_ms": 150,
+      "session_id": "smoke-session-2",
+      "messages": [
+        {"role": "user", "content": "Say goodbye."}
+      ],
+      "max_tokens": 8,
+      "seed": 0
+    }
+  ]
+}

@@ -3,6 +3,8 @@ import asyncio
 import logging
 import os
 import time
+
+import httpx
 from itertools import count
 from pathlib import Path
 from datetime import datetime, timezone
@@ -53,7 +55,29 @@ from agent.memory.tool_result_policy import (
 )
 from agent.observability import ErrorCategory, ErrorClassifier, exception_error_type, resolve_phase
 from agent.planning import PlanStatus, PlanningManager
-from agent.subagent.context import reset_mode_ceiling, set_mode_ceiling
+from agent.subagent.context import (
+    current_node_id,
+    current_run_id,
+    current_workflow_id,
+    reset_mode_ceiling,
+    set_mode_ceiling,
+)
+from agent.request_trace import (
+    RequestMetadata,
+    begin_serving_request,
+    build_stable_prefix_plan,
+    current_metadata_overrides,
+    current_root_session_id,
+    ensure_root_session_id,
+    new_request_id,
+    provider_name_for,
+    reset_request_metadata,
+    reset_request_trace,
+    reset_root_session_id,
+    set_request_metadata,
+    set_request_trace,
+    trace_sink_active,
+)
 from agent.subagent.manager import SubAgentManager
 from agent.run_config import AgentMode, AgentRunConfig, AgentRuntimeState
 from agent.run_identity import new_run_id
@@ -127,6 +151,11 @@ def _text_prefix_guess(result_text: str) -> bool:
         or result_text.startswith("[Permission denied")
         or result_text.startswith("[MCP tool error")
     )
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Timeout (as opposed to a generic network/model failure)."""
+    return isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException))
 
 
 def _llm_exception_error_type(exc: Exception) -> str:
@@ -655,6 +684,10 @@ class AgentLoop:
             # contextvar sink; restore via ``reset(token)`` so nested subagent
             # runs and recorder-less runs do not cross-talk.
             sink_token = set_sandbox_sink(TraceRecorderSandboxSink(trace_recorder))
+        # Serving metadata: the root run owns the stable session id. A nested
+        # subagent loop inherits the parent's value and MUST NOT overwrite it
+        # with its process-local ``subagent_id``.
+        root_session_token = ensure_root_session_id(session_id)
         try:
             return await self._run(
                 messages,
@@ -694,6 +727,14 @@ class AgentLoop:
                     # event ownership (issue #264). A token is consumed at most
                     # once per run, so the only reachable ``ValueError`` is this
                     # one; a reused token raises ``RuntimeError`` and stays loud.
+                    pass
+            if root_session_token is not None:
+                try:
+                    reset_root_session_id(root_session_token)
+                except ValueError:
+                    # Cross-context teardown of an abandoned Task: the value it
+                    # set died with that Context; resetting here would clobber
+                    # a live run's root session.
                     pass
             try:
                 reset_mode_ceiling(ceiling_token)
@@ -1294,12 +1335,29 @@ class AgentLoop:
         on_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
     ) -> tuple[LLMResponse, bool]:
         self._apply_cache_plan(messages, tools)
+        stream = self._should_stream_llm()
+        serving_metadata, serving_trace = self._begin_serving_request(
+            messages, tools, stream
+        )
+        # Per-request handles only. ``MetadataOverrides`` and the root session
+        # are run-scoped and MUST NOT be reset here (F4): resetting them would
+        # drop B/C values for the 2nd..Nth request of the same run.
+        metadata_token = (
+            set_request_metadata(serving_metadata)
+            if serving_metadata is not None
+            else None
+        )
+        request_trace_token = (
+            set_request_trace(serving_trace) if serving_trace is not None else None
+        )
         try:
-            if not self._should_stream_llm():
-                return await self.llm.chat(
+            if not stream:
+                response = await self.llm.chat(
                     messages=messages,
                     tools=tools,
-                ), False
+                )
+                self._finalize_serving_trace(serving_trace, "ok", None, response)
+                return response, False
 
             response: LLMResponse | None = None
             content = ""
@@ -1343,7 +1401,11 @@ class AgentLoop:
                         "content": content,
                         "stop_reason": response.stop_reason,
                     })
+            self._finalize_serving_trace(serving_trace, "ok", None, response)
             return response, True
+        except asyncio.CancelledError:
+            self._finalize_serving_trace(serving_trace, "cancelled", None, None)
+            raise
         except Exception as exc:
             # Tag the LLM failure at the source, then re-raise to keep the
             # existing run-failure semantics (design Decision 5 / grill Q4).
@@ -1355,7 +1417,101 @@ class AgentLoop:
                     str(exc),
                     detail=body if isinstance(body, str) else "",
                 )
+            status = "timeout" if _is_timeout_exception(exc) else "error"
+            self._finalize_serving_trace(
+                serving_trace, status, _llm_exception_error_type(exc), None
+            )
             raise
+        finally:
+            if request_trace_token is not None:
+                reset_request_trace(request_trace_token)
+            if metadata_token is not None:
+                reset_request_metadata(metadata_token)
+
+    def _begin_serving_request(
+        self,
+        messages: list[Message],
+        tools: Optional[list[dict]],
+        stream: bool,
+    ) -> tuple[RequestMetadata | None, "ServingRequestTrace | None"]:
+        """Snapshot per-request metadata and open a trace handle.
+
+        The stable prefix plan is computed from the *actual outbound* messages
+        and tools before any provider conversion, independent of
+        ``supports_cache_control`` and without a tokenizer.
+        """
+        trace_active = trace_sink_active()
+        emit_headers = bool(getattr(self.llm, "emit_metadata_headers", False))
+        if not trace_active and not emit_headers:
+            return None, None
+
+        model = getattr(self.llm, "model", None)
+        selector = getattr(self.tool_registry, "_selector", None)
+        stable_names = (
+            set(getattr(selector, "_stable", set()))
+            if selector is not None
+            else None
+        )
+        plan = build_stable_prefix_plan(
+            messages,
+            tools,
+            model,
+            selector_stable_names=stable_names,
+        )
+        overrides = current_metadata_overrides()
+        metadata = RequestMetadata(
+            request_id=new_request_id(),
+            session_id=current_root_session_id(),
+            prefix_group=plan.prefix_group,
+            prefix_epoch=overrides.prefix_epoch if overrides is not None else None,
+            workflow_id=current_workflow_id(),
+            node_id=current_node_id(),
+            priority=overrides.priority if overrides is not None else None,
+            deadline_ms=overrides.deadline_ms if overrides is not None else None,
+        )
+        trace = None
+        if trace_active:
+            trace = begin_serving_request(
+                request_id=metadata.request_id,
+                run_id=self._serving_run_id(),
+                session_id=metadata.session_id,
+                iteration=self._iteration,
+                workflow_id=metadata.workflow_id,
+                node_id=metadata.node_id,
+                provider=provider_name_for(self.llm),
+                model=model,
+                stream=stream,
+                prefix_group=metadata.prefix_group,
+                prefix_epoch=metadata.prefix_epoch,
+                priority=metadata.priority,
+                deadline_ms=metadata.deadline_ms,
+            )
+        return metadata, trace
+
+    def _serving_run_id(self) -> str | None:
+        recorder = self._active_trace_recorder
+        run_id = getattr(recorder, "run_id", None) if recorder is not None else None
+        return run_id or current_run_id()
+
+    @staticmethod
+    def _finalize_serving_trace(
+        trace: "ServingRequestTrace | None",
+        status: str,
+        error_type: str | None,
+        response: LLMResponse | None,
+    ) -> None:
+        if trace is None:
+            return
+        try:
+            usage = getattr(response, "usage", None) if response is not None else None
+            trace.finalize(
+                status=status,
+                error_type=error_type,
+                response=response,
+                usage=usage,
+            )
+        except Exception:  # noqa: BLE001 - observation must not affect control flow
+            pass
 
     def _apply_cache_plan(
         self,

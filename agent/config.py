@@ -240,6 +240,19 @@ class BenchmarkConfig:
 
 
 @dataclass(frozen=True)
+class ServingConfig:
+    """Request-level serving trace / metadata header gates.
+
+    Both switches default to off so the default request path is byte-identical
+    to the pre-``agentic-serving-bench`` baseline.
+    """
+
+    trace_enabled: bool = False
+    trace_max_bytes: int = 10_000_000
+    emit_metadata_headers: bool = False
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     """Long-term memory knobs (#75).
 
@@ -545,6 +558,7 @@ class AsterwyndConfig:
     mcp: McpConfig = field(default_factory=McpConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
+    serving: ServingConfig = field(default_factory=ServingConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     subagents: SubagentsConfig = field(default_factory=SubagentsConfig)
@@ -680,6 +694,7 @@ def _load_yaml_config(
         mcp=_parse_mcp_config(raw.get("mcp", {}), path),
         skills=_parse_skills_config(raw.get("skills", {}), path),
         benchmark=_parse_benchmark_config(raw.get("benchmark", {}), path),
+        serving=_parse_serving_config(raw.get("serving", {}), path),
         memory=_parse_memory_config(raw.get("memory", {}), path),
         sandbox=_parse_sandbox_config(raw.get("sandbox", {}), path),
         subagents=_parse_subagents_config(
@@ -1596,6 +1611,31 @@ def _parse_benchmark_config(raw: Any, path: Path) -> BenchmarkConfig:
             "benchmark.timeout_seconds",
             path=path,
         ),
+    )
+
+
+def _parse_serving_config(raw: Any, path: Path) -> ServingConfig:
+    mapping = _expect_mapping(raw, path, "serving")
+    allowed = {"trace_enabled", "trace_max_bytes", "emit_metadata_headers"}
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ConfigError(f"{path}: unknown serving keys: {', '.join(unknown)}")
+
+    def _strict_bool(name: str, default: bool) -> bool:
+        value = mapping.get(name, default)
+        if not isinstance(value, bool):
+            raise ConfigError(f"{path}: serving.{name} must be a boolean")
+        return value
+
+    max_bytes = mapping.get("trace_max_bytes", 10_000_000)
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1024:
+        raise ConfigError(
+            f"{path}: serving.trace_max_bytes must be an integer >= 1024"
+        )
+    return ServingConfig(
+        trace_enabled=_strict_bool("trace_enabled", False),
+        trace_max_bytes=max_bytes,
+        emit_metadata_headers=_strict_bool("emit_metadata_headers", False),
     )
 
 

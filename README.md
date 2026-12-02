@@ -136,6 +136,21 @@
 
 ---
 
+### 7 · Agentic Serving —— 把 Agent 请求形状带进推理引擎
+
+Asterwynd 不只调用 LLM：它把多轮会话、共享前缀、并行子 agent 与 workflow 关键路径带进自研 **NanoServe** 推理引擎。两个仓库通过同一组可选 `x-asterwynd-*` HTTP header 解耦，形成 A/B/C/D 四层证据链：
+
+- **A · trace/replay 协议**：客户端契约 + `serving-trace/1` + chat-only open-loop replay。NanoServe `--tiny` 4 请求 smoke（3 次 fresh repeat + serial baseline，n=4，**协议证据不是引擎收益**）：serial 臂 service TTFT p50 105.6ms、arrival TTFT 522.1ms；scheduled 臂 204.5 / 205.3ms，排队被 arrival-based 指标真实暴露。
+- **B · 会话感知前缀缓存**：session pin lease + prefix epoch + TTL/cap/priority 回收。压力组 turn-2 命中 **96 tokens/session（4/4）**，无 pin 为 0；TTFT p50 **228.99 → 146.94ms**（n=12）。
+- **C · workflow-aware 调度**：DAG 结构优先级 + priority/deadline 排序 + aging/starvation guard。高优先级 TTFT p50/p99 **1737.39/2598.92 → 369.66/445.93ms**（n=12）。
+- **D · prefix-affinity 路由**：独立 router + rendezvous/session 粘性 + 负载兜底。W1 共享前缀命中 **7.4% → 40.9%**；W2 多轮尾部 **53.3% → 62.8%**（2 副本；命中率为主证据）。
+
+以上均为 **CPU-only、tiny/随机权重、固定 seed 的同机相对机制对比**，不代表 GPU、kernel、量化或生产 SLO；A 的 n=4 只证明协议可运行，B/C/D 不声称统计显著。四个 change 的实现与基准已提交在各自分支，PR 待发起。
+
+→ [完整文档](./docs/agentic-serving.md) · [面试一页纸](./docs/interview-script/agentic-serving.md) · [架构图](./docs/figures/agentic-serving.svg) · [Benchmark 方案](./docs/benchmark-plan.md) · [NanoServe](https://github.com/Xingkai98/nanoserve)
+
+---
+
 ## 用 Agent 开发 Agent
 
 Asterwynd 用**自己定义的一套工程闭环**开发自己——不是一次性 demo，是持续运行的开发纪律：
@@ -176,6 +191,13 @@ uv run asterwynd benchmark benchmarks/tasks \
   --agent fake --source-repo . --runs-dir /tmp/smoke \
   --fake-edit-file README.md \
   --fake-old-string 'Asterwynd' --fake-new-string 'Asterwynd Coding Agent'
+
+# Serving replay（chat-only；arrival-based TTFT/ITL/goodput）
+# 需要 NanoServe 可导入（例如 PYTHONPATH=/path/to/nanoserve）
+uv run asterwynd benchmark-serving \
+  --workload benchmarks/serving-workloads/smoke.json \
+  --endpoint-command "python -m nanoserve.server --tiny --port {port}" \
+  --repeats 3 --baseline serial --runs-dir /tmp/serving-runs
 ```
 
 `uv run` 是推荐的环境隔离方式（依赖更可复现），不是业务运行必需——环境已就绪时 `asterwynd run "Hello"` / `pytest -q` 等价可用。
@@ -445,6 +467,7 @@ uv run asterwynd benchmark benchmarks/tasks \
 | [面试讲稿](./docs/interview-script/README.md) | 分层讲稿 + 代码走读 |
 | [开发队列](./docs/openspec-change-backlog.md) | 未实现 OpenSpec change 与建议顺序 |
 | [Benchmark 方案](./docs/benchmark-plan.md) | 任务集、runner、评测指标与结果设计 |
+| [Agentic Serving](./docs/agentic-serving.md) | A/B/C/D 契约、trace/replay、cache/调度/router、基准与复现 |
 
 ## 技术栈
 

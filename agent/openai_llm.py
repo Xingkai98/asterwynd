@@ -5,6 +5,12 @@ from typing import Optional, TYPE_CHECKING
 
 from agent.llm import BaseLLM, LLMResponse, LLMStreamEvent, ToolCallDelta, Usage, raise_for_status_with_body, supports_vision, vision_mode, _messages_have_images, _is_400_error, sanitize_payload_for_logging
 from agent.message import Message, ReasoningBlock, TextBlock, ImageBlock, ContentBlock, extract_text
+from agent.request_trace import (
+    _safe,
+    classify_sse_chunk,
+    current_request_metadata,
+    current_request_trace,
+)
 
 if TYPE_CHECKING:
     pass
@@ -20,11 +26,33 @@ class OpenAILLM(BaseLLM):
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
         model: str = "gpt-4",
+        emit_metadata_headers: bool = False,
     ):
         super().__init__(api_key=api_key, base_url=base_url, model=model)
+        # Config-gated: when false the provider never reads the per-request
+        # metadata contextvar and the outbound request is byte-identical.
+        self.emit_metadata_headers = emit_metadata_headers
 
     def _get_headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}"}
+
+    def _request_headers(self) -> dict[str, str] | None:
+        """Per-request ``x-asterwynd-*`` headers (None when gated off)."""
+        if not self.emit_metadata_headers:
+            return None
+        metadata = current_request_metadata()
+        if metadata is None:
+            return None
+        diagnostics: list[str] = []
+        headers = metadata.to_headers(diagnostics)
+        if diagnostics:
+            # Invalid fields are omitted (never raised/truncated); surface the
+            # diagnostics so B/C integrators can see why a header is missing.
+            logger.warning(
+                "Serving metadata header field(s) omitted: %s",
+                "; ".join(diagnostics),
+            )
+        return headers or None
 
     async def chat(
         self,
@@ -55,9 +83,16 @@ class OpenAILLM(BaseLLM):
             _json.dumps(sanitize_payload_for_logging(payload), ensure_ascii=False),
         )
 
+        trace = current_request_trace()
+        request_headers = self._request_headers()
+        request_kwargs: dict = {"json": payload}
+        if request_headers:
+            request_kwargs["headers"] = request_headers
+        if trace is not None:
+            _safe(trace.attempt_started)
         response = await client.post(
             f"{self.base_url}/chat/completions",
-            json=payload,
+            **request_kwargs,
         )
 
         if response.status_code == 400 and try_vision:
@@ -67,9 +102,11 @@ class OpenAILLM(BaseLLM):
             )
             openai_messages = self._build_openai_messages(messages, model, force_vision=False)
             payload["messages"] = openai_messages
+            if trace is not None:
+                _safe(trace.attempt_started)
             response = await client.post(
                 f"{self.base_url}/chat/completions",
-                json=payload,
+                **request_kwargs,
             )
 
         if response.status_code >= 400:
@@ -95,6 +132,19 @@ class OpenAILLM(BaseLLM):
 
         choice = data["choices"][0]
         message = choice["message"]
+        if trace is not None and isinstance(usage_data, dict) and usage_data:
+            details = usage_data.get("prompt_tokens_details")
+            cached_tokens = (
+                details.get("cached_tokens") if isinstance(details, dict) else None
+            )
+            _safe(
+                trace.record_usage,
+                usage_data.get("prompt_tokens"),
+                usage_data.get("completion_tokens"),
+                cached_tokens,
+            )
+        if trace is not None:
+            _safe(trace.record_finish_reason, choice.get("finish_reason"))
 
         logger.debug(
             "LLM response:\n"
@@ -186,11 +236,35 @@ class OpenAILLM(BaseLLM):
         tool_buffers: dict[int, dict[str, str]] = {}
         stop_reason = None
         usage = None
+        trace = current_request_trace()
+        if trace is not None:
+            _safe(trace.attempt_started)
 
         async for _event_type, data in self._stream_events(
             f"{self.base_url}/chat/completions",
             payload,
+            headers=self._request_headers(),
         ):
+            if trace is not None:
+                _safe(trace.record_chunk)
+                chunk_info = classify_sse_chunk(data)
+                if chunk_info.is_error:
+                    _safe(
+                        trace.record_sse_error,
+                        chunk_info.error_type,
+                        chunk_info.error_message,
+                    )
+                if chunk_info.is_semantic_delta:
+                    _safe(trace.record_semantic_delta)
+                if chunk_info.is_usage:
+                    _safe(
+                        trace.record_usage,
+                        chunk_info.prompt_tokens,
+                        chunk_info.output_tokens,
+                        chunk_info.cached_tokens,
+                    )
+                if chunk_info.finish_reason:
+                    _safe(trace.record_finish_reason, chunk_info.finish_reason)
             choices = data.get("choices") or []
             if not choices:
                 # usage may arrive in a separate chunk without choices

@@ -670,7 +670,59 @@ keys, model behavior, and cost.
   agent runtime differs.
 - Contract tests for each adapter (satisfies `AgentRunner.run()`).
 
-## 16. Relationship to Coding Agent Roadmap
+## 16. Agentic Serving Benchmark（A/B/C/D）
+
+任务成功率 benchmark 回答「agent 能不能把任务做完」；serving benchmark 回答「每条 LLM 请求有多快、尾部多差、SLO 下 goodput 多少、引擎机制是否真的改变了命中与排队」。两者互补。本节覆盖 A（trace/replay 协议）、B（session cache）、C（调度）、D（router）四组已提交证据。
+
+### 16.1 共同方法
+
+- **环境**：4 vCPU、7.4 GB RAM、无 GPU；tiny/随机初始化模型；B/C/D 显式 2 threads（D 额外 taskset 0,1 / 2,3）。
+- **重复**：固定 seed、温度 0、3 次重复取中位；raw runs 与 JSON/Markdown 报告一并提交。
+- **样本**：A n=4（协议证据）；B/C n=12；D 为 2 副本 × 3 次重复中位。n<100 时 p99 只作参考。
+- **结论口径**：A 不用于引擎收益；B/C/D 是 CPU-only 同机相对机制对比，不跨硬件/provider，不声称统计显著；不做 kernel/量化/GPU 结论。
+- **代码与产物分离**：脚本在 `scripts/`，结果在 `benchmarks/results/`；每次运行记录 workload sha256、seed、线程数、loadavg 与原始 per-request/raw arm 数据。
+
+### 16.2 A：trace/replay 协议（asterwynd #341）
+
+- **产物**：asterwynd 分支 `agentic-serving-bench/2026-12-03` 的 `benchmarks/results/serving_2026-12-03/`（`report.json`、`report.md`、6 个 repeat 的 `requests.jsonl` + `summary.json`）。
+- **命令**：`python -m agent.main benchmark-serving --workload benchmarks/serving-workloads/smoke.json --endpoint-command "env PYTHONPATH=<nanoserve-repo> python -m nanoserve.server --tiny --port {port} --max-model-len 2048" --repeats 3 --baseline serial --runs-dir /tmp/serving-formal-final`
+- **workload**：`tiny-agentic-smoke`，4 请求 × 8 output token，`max_in_flight=4`，SLO ttft=500ms / tpot=50ms / e2el=5000ms；sha256 `b0e01f5ba2bdd426edb1581038c54295058736a72942f434adcff049482f04cb`。
+- **结果（median run）**：scheduled arrival TTFT p50 205.33ms / service 204.53ms / SLO 0% / goodput 0.00；serial arrival 522.09ms / service 105.58ms / SLO 50% / goodput 1.61 req/s。serial 的 service 更低但排队更高，证明 arrival-based SLO 必须计入 queue delay。
+- **解读**：n=4、高方差，仅证明 fresh-endpoint、open-loop、双口径与 raw 保留可运行，**不是引擎收益**。完整表见 [agentic-serving.md §7.2](./agentic-serving.md#72-atracereplay-协议证据)。
+
+### 16.3 B：session-aware prefix cache（NanoServe #342）
+
+- **产物**：NanoServe 分支 `agentic-serving-engine/2026-12-03` 的 `benchmarks/results/session_cache.json` / `.md`。
+- **命令**：`python3 scripts/bench_session_cache.py --repeats 3 --sessions 4 --seed 300 --threads 2`
+- **workload**：4 session × 3 repeats，prompt 160 tokens，turn-2 输出 4 tokens；pressure 组 turn 1 后插入 224-token filler；block_size=16、num_blocks=20、块 cap=6；n=12；loadavg 9.9。
+- **结果（中位）**：pressure turn-2 命中 off 0 / pins-off 0 / pins-on 96 tokens/session（4/4）；TTFT p50/p99 off 228.99/318.47ms、pins-off 180.43/393.25ms、pins-on 146.94/262.80ms。warm 组两缓存臂均 144 tokens/session。pinned blocks=6，priority/ttl evictions=0。
+- **解读**：pressure 证明 pin 头部块跨 filler 存活；warm 证明 pin 不降低命中。该 workload 未触发 capacity reclaim，priority 回收由 engine 级测试覆盖。完整表见 [agentic-serving.md §7.3](./agentic-serving.md#73-bsession-pin--prefix-cache)。
+
+### 16.4 C：FIFO vs priority/deadline（NanoServe #343）
+
+- **产物**：NanoServe 分支 `agentic-serving-engine/2026-12-03` 的 `benchmarks/results/scheduling.json` / `.md`。
+- **命令**：`python3 scripts/bench_scheduling.py --repeats 3 --threads 2 --requests 12 --deadline-ms 3000 --max-tokens 3 --max-num-seqs 4 --max-num-batched-tokens 128 --starvation-bound-s 2.0 --seed 400`
+- **workload**：12 请求（每 3 个 1 个 `priority=9` + `deadline_ms=3000`），prompt 64/96、output 3，closed-loop；max_num_seqs=4、batched tokens=128、prefix_cache=off；n=12；loadavg 11.85。
+- **结果（中位）**：高优先级 TTFT p50/p99 FCFS 1737.39/2598.92ms → priority_deadline 369.66/445.93ms；整体 1737.39/3082.08 → 1311.17/2443.27ms；低优先级 2081.73 → 1539.91ms（p50）；client deadline met 两臂均 4/4；starvation guard 一次重复触发 1 次；preemptions/queue_full 均 0。
+- **解读**：收益来自排序准入，p99 接近最大值、n=12，只支持机制方向；容量饱和（slot/KV 被低优先级占满）未构造，v1 不主动抢占的边界不变。完整表见 [agentic-serving.md §7.4](./agentic-serving.md#74-cfifo-vs-prioritydeadline-调度)。
+
+### 16.5 D：round-robin vs prefix-affinity vs random（NanoServe #344）
+
+- **产物**：NanoServe 分支 `agentic-serving-engine-router/2026-12-03` 的 `benchmarks/results/router_2026-12-03.json` / `.md`。
+- **命令**：`python3 scripts/router_benchmark.py --repeats 3 --threads 2`
+- **workload**：2 个 tiny 副本 + router；W1 独立冷启动共享前缀（4 请求串行）、W2 多轮尾部（2 prefix-group × 2 session × 6 轮，4 并发）、W3 contention（8 session、`max_inflight_per_replica=2`）；seed=0、3 次重复；workload sha256 `e9bbe106ccd1d6d971659972b7c337367b1c6ebf24990774c0b6a1263143482b`；loadavg ≈ 12–13。
+- **结果（中位）**：W1 命中 token 比例 RR 7.4% → affinity 40.9%（random 22.3%）；W2 53.3% → 62.8%（random 50.9%）。W1 TTFT p50 252.49 → 171.64ms；W2 p99 1070.73 → 750.66ms，但 p50 458.72 → 513.02ms，affinity 份额 100%/0%。W3 fallback 中位 4 次、hit 35.7%、份额 50%/50%。
+- **解读**：主证据是整臂聚合命中 token；TTFT/p99 为次指标，未按副本数/核数归一化。affinity 集中到单副本是明确取舍，不能只报命中率或只报 p99。完整表见 [agentic-serving.md §7.5](./agentic-serving.md#75-dround-robin-vs-prefix-affinity-vs-random)。
+
+### 16.6 与主 benchmark 的关系
+
+- Serving benchmark 是独立 CLI/脚本，不改变 `asterwynd benchmark` 的任务集、runner 与 CI gate。
+- 任务成功率（pass@k / cost@pass）与 serving 指标（TTFT/ITL/goodput/cache hit）分开报告，不混算总分。
+- A 的 `serving-trace/1` 默认关闭；关闭时现有 agent/benchmark 行为与请求字节不变。
+
+完整契约、CLI 示例、指标定义与失败模式见 [agentic-serving.md](./agentic-serving.md)。
+
+## 17. Relationship to Coding Agent Roadmap
 
 The benchmark plan measures the coding-agent roadmap.
 

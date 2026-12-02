@@ -10,7 +10,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent.config import ServingConfig
 from agent.cost_tracker import PRICING_TABLE_VERSION
+from agent.request_trace import JsonlTraceSink, install_trace_sink, reset_trace_sink
 from agent.run_config import AgentRunConfig, parse_agent_mode
 from agent.run_identity import new_run_id as new_agent_run_id
 from agent.trace_recorder import TraceRecorder
@@ -100,11 +102,13 @@ class BenchmarkRunner:
         timeout_seconds: int | None = None,
         workflow_mode: str | None = None,
         workflow_record_dir: str | Path | None = None,
+        serving_config: ServingConfig | None = None,
     ):
         # C5: workflow mode is a property of the run (it decides whether the
         # verifier runs at all), so the runner carries it alongside the agent
         # runner that actually implements the three paths.
         self.workflow_mode = workflow_mode
+        self.serving_config = serving_config
         self.workflow_record_dir = (
             Path(workflow_record_dir).resolve() if workflow_record_dir else None
         )
@@ -248,6 +252,13 @@ class BenchmarkRunner:
 
         _dataset_version, _package_version = swebench_versions(loaded_tasks)
 
+        truncated_tasks = sorted(
+            result.task_id for result in results if result.serving_trace_truncated
+        )
+        serving_trace_enabled = bool(
+            self.serving_config is not None and self.serving_config.trace_enabled
+        )
+
         # Clean up shared resources after all tasks complete
         try:
             await self.agent_runner.close()
@@ -285,6 +296,10 @@ class BenchmarkRunner:
             pricing_table_version=PRICING_TABLE_VERSION,
             provider=self.provider,
             truncated=False,
+            serving_trace_truncated=(
+                bool(truncated_tasks) if serving_trace_enabled else None
+            ),
+            serving_trace_truncated_tasks=truncated_tasks or None,
         )
         metadata.write_json(run_dir / "run.json")
         (run_dir / "summary.md").write_text(render_summary(results), errors="replace", encoding="utf-8")
@@ -431,6 +446,18 @@ class BenchmarkRunner:
         seed=seed,
         )
         is_docker_task = loaded.task.execution_environment == "docker"
+
+        # Serving trace sink (agentic-serving-bench): installed in this task's
+        # context so nested subagent loops inherit it without constructor
+        # changes. Default off keeps the run byte-identical.
+        serving_sink = None
+        serving_token = None
+        if self.serving_config is not None and self.serving_config.trace_enabled:
+            serving_sink = JsonlTraceSink(
+                task_output / "serving_trace.jsonl",
+                max_bytes=self.serving_config.trace_max_bytes,
+            )
+            serving_token = install_trace_sink(serving_sink)
 
         try:
             log(f"Starting task {loaded.task.id}")
@@ -650,6 +677,14 @@ class BenchmarkRunner:
             log(f"Error: {type(exc).__name__}: {exc}")
             trace.record_completion("error", f"{type(exc).__name__}: {exc}")
         finally:
+            if serving_token is not None:
+                try:
+                    reset_trace_sink(serving_token)
+                except ValueError:
+                    pass
+            if serving_sink is not None:
+                result.serving_trace_truncated = serving_sink.truncated
+                serving_sink.close()
             if workspace and hidden_backup and hidden_backup.exists():
                 await asyncio.to_thread(
                     self._restore_agent_invisible_task_files, workspace, hidden_backup

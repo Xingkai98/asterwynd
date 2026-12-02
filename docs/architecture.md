@@ -220,6 +220,41 @@ Anthropic / DeepSeek 兼容路径需要注意：
 - assistant 消息中 text block 必须在 tool_use block 前。
 - provider 专有字段需要保守保留，避免后续请求丢字段。
 
+## Agentic Serving 跨仓架构
+
+Agentic Serving 是一条跨两个仓库的请求链路：`asterwynd` 产生请求身份与可观测数据，`nanoserve` 在网关与引擎侧消费同一组契约。四个 OpenSpec change 分别负责契约/trace（A）、prefix cache（B）、调度（C）与路由（D），完整说明见 [`docs/agentic-serving.md`](./agentic-serving.md)。
+
+```text
+asterwynd AgentLoop / ContextBuilder / WorkflowScheduler
+  ├─ StablePrefixPlan ────────────────► x-asterwynd-prefix-group
+  ├─ MetadataOverrides ───────────────► epoch / priority / deadline
+  ├─ serving-trace/1 ─────────────────► 请求级 JSONL（默认关闭）
+  └─ benchmark-serving ───────────────► serving-workload/1 + open-loop replay
+                     │
+                     │ OpenAI-compatible HTTP + x-asterwynd-*
+                     ▼
+             nanoserve router（D）
+               session 粘性 LRU → prefix-group rendezvous → 负载兜底
+               → 提交窗口重试 → SSE 原样转发
+                     │
+          ┌──────────┴──────────┐
+          ▼                     ▼
+   nanoserve replica      nanoserve replica
+     B: prefix cache +      B: prefix cache +
+        session pin            session pin
+     C: priority/deadline   C: priority/deadline
+```
+
+| 层 | 仓库 / 模块 | 职责 | 关键证据 |
+|---|---|---|---|
+| 客户端契约 | asterwynd `agent/request_trace.py`、`agent/loop.py`、`agent/openai_llm.py` | `x-asterwynd-*` header、`RequestMetadata`、稳定 root session、`StablePrefixPlan`、配置门控 | `tests/agent/test_serving_metadata.py`、`test_request_trace.py` |
+| 请求级观测 | asterwynd `agent/request_trace.py`、`benchmarks/serving_replay.py`、`benchmarks/serving_workload.py` | `serving-trace/1` 双层插桩、chat-only workload、open-loop arrival-based replay | `benchmarks/results/serving_2026-12-03/` |
+| 路由 | nanoserve `nanoserve/router/` | 独立 OpenAI-compatible router、prefix/session 亲和、负载兜底、提交窗口重试、SSE 透传 | `benchmarks/results/router_2026-12-03.{json,md}` |
+| 引擎 cache | nanoserve `nanoserve/block_manager.py`、`engine.py`、`scheduler.py` | session pin lease、TTL/cap/priority 回收、prefix epoch、write-ahead | `benchmarks/results/session_cache.{json,md}` |
+| 引擎调度 | nanoserve `nanoserve/scheduler.py`、`metrics.py` | priority/deadline、queue-wait aging、starvation guard、running-prefill progress | `benchmarks/results/scheduling.{json,md}` |
+
+**边界**：两个仓库通过 HTTP header 与 OpenAI-compatible API 解耦，NanoServe 不 import asterwynd；router 是独立进程。所有已提交 benchmark 均为 CPU-only、tiny/随机权重、固定 seed 的同机相对机制对比，不代表 GPU 或生产 SLO。A 的 4 请求 smoke 是协议证据；B/C/D 是引擎机制对比。NanoServe chat 是 chat-only，不支持 tools/tool_calls，A 的 replay 是 shape replay。实现分支与 PR 状态见 `docs/agentic-serving.md`。
+
 ## 扩展方式
 
 - 新工具：继承 Tool，使用 `@tool_parameters` 声明 schema，注册到 ToolRegistry。

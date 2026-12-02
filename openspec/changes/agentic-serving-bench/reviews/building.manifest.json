@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "agentic-serving-bench",
+  "stage": "building",
+  "reviewer_run_id": "building-agentic-serving-bench-2026-12-03",
+  "author_run_id": "impl-agentic-serving-bench-2026-12-03",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "43c4b9bd1fb27e3136de49f99574a061f6025896",
+  "tasks_hash": "99571969f90992122dc604eacea71fe03448c4600b25c111f1f796169f1376dc",
+  "spec_hash": "591710758ff5d242761ffd19ee97704295f34fc7e99125b02e6855e910f0f5ba",
+  "diff_hash": "80298f979884745435695c2be317eebc33a09a3fcdb9249816e70d34107fd09f",
+  "report_hash": "1c54b87bbd3ff5f4a6cdffcdb6ab861e52041592ea565908524689385b4f8df7",
+  "report_path": "reviews/building-review.md"
+}
