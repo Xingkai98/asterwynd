@@ -124,6 +124,10 @@ def build_llm(
             typer.echo("Error: OPENAI_API_KEY not set", err=True)
             raise SystemExit(1)
         base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        if config is not None and config.serving.emit_metadata_headers:
+            # Only pass the switch when enabled, keeping the default
+            # construction argument list identical to the baseline.
+            kwargs["emit_metadata_headers"] = True
         llm = OpenAILLM(api_key=api_key, base_url=base_url, **kwargs)
         llm.stream = _streaming_enabled()
         return llm
@@ -929,6 +933,104 @@ def benchmark(
         )
 
 
+@app.command("benchmark-serving")
+def benchmark_serving(
+    workload: Optional[Path] = typer.Option(None, "--workload", help="serving-workload/1 JSON 文件"),
+    from_trace: Optional[Path] = typer.Option(None, "--from-trace", help="从 serving-trace/1 JSONL 导出形状 workload 分片"),
+    workload_out: Path = typer.Option(Path("benchmarks/serving-workloads"), "--workload-out", help="形状导出输出目录"),
+    workload_name: str = typer.Option("serving-shape", "--workload-name", help="形状导出分片名前缀"),
+    endpoint: Optional[str] = typer.Option(None, "--endpoint", help="OpenAI 兼容端点 base URL"),
+    endpoint_command: Optional[str] = typer.Option(None, "--endpoint-command", help="每个 repeat 启动的新 endpoint 命令（支持 {port}）"),
+    repeats: int = typer.Option(3, "--repeats", help="重复次数（1..3）"),
+    baseline: str = typer.Option("none", "--baseline", help="serial：同一命令跑 scheduled 与 max_in_flight=1 两臂"),
+    runs_dir: Path = typer.Option(Path("benchmarks/serving-runs"), "--runs-dir", help="raw run 输出目录"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help="run id（默认按时间生成）"),
+    allow_nonfresh: bool = typer.Option(False, "--allow-nonfresh", help="允许复用 warm 端点（exploratory_warm_cache，不产出正式 median/SLO）"),
+    allow_unverified_freshness: bool = typer.Option(False, "--allow-unverified-freshness", help="端点无 /stats 时允许继续（freshness=unverified）"),
+    allow_large_workload: bool = typer.Option(False, "--allow-large-workload", help="放宽 loader/导出的请求数上限到 64"),
+    retries: int = typer.Option(0, "--retries", help="每请求重试次数（默认 0）"),
+    request_timeout: float = typer.Option(120.0, "--request-timeout", help="单请求超时秒数"),
+    slo_ttft_ms: Optional[int] = typer.Option(None, "--slo-ttft-ms", help="覆盖 workload 的 arrival-based TTFT SLO"),
+    slo_tpot_ms: Optional[int] = typer.Option(None, "--slo-tpot-ms", help="覆盖 workload 的 TPOT SLO"),
+    slo_e2el_ms: Optional[int] = typer.Option(None, "--slo-e2el-ms", help="覆盖 workload 的 E2E SLO"),
+):
+    """回放 serving-workload/1 并产出 arrival-based 指标报告。"""
+    from benchmarks.serving_replay import (
+        ReplayError,
+        ReplaySettings,
+        run_serving_benchmark,
+    )
+    from benchmarks.serving_workload import (
+        WorkloadError,
+        WorkloadSLO,
+        export_workloads_from_trace,
+        load_serving_workload,
+    )
+
+    _setup_logging()
+
+    if from_trace is not None:
+        try:
+            manifest = export_workloads_from_trace(
+                from_trace,
+                workload_out,
+                name=workload_name,
+                allow_large=allow_large_workload,
+            )
+        except (WorkloadError, OSError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise SystemExit(1)
+        typer.echo(
+            f"Exported {manifest['part_count']} part(s), "
+            f"{manifest['total_request_count']} request(s) to "
+            f"{workload_out / (workload_name + '.manifest.json')}"
+        )
+        return
+    if workload is None:
+        typer.echo("Error: --workload or --from-trace is required", err=True)
+        raise SystemExit(1)
+
+    try:
+        parsed = load_serving_workload(workload, allow_large=allow_large_workload)
+        if any(
+            value is not None
+            for value in (slo_ttft_ms, slo_tpot_ms, slo_e2el_ms)
+        ):
+            base_slo = parsed.slo or WorkloadSLO()
+            from dataclasses import replace as dataclass_replace
+
+            parsed = dataclass_replace(
+                parsed,
+                slo=WorkloadSLO(
+                    ttft_ms=slo_ttft_ms if slo_ttft_ms is not None else base_slo.ttft_ms,
+                    tpot_ms=slo_tpot_ms if slo_tpot_ms is not None else base_slo.tpot_ms,
+                    e2el_ms=slo_e2el_ms if slo_e2el_ms is not None else base_slo.e2el_ms,
+                ),
+            )
+        resolved_run_id = run_id or f"serving-{__import__('datetime').datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        report = asyncio.run(
+            run_serving_benchmark(
+                parsed,
+                runs_dir=runs_dir,
+                run_id=resolved_run_id,
+                settings=ReplaySettings(
+                    endpoint=endpoint,
+                    endpoint_command=endpoint_command,
+                    repeats=repeats,
+                    baseline=baseline,
+                    allow_nonfresh=allow_nonfresh,
+                    allow_unverified_freshness=allow_unverified_freshness,
+                    retries=retries,
+                    request_timeout_s=request_timeout,
+                ),
+            )
+        )
+    except (WorkloadError, ReplayError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1)
+    typer.echo(f"Report written to {report['report_path']}")
+
+
 @app.command("benchmark-annotate")
 def benchmark_annotate(
     run_dir: Path = typer.Argument(..., help="run 目录（含 tasks/<task-id>/result.json）"),
@@ -1211,6 +1313,7 @@ def _build_benchmark_runner(
         timeout_seconds=config.benchmark.timeout_seconds,
         workflow_mode=workflow_mode,
         workflow_record_dir=workflow_record_dir,
+        serving_config=config.serving,
     )
 
 

@@ -168,6 +168,9 @@ class TaskResult:
     e2e_verification_mode: str | None = None
     e2e_skip_reason: str | None = None
     e2e_assertions: dict | None = None
+    # Serving trace aggregation (agentic-serving-bench): set when this task's
+    # serving_trace.jsonl hit the per-file byte cap.
+    serving_trace_truncated: bool | None = None
 
     def apply_agent_run(self, run: "AgentRunResult") -> "TaskResult":
         """Carry an ``AgentRunResult``'s shared fields onto this result.
@@ -239,6 +242,9 @@ class RunMetadata:
     # C3 protocol-reporting: model provider + budget-truncation flag.
     provider: str | None = None
     truncated: bool | None = None
+    # Serving trace aggregation (agentic-serving-bench).
+    serving_trace_truncated: bool | None = None
+    serving_trace_truncated_tasks: list[str] | None = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -272,5 +278,13 @@ def render_summary(results: list[TaskResult]) -> str:
         lines.append(
             f"| {result.task_id} | {result.status} | {result.duration_seconds}s | "
             f"{result.iterations} | {result.tool_calls} | {failure} |"
+        )
+    truncated = sorted(
+        result.task_id for result in results if result.serving_trace_truncated
+    )
+    if truncated:
+        lines.append("")
+        lines.append(
+            "Serving trace truncated for task(s): " + ", ".join(truncated)
         )
     return "\n".join(lines) + "\n"

@@ -115,7 +115,15 @@
 - **后续批次**：逐项下掉与 witnessloop 重合的旧件（原 C.2，**必须等 witnessloop 侧证据齐**，不是勾完 required 就下）。**第一刀已完成并归档**：`retire-manifest-check`（issue [#316](https://github.com/Xingkai98/asterwynd/issues/316)）下掉与 witnessloop 重复的本仓 review manifest 校验；**第二刀已完成并归档**：`retire-manifest-module`（issue #316）删除 legacy 模块、CLI 写通道、受保护规则与忽略项；其余项（`handoff.json` 清理、N.4 schema 统一、归档与 backlog 口径定案）仍未立项。
 依赖关系：阶段 A 与任何改动 `scripts/`、`agent/workflow/`、`.github/workflows/ci.yml` 的 change **互斥**（阶段 A 明确一行不改这些文件），因此本批应与它们错开合入。
 
+### 第十八批：Agentic Serving 系列（#341–#344，A 为前置）
+
+面向 agent 负载的 serving 观测与优化系列，四 change 分级交付。**A `agentic-serving-bench`（issue [#341](https://github.com/Xingkai98/asterwynd/issues/341)）是底座**：交付 `x-asterwynd-*` 请求元数据 header 契约与 `RequestMetadata` 逐请求接口、默认关闭的 `serving-trace/1` 请求级 trace、chat-only `serving-workload/1` 与 open-loop replay driver、TTFT/ITL/SLO/goodput 报告、fresh-endpoint 3 次重复与 serial baseline。B/C/D **均依赖 A 的 metadata 接口**，实现前必须 rebase 到 `agentic-serving-bench/2026-12-03`，PR base 先指向 A 分支（stacked），A 合入后回落到 master；B/C/D 不得另起 `x-nanoserve-*` 主契约。B `agentic-serving-cache`（#342）做 session-aware prefix cache 与 compaction epoch；C `agentic-serving-schedule`（#343）做 priority/deadline-aware 调度；D `agentic-serving-route`（#344）做前缀感知多副本路由。B/C/D 的引擎改动在独立 nanoserve 私有仓库的一个分支/PR；A 不改引擎。数字口径统一为 CPU-only 相对机制对比，不声称 kernel/量化收益。
+
 ## 未实现队列
+
+### 第二十一批：Agentic Serving 请求级 trace 与回放 benchmark（#341）
+
+- `agentic-serving-bench`（issue [#341](https://github.com/Xingkai98/asterwynd/issues/341)）：**待实现**（planning 完成，待独立 grill-adversarial PASS）。A/B/C/D agentic-serving 系列的 A 底座，**目标**是让 agent 请求级 serving 指标（TTFT/ITL/TPOT、SLO 达成率、goodput、prefix 命中、tokens/s）可采集、可回放、可对比。**交付**：① canonical `x-asterwynd-*` header（session/prefix-group/prefix-epoch/workflow/node/priority/deadline + x-request-id）+ `RequestMetadata` 逐请求 ContextVar 接口，配置门控默认关闭，B/C/D 复用；② `serving-trace/1` 独立 append-only JSONL（不扩展现有 trace.json 1.1），AgentLoop 生命周期 + OpenAI SSE 语义层双层插桩，默认关闭、observer 异常全吞、取消 finally 补记录、溢出显式标记；TTFT 取首个语义输出 delta（content/reasoning/tool_calls），role/空/finish/usage chunk 不计，另报 ITL/TPOT/chunk 数；③ chat-only `serving-workload/1` loader（`tools`/`tool_calls`/`tool_choice`/`role=tool`/非字符串 content 显式拒绝，不静默降级）+ trace→shape 导出；④ open-loop replay driver（绝对 arrival、dispatch lag、freshness `/stats.requests_started==0`、endpoint-command 每 repeat 新进程）+ 客户端 TTFT/ITL 测量；⑤ 指标/SLO/goodput（vLLM/GenAI-Perf 同口径三键 ttft/tpot/e2el）+ JSON/Markdown 报告 + 3 次 fresh repeat 中位 + serial vs scheduled baseline；⑥ `docs/agentic-serving.md`、`docs/benchmark-plan.md`、README/README_EN、interview-script。**Non-Goals**：不改 NanoServe 引擎、不做 exact payload capture/replay、不回放工具流量、不做 Anthropic wire 指标、不纳入 llama.cpp、不做 GPU/kernel/量化结论、不做 USD/HTML/多副本路由。**验收**：一条命令可复现；fake 注入延迟测量正确性校验；NanoServe `--tiny` 冒烟；定向测试不依赖真实网络；CPU-only 标注。research_tier = full。grill Q1–Q7 已由用户预授权按推荐答案收敛（2026-12-03），实现前仍需 `grill-adversarial.md` PASS。
 
 ### 第二十批：workflow foreach 预算截断可见性（#286）
 

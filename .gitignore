@@ -15,6 +15,7 @@ myagent.yaml
 *.db.understand-anything/
 logs/
 benchmarks/runs/
+benchmarks/serving-runs/
 benchmarks/swebench_candidates.json
 *.external_repo/
 .gold-check*

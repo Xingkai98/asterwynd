@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="780" viewBox="0 0 1160 780" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Source Han Sans SC','Helvetica Neue',Arial,sans-serif">
+  <title id="title">Agentic Serving 四层架构：asterwynd 契约与 trace、open-loop replay、NanoServe 路由、prefix cache 与调度</title>
+  <desc id="desc">从 asterwynd 的 x-asterwynd 元数据与 serving-trace 出发，经 open-loop replay 和 NanoServe router，到达带 session pin 与 priority/deadline 调度的 NanoServe 副本；底部列出 A/B/C/D 已提交的 CPU-only 相对机制对比数字。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="780" fill="#f8fafc"/>
+  <text x="24" y="36" font-size="21" font-weight="bold" fill="#0f172a">Agentic Serving：从 Agent 负载到推理引擎的四层证据链</text>
+  <text x="24" y="62" font-size="13" fill="#475569">CPU-only · tiny/随机权重 · 固定 seed · 同机相对机制对比 · A 为 n=4 协议证据 · 实现已提交，PR 待发起</text>
+
+  <!-- Layer 1: asterwynd runtime / A contract -->
+  <rect x="24" y="90" width="244" height="222" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+  <text x="42" y="118" font-size="16" font-weight="bold" fill="#0c4a6e">asterwynd runtime（A）</text>
+  <text x="42" y="144" font-size="12.5" fill="#0c4a6e">RequestMetadata + MetadataOverrides</text>
+  <text x="42" y="166" font-size="12.5" fill="#0c4a6e">稳定 root session / workflow / node</text>
+  <text x="42" y="188" font-size="12.5" fill="#0c4a6e">StablePrefixPlan → prefix_group</text>
+  <text x="42" y="210" font-size="12.5" fill="#0c4a6e">serving-trace/1（默认关闭）</text>
+  <text x="42" y="232" font-size="12" fill="#0369a1">x-asterwynd-*（配置门控）</text>
+  <rect x="38" y="246" width="216" height="50" rx="7" fill="#ffffff" stroke="#7dd3fc"/>
+  <text x="50" y="266" font-size="12" font-weight="bold" fill="#0c4a6e">A 协议证据（n=4）</text>
+  <text x="50" y="284" font-size="12" fill="#0c4a6e">arrival TTFT p50 205.3 / 522.1 ms</text>
+
+  <!-- Layer 2: replay -->
+  <rect x="296" y="90" width="244" height="222" rx="10" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="314" y="118" font-size="16" font-weight="bold" fill="#14532d">benchmark-serving（A）</text>
+  <text x="314" y="144" font-size="12.5" fill="#14532d">serving-workload/1（chat-only）</text>
+  <text x="314" y="166" font-size="12.5" fill="#14532d">open-loop 绝对 arrival_ms</text>
+  <text x="314" y="188" font-size="12.5" fill="#14532d">queue delay + service TTFT</text>
+  <text x="314" y="210" font-size="12.5" fill="#14532d">pooled ITL / SLO / goodput</text>
+  <text x="314" y="232" font-size="12" fill="#15803d">fresh endpoint 3 repeats + serial</text>
+  <rect x="310" y="246" width="216" height="50" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="322" y="266" font-size="12" font-weight="bold" fill="#14532d">双口径：排队不隐藏</text>
+  <text x="322" y="284" font-size="12" fill="#14532d">serial service 105.6 / arrival 522.1</text>
+
+  <!-- Layer 3: router D -->
+  <rect x="568" y="90" width="244" height="222" rx="10" fill="#fef3c7" stroke="#d97706"/>
+  <text x="586" y="118" font-size="16" font-weight="bold" fill="#78350f">NanoServe router（D）</text>
+  <text x="586" y="144" font-size="12.5" fill="#78350f">RR | prefix_affinity | random</text>
+  <text x="586" y="166" font-size="12.5" fill="#78350f">session 粘性 LRU + rendezvous</text>
+  <text x="586" y="188" font-size="12.5" fill="#78350f">负载兜底；提交窗口重试 ≤2</text>
+  <text x="586" y="210" font-size="12.5" fill="#78350f">SSE 原样转发；/ready + abort</text>
+  <text x="586" y="232" font-size="12" fill="#92400e">命中率主指标；TTFT 次之</text>
+  <rect x="582" y="246" width="216" height="50" rx="7" fill="#ffffff" stroke="#fcd34d"/>
+  <text x="594" y="266" font-size="12" font-weight="bold" fill="#78350f">2 副本 · 3 次重复中位</text>
+  <text x="594" y="284" font-size="12" fill="#78350f">W1 7.4% → 40.9%；W2 53.3% → 62.8%</text>
+
+  <!-- Layer 4: replicas B/C -->
+  <rect x="840" y="90" width="296" height="104" rx="10" fill="#fee2e2" stroke="#dc2626"/>
+  <text x="858" y="114" font-size="15" font-weight="bold" fill="#7f1d1d">NanoServe replica · B</text>
+  <text x="858" y="134" font-size="12.5" fill="#7f1d1d">prefix cache + session pin lease</text>
+  <text x="858" y="152" font-size="12.5" fill="#7f1d1d">epoch / TTL / cap / priority 回收</text>
+  <text x="858" y="172" font-size="11.5" fill="#b91c1c">pressure 命中 96 vs 0 / session</text>
+  <text x="858" y="190" font-size="11.5" fill="#b91c1c">TTFT p50 228.99 → 146.94 ms（4/4）</text>
+
+  <rect x="840" y="208" width="296" height="104" rx="10" fill="#ede9fe" stroke="#7c3aed"/>
+  <text x="858" y="234" font-size="15" font-weight="bold" fill="#4c1d95">NanoServe replica · C</text>
+  <text x="858" y="256" font-size="12.5" fill="#4c1d95">priority / deadline + aging</text>
+  <text x="858" y="276" font-size="12.5" fill="#4c1d95">starvation guard；prefill 进度保证</text>
+  <text x="858" y="296" font-size="12" fill="#6d28d9">高优先级 TTFT p50 1737.39 → 369.66 ms</text>
+
+  <!-- flow arrows -->
+  <line x1="268" y1="200" x2="292" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="268" y="190" font-size="11" fill="#475569">trace / workload</text>
+  <line x1="540" y1="200" x2="564" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="540" y="190" font-size="11" fill="#475569">HTTP + headers</text>
+  <line x1="812" y1="200" x2="836" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="812" y="190" font-size="11" fill="#475569">affinity</text>
+
+  <!-- evidence panel -->
+  <rect x="24" y="338" width="1112" height="266" rx="10" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="44" y="366" font-size="16" font-weight="bold" fill="#0f172a">已提交基准（2026-12-03，CPU-only，固定 seed，3 次重复中位）</text>
+
+  <rect x="44" y="382" width="250" height="204" rx="8" fill="#f0f9ff" stroke="#bae6fd"/>
+  <text x="58" y="406" font-size="14" font-weight="bold" fill="#0c4a6e">A · trace/replay 协议</text>
+  <text x="58" y="430" font-size="12" fill="#0c4a6e">4 请求 × 8 token · n=4</text>
+  <text x="58" y="452" font-size="12" fill="#0c4a6e">arrival p50 205.3 / 522.1 ms</text>
+  <text x="58" y="474" font-size="12" fill="#0c4a6e">service p50 204.5 / 105.6 ms</text>
+  <text x="58" y="496" font-size="12" fill="#0c4a6e">scheduled / serial</text>
+  <text x="58" y="520" font-size="11.5" fill="#0369a1">协议证据，不是引擎收益</text>
+  <text x="58" y="544" font-size="11" fill="#334155">产物：asterwynd</text>
+  <text x="58" y="562" font-size="11" fill="#334155">benchmarks/results/</text>
+  <text x="58" y="580" font-size="11" fill="#334155">serving_2026-12-03/</text>
+
+  <rect x="310" y="382" width="250" height="204" rx="8" fill="#f0fdf4" stroke="#bbf7d0"/>
+  <text x="324" y="406" font-size="14" font-weight="bold" fill="#14532d">B · session prefix cache</text>
+  <text x="324" y="430" font-size="12" fill="#14532d">4 sessions × 3 · n=12</text>
+  <text x="324" y="452" font-size="12" fill="#14532d">pressure turn-2 命中 96 vs 0</text>
+  <text x="324" y="474" font-size="12" fill="#14532d">tokens/session（4/4）</text>
+  <text x="324" y="496" font-size="12" fill="#14532d">TTFT p50 228.99 → 146.94 ms</text>
+  <text x="324" y="520" font-size="11.5" fill="#15803d">pin 头部块跨 filler 存活</text>
+  <text x="324" y="544" font-size="11" fill="#334155">产物：NanoServe</text>
+  <text x="324" y="562" font-size="11" fill="#334155">benchmarks/results/</text>
+  <text x="324" y="580" font-size="11" fill="#334155">session_cache.{json,md}</text>
+
+  <rect x="576" y="382" width="250" height="204" rx="8" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="590" y="406" font-size="14" font-weight="bold" fill="#78350f">C · workflow-aware 调度</text>
+  <text x="590" y="430" font-size="12" fill="#78350f">12 请求 · n=12 · seed=400</text>
+  <text x="590" y="452" font-size="12" fill="#78350f">高优先级 TTFT p50</text>
+  <text x="590" y="474" font-size="12" fill="#78350f">1737.39 → 369.66 ms</text>
+  <text x="590" y="496" font-size="12" fill="#78350f">p99 2598.92 → 445.93 ms</text>
+  <text x="590" y="520" font-size="11.5" fill="#92400e">aging + starvation guard</text>
+  <text x="590" y="544" font-size="11" fill="#334155">产物：NanoServe</text>
+  <text x="590" y="562" font-size="11" fill="#334155">benchmarks/results/</text>
+  <text x="590" y="580" font-size="11" fill="#334155">scheduling.{json,md}</text>
+
+  <rect x="842" y="382" width="276" height="204" rx="8" fill="#faf5ff" stroke="#ddd6fe"/>
+  <text x="856" y="406" font-size="14" font-weight="bold" fill="#4c1d95">D · prefix-affinity 路由</text>
+  <text x="856" y="430" font-size="12" fill="#4c1d95">2 副本 · 3 次重复中位</text>
+  <text x="856" y="452" font-size="12" fill="#4c1d95">W1 命中 7.4% → 40.9%</text>
+  <text x="856" y="474" font-size="12" fill="#4c1d95">W2 命中 53.3% → 62.8%</text>
+  <text x="856" y="496" font-size="12" fill="#4c1d95">W2 p99 1070.73 → 750.66 ms</text>
+  <text x="856" y="520" font-size="11.5" fill="#6d28d9">代价：份额 100%/0%，p50 变差</text>
+  <text x="856" y="544" font-size="11" fill="#334155">产物：NanoServe</text>
+  <text x="856" y="562" font-size="11" fill="#334155">benchmarks/results/</text>
+  <text x="856" y="580" font-size="11" fill="#334155">router_2026-12-03.{json,md}</text>
+
+  <!-- boundary strip -->
+  <rect x="24" y="626" width="1112" height="128" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="44" y="654" font-size="14" font-weight="bold" fill="#0f172a">边界与非声明</text>
+  <text x="44" y="678" font-size="12" fill="#334155">A：n=4 只证明 fresh-endpoint、open-loop、arrival-based 双口径与 raw 保留可运行；不用于引擎收益。B/C/D：CPU-only 同机相对机制对比，不跨硬件/provider，不声称统计显著。</text>
+  <text x="44" y="700" font-size="12" fill="#334155">p99 在 n&lt;100 时接近最大值，仅作参考；不包含 kernel / 量化 / GPU 结论；NanoServe chat 是 chat-only，A 的 replay 是 shape replay，不是 exact payload replay。</text>
+  <text x="44" y="722" font-size="12" fill="#334155">四个 change 已提交在各自分支；A 的 building review 修复待复验，B/C/D 仍有后续复验记录；PR 尚未发起，合入前以 PR 最终审阅结论为准。</text>
+  <text x="44" y="742" font-size="11.5" fill="#64748b">完整表格、复现命令与代码入口：docs/agentic-serving.md · 面试一页纸：docs/interview-script/agentic-serving.md</text>
+</svg>

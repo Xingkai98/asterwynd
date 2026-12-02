@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "agentic-serving-bench",
+  "stage": "grill-adversarial",
+  "reviewer_run_id": "adversarial-agentic-serving-bench-2026-12-03",
+  "author_run_id": "plan-agentic-serving-bench-2026-12-03",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "fda15ee2e6a50e0d947f8706f1c2d6aaa27f5621",
+  "tasks_hash": "99571969f90992122dc604eacea71fe03448c4600b25c111f1f796169f1376dc",
+  "spec_hash": "591710758ff5d242761ffd19ee97704295f34fc7e99125b02e6855e910f0f5ba",
+  "diff_hash": "80298f979884745435695c2be317eebc33a09a3fcdb9249816e70d34107fd09f",
+  "report_hash": "8f318a205141d273a6042a303459bbd2f8f76cf5dd62588f6d94ade4fb62cb4e",
+  "report_path": "reviews/grill-adversarial.md"
+}

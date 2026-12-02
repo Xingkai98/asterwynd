@@ -61,6 +61,35 @@ def has_swebench(results: list[TaskResult]) -> bool:
     return any(r.task_family == "swebench" for r in results)
 
 
+def serving_trace_rows(results: list[TaskResult]) -> list[tuple[str, str]]:
+    """Disclosure rows for per-task ``serving_trace.jsonl`` truncation.
+
+    ``serving.trace_enabled=false`` (or old artifacts) leaves the field ``None``
+    and renders "not enabled"; a truncated task is called out by id so the
+    aggregated evaluation report does not silently hide incomplete traces.
+    """
+    truncated = sorted(
+        {
+            result.task_id
+            for result in results
+            if getattr(result, "serving_trace_truncated", None)
+        }
+    )
+    if truncated:
+        return [
+            ("serving_trace_truncated", "true"),
+            ("truncated_tasks", ", ".join(truncated)),
+        ]
+    enabled = any(
+        getattr(result, "serving_trace_truncated", None) is not None
+        for result in results
+    )
+    return [
+        ("serving_trace_truncated", "false" if enabled else "not enabled"),
+        ("truncated_tasks", "-"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Data extraction
 # ---------------------------------------------------------------------------
@@ -303,6 +332,16 @@ def markdown_disclosure_sections(ctx: DisclosureContext) -> list[tuple[str, str]
         )
     )
 
+    sections.append(
+        (
+            "## Serving Trace 可用性",
+            _md_table(
+                ["项", "值"],
+                [tuple(r) for r in serving_trace_rows(ctx.results)],
+            ),
+        )
+    )
+
     if has_swebench(ctx.results):
         sections.append(
             (
@@ -421,6 +460,15 @@ def html_disclosure_sections(ctx: DisclosureContext) -> list[tuple[str, str]]:
 
     sections.append(
         ("<h2>报告元组</h2>", _html_table(["字段", "值"], [tuple(r) for r in report_tuple_rows(ctx.metadata)]))
+    )
+    sections.append(
+        (
+            "<h2>Serving Trace 可用性</h2>",
+            _html_table(
+                ["项", "值"],
+                [tuple(r) for r in serving_trace_rows(ctx.results)],
+            ),
+        )
     )
     if has_swebench(ctx.results):
         sections.append(

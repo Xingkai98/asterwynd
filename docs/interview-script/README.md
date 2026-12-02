@@ -51,6 +51,12 @@
 |---|------|--------|
 | [Q15](questions/Q15-memory-reversibility.md) | 记忆可逆性坑 | mem0 转向 ADD-only → 我们 git 对冲 |
 
+### 补充：跨 change 底座（服务化能力线）
+
+| 材料 | 一句话 |
+|------|--------|
+| [agentic-serving.md](agentic-serving.md) | 请求级 serving trace/replay、session prefix cache、workflow-aware 调度、prefix-affinity 路由与 A/B/C/D 真实数字 |
+
 ## 维护约束
 
 每次有新的设计或架构变更后，应检查本目录中对应问题是否需更新讲稿与代码走读；若变更引入新能力线，可新增问题文件。该约束为建议，不设机械门禁。

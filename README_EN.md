@@ -136,6 +136,21 @@ Not "looks correct", but a chain of evidence:
 
 ---
 
+### 7 · Agentic Serving -- bringing agent request shapes into the inference engine
+
+Asterwynd does not just call an LLM: it brings multi-turn sessions, shared prefixes, parallel subagents, and workflow critical paths into the self-built **NanoServe** inference engine. The two repositories decouple through one set of optional `x-asterwynd-*` HTTP headers, forming an A/B/C/D evidence chain:
+
+- **A · trace/replay protocol**: client contract + `serving-trace/1` + chat-only open-loop replay. NanoServe `--tiny` 4-request smoke (3 fresh repeats + serial baseline, n=4, **protocol evidence, not an engine-benefit claim**): serial service TTFT p50 105.6ms, arrival TTFT 522.1ms; scheduled 204.5 / 205.3ms -- queueing is exposed by arrival-based metrics.
+- **B · session-aware prefix cache**: session pin lease + prefix epoch + TTL/cap/priority reclaim. Pressure group turn-2 hits **96 tokens/session (4/4)**, versus 0 without pins; TTFT p50 **228.99 -> 146.94ms** (n=12).
+- **C · workflow-aware scheduling**: DAG structural priority + priority/deadline ordering + aging/starvation guard. High-priority TTFT p50/p99 **1737.39/2598.92 -> 369.66/445.93ms** (n=12).
+- **D · prefix-affinity routing**: standalone router + rendezvous/session stickiness + load fallback. W1 shared-prefix hit ratio **7.4% -> 40.9%**; W2 multi-turn tail **53.3% -> 62.8%** (2 replicas; hit ratio is the primary evidence).
+
+All numbers are **CPU-only, tiny/random-weight, fixed-seed, same-host relative mechanism comparisons**; they do not represent GPU, kernel, quantization, or production SLO claims. A's n=4 only proves the protocol runs; B/C/D do not claim statistical significance. The four changes' implementations and benchmarks are committed on their branches; PRs are pending.
+
+-> [Full document](./docs/agentic-serving.md) · [Interview one-pager](./docs/interview-script/agentic-serving.md) · [Architecture figure](./docs/figures/agentic-serving.svg) · [Benchmark plan](./docs/benchmark-plan.md) · [NanoServe](https://github.com/Xingkai98/nanoserve)
+
+---
+
 ## Built by an Agent, for an Agent
 
 Asterwynd develops itself with **an engineering loop it defines itself** -- not a one-off demo, but a standing development discipline:
@@ -176,6 +191,13 @@ uv run asterwynd benchmark benchmarks/tasks \
   --agent fake --source-repo . --runs-dir /tmp/smoke \
   --fake-edit-file README.md \
   --fake-old-string 'Asterwynd' --fake-new-string 'Asterwynd Coding Agent'
+
+# Serving replay (chat-only; arrival-based TTFT/ITL/goodput)
+# Requires NanoServe to be importable (e.g. PYTHONPATH=/path/to/nanoserve)
+uv run asterwynd benchmark-serving \
+  --workload benchmarks/serving-workloads/smoke.json \
+  --endpoint-command "python -m nanoserve.server --tiny --port {port}" \
+  --repeats 3 --baseline serial --runs-dir /tmp/serving-runs
 ```
 
 `uv run` is the recommended environment isolation (more reproducible dependencies), not a requirement to run the app -- when the environment is ready, `asterwynd run "Hello"` / `pytest -q` are equivalent.
@@ -445,6 +467,7 @@ The report gains a separate workflow orchestration section (redundancy / graph s
 | [Interview Script](./docs/interview-script/README.md) | Layered script + code walkthrough |
 | [Change Backlog](./docs/openspec-change-backlog.md) | Unimplemented OpenSpec changes and suggested order |
 | [Benchmark Plan](./docs/benchmark-plan.md) | Task set, runner, metrics, and result design |
+| [Agentic Serving](./docs/agentic-serving.md) | A/B/C/D contract, trace/replay, cache/scheduling/router, benchmarks, reproduction |
 
 ## Tech Stack
 
