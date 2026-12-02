@@ -385,6 +385,27 @@ class WorkflowBudgetConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowServingConfig:
+    """Workflow 派生 serving 元数据策略（change ``agentic-serving-schedule``，D6）。
+
+    **默认关闭**，且 ``enabled`` 只控制是否把 workflow 结构派生字段填入 A 的
+    ``MetadataOverrides``；header 的实际发射由 A 的 ``serving.emit_metadata_headers``
+    唯一门控（两者 AND，C 不新增第二条 header 路径）。
+
+    ``workflow_deadline_s`` 是 workflow ``run()`` 启动起的相对预算；每个请求发送时
+    按 monotonic 剩余时间换算成相对 TTL。``base_priority`` / ``critical_bonus`` /
+    ``depth_cap`` 参与 ``base + bonus(关键路径) + min(upstream_depth, cap)``，派生的
+    priority 钳到 ``[0, 9]``。
+    """
+
+    enabled: bool = False
+    workflow_deadline_s: float | None = None
+    base_priority: int = 0
+    critical_bonus: int = 3
+    depth_cap: int = 6
+
+
+@dataclass(frozen=True)
 class WorkflowLimitsConfig:
     """Workflow DSL 的三闸默认值（change ``workflow-dsl-scheduler``，D6/Q5）。
 
@@ -404,6 +425,7 @@ class WorkflowLimitsConfig:
     max_runs: int = 300
     aggregation: AggregationConfig = field(default_factory=AggregationConfig)
     budget: WorkflowBudgetConfig = field(default_factory=WorkflowBudgetConfig)
+    serving: WorkflowServingConfig = field(default_factory=WorkflowServingConfig)
 
 
 @dataclass(frozen=True)
@@ -1839,6 +1861,12 @@ def _parse_workflow_limits(raw: Any, path: Path) -> WorkflowLimitsConfig:
         budget=_parse_workflow_budget(
             _require_section(mapping, "budget", path, "subagents.workflow.budget"), path
         ),
+        serving=_parse_workflow_serving(
+            _require_section(
+                mapping, "serving", path, "subagents.workflow.serving"
+            ),
+            path,
+        ),
     )
 
 
@@ -1876,6 +1904,65 @@ def _parse_workflow_budget(raw: Any, path: Path) -> WorkflowBudgetConfig:
             "subagents.workflow.budget.max_wall_time_s",
             path=path,
         ),
+    )
+
+
+def _parse_workflow_serving(raw: Any, path: Path) -> WorkflowServingConfig:
+    """逐字段解析 ``subagents.workflow.serving``（change agentic-serving-schedule）。
+
+    与 A 的契约保持一致：``enabled`` 只控制 C 的派生/填充，不控制 header 传输；
+    所有非法值 fail fast（不静默部分默认）。``critical_bonus + depth_cap <= 9``
+    保证结构分档不会天然越界（base_priority 仍可叠加，派生时钳到 9）。
+    """
+    mapping = _expect_mapping(raw, path, "subagents.workflow.serving")
+    allowed = {
+        "enabled",
+        "workflow_deadline_s",
+        "base_priority",
+        "critical_bonus",
+        "depth_cap",
+    }
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown subagents.workflow.serving keys: {', '.join(unknown)}"
+        )
+
+    enabled = mapping.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError(
+            f"{path}: subagents.workflow.serving.enabled must be a boolean"
+        )
+
+    deadline = mapping.get("workflow_deadline_s")
+    if deadline is not None:
+        deadline = _parse_positive_float(
+            deadline, "subagents.workflow.serving.workflow_deadline_s", path=path
+        )
+
+    def _band_int(name: str, default: int) -> int:
+        value = mapping.get(name, default)
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 9:
+            raise ConfigError(
+                f"{path}: subagents.workflow.serving.{name} must be an integer in 0..9"
+            )
+        return value
+
+    base_priority = _band_int("base_priority", 0)
+    critical_bonus = _band_int("critical_bonus", 3)
+    depth_cap = _band_int("depth_cap", 6)
+    if critical_bonus + depth_cap > 9:
+        raise ConfigError(
+            f"{path}: subagents.workflow.serving.critical_bonus + depth_cap "
+            "must be <= 9"
+        )
+
+    return WorkflowServingConfig(
+        enabled=enabled,
+        workflow_deadline_s=deadline,
+        base_priority=base_priority,
+        critical_bonus=critical_bonus,
+        depth_cap=depth_cap,
     )
 
 

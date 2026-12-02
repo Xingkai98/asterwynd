@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "agentic-serving-schedule",
+  "stage": "building",
+  "reviewer_run_id": "building-agentic-serving-schedule-2026-12-03",
+  "author_run_id": "impl-agentic-serving-schedule-2026-12-03",
+  "base_sha": "ebc1d9efc19db346a603a2ed24fd249464b01290",
+  "head_sha": "29a799f94fa514a3e6681851b7b16ad8d5c74c7d",
+  "tasks_hash": "dc53bcd934aedbcee1c56896c095c9778ce77ba2680113d23038eb64dc7d71ee",
+  "spec_hash": "413352af3b41db15a85e0a870ee11d57cbf99ca73aed7608edce684fd537ab91",
+  "diff_hash": "e607ba9380c400da9cb22756bcc566f09be998bc5c7128cada7b41132fc725cd",
+  "report_hash": "707fc7115def27205b395073de02f6f0bab7ad513eb5a8f94a66c5bf856b656c",
+  "report_path": "reviews/building-review.md"
+}
