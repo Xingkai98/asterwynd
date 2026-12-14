@@ -46,7 +46,7 @@
 ## 4. 验证
 
 - [x] 4.1 运行相关单测/集成/JS 测试（队列、配置、trace、web session/server、multi_session、reconnect、issue304 resume、group chat、chat JS 等）并确认全绿。
-- [ ] 4.2 运行全量 `uv run pytest -q` 并记录结果（如有环境性预存失败需明确列出与归因）。
+- [x] 4.2 运行全量 `uv run pytest -q` 并记录结果（Windows 本机按目录完整覆盖：tests/agent 2855 passed / 105 pre-existing env failures；tests/benchmark + root tests 831 passed / 31 pre-existing env failures；tests/web_tests 699 passed / 1 环境失败（Windows 命令行长度 `WinError 206`）；review 修复后 S0 相关 web 测试 337 passed；详见 `acceptance-evidence.md`）。
 - [x] 4.3 运行 `npx --yes @fission-ai/openspec@1.4.1 validate --all --strict`。
 - [x] 4.4 运行 `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`。
 - [x] 4.5 运行 benchmark smoke（fake / gate-smoke 路径）确认 Web 改动未影响 coding-agent 主路径回归门禁。

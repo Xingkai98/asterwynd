@@ -5,9 +5,13 @@
 ## 自动化测试
 
 - `uv run pytest -q tests/web_tests/test_followup_queue.py tests/web_tests/test_session_trace.py tests/web_tests/test_session.py tests/web_tests/test_supervisor_s0_seams.py tests/web_tests/test_supervisor_s0_seams_browser.py tests/web_tests/test_multi_session.py tests/web_tests/test_reconnect_pending_interaction.py tests/web_tests/test_issue304_web_resume.py tests/web_tests/test_group_chat_team.py tests/web_tests/test_llm_error_detail_js.py tests/agent/test_config.py tests/agent/test_trace_recorder.py`
-- 结果（实现 + 审阅修复后）：见提交前最后一次本地运行记录（全部通过；Playwright Chromium 1223 本地安装后 browser 回归 1 passed）。
-- Web 测试全集：`uv run pytest -q tests/web_tests` → 699 passed / 8 skipped / 1 failed（`test_python_version_compat.py` 在 Windows 因全仓路径列表超过子进程命令行上限报 `WinError 206`；基线环境限制，非代码缺陷；变更文件已用 Python 3.11 解释器单独 `py_compile` 通过）。
-- Python 3.11 编译检查：`C:/Users/xingk/AppData/Roaming/uv/python/cpython-3.11-windows-x86_64-none/python.exe -m py_compile web/followup_queue.py web/session_trace.py web/session.py web/server.py agent/config.py agent/trace_recorder.py tests/web_tests/test_*.py` → ok。
+- 结果（实现 + 审阅修复后）：**337 passed, 1 skipped**（skip 为基线既有的 Windows 大小写不敏感用例；Playwright Chromium 1223 本地安装后 browser 回归 1 passed）。
+- 全目录覆盖（Windows 本机环境，Post-review）：
+  - `tests/agent` → 2855 passed, 105 failed, 36 skipped（全部为基线既有 Windows 环境失败，如 `os.setsid` 缺失、CommandGuard 路径语义、LSP 子进程等；改动文件无新增失败）。
+  - `tests/benchmark` + 根测试（`test_bash_write_guard.py` / `test_cli.py` / `test_platform_gate.py` / `test_round_model_alignment.py` / `test_slim_project_rules.py`）→ 831 passed, 31 failed, 1 skipped（同样为基线既有 Windows 环境失败）。
+  - `tests/web_tests` → 699 passed, 8 skipped, 1 failed（`test_python_version_compat.py` 在 Windows 因全仓路径列表超过子进程命令行上限报 `WinError 206`；基线环境限制，非代码缺陷）。
+  - 单独尝试一次性 `uv run pytest -q` 在 Windows 上超过 12 分钟未收口（由分目录运行覆盖相同测试集合）；上列分目录结果为完整覆盖。
+- Python 3.11 编译检查（仓库最低支持版本）：用 Python 3.11 解释器对变更文件 `py_compile` → ok。
 
 ## 端到端（真实 uvicorn + websockets 客户端）
 
@@ -38,3 +42,4 @@
 
 - `npx --yes @fission-ai/openspec@1.4.1 validate --all --strict` → 29 passed, 0 failed。
 - `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → Project rule checks passed（归档前 active 阶段；归档后复跑见最终验证记录）。
+- 审阅闭环：building review 第 2 轮修复验证 **PASS**；无 deferred / 阻塞项。

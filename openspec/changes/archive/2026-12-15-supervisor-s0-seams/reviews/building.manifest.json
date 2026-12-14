@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-15-supervisor-s0-seams",
+  "stage": "building",
+  "reviewer_run_id": "building-reviewer-2026-12-15-supervisor-s0-seams-bf41753ac51c",
+  "author_run_id": "building-author-2026-12-15-supervisor-s0-seams-bf41753ac51c",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "bf41753ac51cdc2d64fe79b50020b1ab9b3ba9f5",
+  "tasks_hash": "a0a8c7c0b774a1b76e02c31e48235954003b5946f7d82eb61fbda3c61a0af114",
+  "spec_hash": "9359a262739dc8b2ff4095c4eae0f5c9d50ed4242a01b98452bc0637c5d99a47",
+  "diff_hash": "8ac43d29a54e2d7a780bc2789e4d2ecfe9e5ba8bc20b11deae0ed255da7c0c1c",
+  "report_hash": "3b2a2560d7413f054e407439eeb7424786938b5e98b18459de3de76c59fb5e6e",
+  "report_path": "reviews/building-review.md"
+}
