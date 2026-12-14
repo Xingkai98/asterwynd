@@ -1,6 +1,6 @@
-# Bullet 面试讲稿合集（1-7）
+# Bullet 面试讲稿合集（1-8）
 
-> 七条简历 bullet 的面试讲稿合集。每条含主讲述稿（~400-450 字）+ 系列追问与回答，讲法与代码走读互补。
+> 八条简历 bullet 的面试讲稿合集。每条含主讲述稿（~400-450 字）+ 系列追问与回答，讲法与代码走读互补。
 > 简历原文见 [resume-bullets.md](./resume-bullets.md)。代码走读见 [walkthrough.md](./walkthrough.md)。
 
 - **Bullet 1** · AgentLoop 核心循环
@@ -10,6 +10,7 @@
 - **Bullet 5** · 长期记忆系统
 - **Bullet 6** · 3 层纵深防御安全体系
 - **Bullet 7** · 全链路可观测体系与 Benchmark 评测闭环
+- **Bullet 8** · RSI 自演进 Playbook
 
 
 ---
@@ -589,3 +590,69 @@ compare.py 是独立 CLI，输入是多个 run 目录，输出 Markdown 和 HTML
 三个指标回答三个不同的问题。**pass@1** 是用户实际获得的——把有效轮次里通过的比例直接算出来，它是"开箱即用的体验"。**pass@k** 是能力上限——同一个任务跑 k 次至少一次通过的组合概率（Chen et al. 2021），回答"如果允许重试，这个 agent 能不能解决"。**pass^k** 是可靠性——要求一个任务的全部有效轮都通过才算成功，回答"能不能稳定复现"，这是 CI 门禁和工程交付最关心的。
 
 成本为什么用 cache-aware 定价？因为 Agent 系统的真实账单里 cache hit 占比很高——稳定前缀（system + 工具 schema）每轮重复发送，命中 cache 的价格只有 fresh input 的 10%。如果只用两档定价，同一任务不同前缀命中率的成本会被系统性低估或高估，$/resolved-task 就不可比。四档定价（fresh / cache read / cache write / output）+ `PRICING_TABLE_VERSION` 版本戳，让成本数字可追溯、可复现。
+
+---
+
+## Bullet 8 面试讲稿：RSI 自演进 Playbook
+
+> 实现有界递归自改进（RSI）Playbook 自演进系统：trace/benchmark 失败经验挖掘（模式分类、脱敏、去重）→ 证据绑定 Reflector（Heuristic/LLM 严格 JSON）→ 确定性 Curator 增量 delta（pinned safety、体积/去重/分句级反奖励黑客护栏）→ 内容哈希档案与谱系 + Pareto 前沿 + DGM 子代反向加权父代采样 → train/gate/sealed 隔离评估 + 任务树快照哈希防篡改 + McNemar/bootstrap 两阶段零回归门禁 → 默认人工审批 promote + 原子 rollback + append-only 审计 → 配置门控的 P2 cacheable context 注入（保 Prompt Cache 前缀）与 `asterwynd rsi` CLI；不改源码/权重/evaluator，默认关闭零回归
+
+---
+
+### 主讲述稿（~450 字）
+
+RSI 是 2025–2026 年 Agent 方向最热的话题之一，我调研了 DGM（Darwin Gödel Machine，档案+谱系+开放探索）、ACE（结构化 playbook 增量 delta 防 context collapse）、GEPA（执行轨迹自然语言反思 + Pareto 前沿）、以及 RSIHub / A-Evolve 的三段数据划分和 holdout 回滚思路后，在 Asterwynd 里落地了一个**有边界**的 RSI 闭环。
+
+核心判断是：自改进最大的风险不是模型不会改，而是改错了看不出来、回不去。所以我把演进面限制在**结构化 Playbook 数据工件**——固定 section、有界 bullet、每条带 evidence_ids，不碰模型权重、源码、测试和 evaluator。
+
+闭环是五段：第一，从 benchmark 的 `result.json` / `trace.json` 挖掘失败经验，做脱敏（先脱敏后截断）、去重累计 occurrences、split 隔离；第二，Reflector 基于这些经验生成 ADD/UPDATE/REMOVE 增量 delta（有离线的 Heuristic 和复用项目 LLM Protocol 的严格 JSON 版本）；第三，确定性 Curator 校验证据引用、pinned 安全条目不可改、体积与 remove 上限、Unicode/CJK 去重和分句级反奖励黑客扫描；第四，候选以内容哈希落盘，维护 parent_id/generation 谱系，用 Pareto 前沿保留多样性，父代采样用 DGM 式的「成功率加权 × 子代反向加权」；第五，train 只用于反馈，gate 做零回归+严格提升（可开 McNemar 显著性），只有 gate 通过者才评估 sealed，sealed 零回归才 eligible，默认还要人工 `promote`，支持原子 `rollback` 与 append-only 事件审计。
+
+运行时注入通过 P2 cacheable/static 的 `PlaybookSource`，位置固定在 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前，保证 cacheable 前缀连续不破坏 Prompt Cache；默认 `rsi.enabled=false` 零行为变化。
+
+---
+
+### 追问 1：为什么只改 Playbook，不改源码？DGM 不就是改代码吗？
+
+**回答（~250 字）：**
+
+DGM 确实自改源码，但它的实验是在强沙箱和人工监督下跑了几十轮、每轮还要完整编译和跑 benchmark 的。放到通用本地 agent 里，源码自改的攻击面和回滚成本都太高——模型可能改掉评测、依赖或安全边界，而用户拿到的只是一个不可信的二进制。
+
+我选择 Playbook 数据面有三个理由：第一，它天然可审计，每个 bullet 都能追溯到 evidence_ids；第二，它大小有硬上限，能防 context collapse；第三，它没有执行权限，配合 pinned safety、任务树快照哈希和默认人工审批，风险可控。面试时我会明确说这是 **scaffold/context 级 RSI**，不是无边界 RSI——这正是 2025 年 ACE / GEPA 路线与安全综述推荐的务实落点。
+
+---
+
+### 追问 2：怎么防止自改进刷分或奖励黑客？
+
+**回答（~250 字）：**
+
+我用了五层纵深防御，不靠单一规则：第一，候选只改数据，碰不到测试和源码；第二，root 有两条 pinned safety 条目，`safety` section 标记只读，Curator 拒绝修改，加载时还会校验 root 文案没有被手改；第三，mutation 必须引用本次传入给 Reflector 的权威经验集合里的 id，不能凭空造证据；第四，三段严格隔离：Reflector 看不到 gate/sealed 结果，还会过滤 task_ids 与 gate/sealed 重叠的经验；第五，gate 零回归 + 严格提升，只有通过者才跑 sealed，sealed 零回归才 eligible，默认要人工 promote。此外任务目录树有快照哈希，评估前后重算，变了就 abort 且不缓存、不改 active。分句级短语扫描只是补充——我在文档里明确写了它不是完备边界。
+
+---
+
+### 追问 3：三个 split 和统计门禁怎么设计？会不会样本太小测不出来？
+
+**回答（~250 字）：**
+
+train 负责反馈：挖掘经验和 Pareto 父代选择都只看 train；gate 负责筛选：父代和候选在同一批任务上配对比较，算 improvements、regressions、success_delta、McNemar 精确 p 值和 paired bootstrap 置信区间，默认要求 0 回归且成功率严格提升，开启显著性时才要求 p<=alpha；sealed 只在 gate 通过后评估，要求零回归、不劣化，用来抓 gate 过拟合。
+
+小样本是真实问题：比如 1 个 improvement、0 regression 时 McNemar p 可能是 1.0。我的处理是不伪装：默认不强制显著性，但报告完整写出 n_tasks、improvements/regressions、McNemar p 和 bootstrap CI，并提供 `--require-significance` 和配置开关；文档里明确说小样本结论不应夸大。这比硬把 0.05 当默认导致小 suite 永远过不了更诚实，也更符合 RSIHub 对 2–3pp 噪声的提醒。
+
+---
+
+### 追问 4：为什么评估缓存和任务树哈希还要专门设计？
+
+**回答（~200 字）：**
+
+因为自演进循环里最容易被忽视的是「缓存污染」和「评估漂移」。如果缓存 key 只有 suite_hash+split，那 synthetic 离线 smoke 的 0 成本结果会被 benchmark 复用，换模型、换 seed、换 source repo head 也会复用旧结果，配对比较就全错了。所以我的 cache key 包含 playbook_hash、suite_hash、split 和 evaluator config fingerprint（backend、model、provider、seed、source_repo_head、workflow_mode、max_iterations、timeout、temperature 的 canonical hash），并持久化完整 per-task outcomes；篡改的结果不入缓存。
+
+任务树哈希我会诚实说明边界：它只冻结选中任务目录的文件树快照，不覆盖 evaluator/agent 代码或 source_repo HEAD，所以 metadata 里同时记录 source_repo_head 等字段；这不是密码学签名，store 也是本地信任模型。
+
+---
+
+### 追问 5：运行时怎么注入？会不会破坏 Prompt Cache 或现有行为？
+
+**回答（~200 字）：**
+
+`PlaybookSource` 是 P2、cacheable=True、static=True 的 ContextSource，注册位置固定在 MemoryIndex 之后、WorkflowAssetIndex 和 Todo 之前——因为 `_compute_cache_plan` 把 Anthropic cache_control 断点放在最后一个 cacheable block，如果把 Playbook 放到非 cacheable 的 WorkflowAssetIndex 后面，断点会覆盖每轮变化的动态内容，缓存就废了。
+
+渲染有硬上限：header、优先级声明和 pinned safety 永远保留，非 pinned 条目按固定 section 顺序整条追加，放不下就停，不会输出半截条目。默认 `rsi.enabled=false` 时不加载 store、不注册 source，system context 逐字节不变；开启后 Web session 是构造期快照，benchmark CLI 也不会自动加载 active，避免污染基线。测试里专门锁了 source 顺序、cacheable 前缀连续和默认零回归。

@@ -1,6 +1,6 @@
-# Bullet 代码走读合集（1-7）
+# Bullet 代码走读合集（1-8）
 
-> 七条简历 bullet 的代码级走读合集。每条包含核心模块拆解、关键代码位置（文件:行号）与设计取舍，全部经合并 master 后的当前代码核实。
+> 八条简历 bullet 的代码级走读合集。每条包含核心模块拆解、关键代码位置（文件:行号）与设计取舍，全部经合并 master 后的当前代码核实。
 > 简历原文见 [resume-bullets.md](./resume-bullets.md)。面试讲稿见 [interview-prep.md](./interview-prep.md)。
 
 - **Bullet 1** · AgentLoop 核心循环
@@ -10,6 +10,7 @@
 - **Bullet 5** · 长期记忆系统
 - **Bullet 6** · 3 层纵深防御安全体系
 - **Bullet 7** · 全链路可观测体系与 Benchmark 评测闭环
+- **Bullet 8** · RSI 自演进 Playbook
 
 
 ---
@@ -3895,3 +3896,66 @@ uv run asterwynd benchmark benchmarks/tasks \
 | `.github/workflows/ci.yml` | CI pipeline — validate + benchmark-gate + windows-platform 三个 job（阶段 C 后都不再拦合并） |
 | `benchmarks/tasks/` | 73 个 task.json — 33 本地 + 38 Verified + 2 gate-smoke |
 | `docs/benchmark-run-protocol.md` | 评测运行协议（C3 转正）— 采样/预算/对照口径/披露段/self_check 五门禁 |
+
+---
+
+## Bullet 8: RSI 自演进 Playbook — 代码走读
+
+> 简历原文：实现有界递归自改进（RSI）Playbook 自演进系统：trace/benchmark 失败经验挖掘 → 证据绑定 Reflector → 确定性 Curator 增量 delta → 内容哈希档案/谱系 + Pareto + DGM 父代采样 → train/gate/sealed 隔离与任务树快照哈希 + 统计门禁 → 人工 promote + 原子 rollback + 审计 → P2 cacheable 注入与 CLI
+
+### 1. 数据模型与边界
+
+**文件**：`agent/rsi/model.py`
+
+- `PlaybookEntry` / `Playbook`（`model.py:162`、`:252`）：固定 section（`safety` + 4 个可变 section）；`content_hash()`（`:277`）覆盖 `schema_version` 与各条目的 `(id, section, text, pinned)` canonical JSON；`candidate_id = "pb-" + content_hash()[:16]`；`render(max_chars)` 先输出 header、优先级声明与全部 pinned safety，再按固定 section 顺序整条追加，放不下即停。
+- `ROOT_SAFETY_ENTRIES` 两条 pinned 安全常量 + `validate_structure()`（`:252` 类内）：校验 section、pinned 关系、root 安全文本未被篡改。
+- `PlaybookConfig`：`max_entries >= 2`、`max_entry_chars >= root 最长 pinned 文本`、`max_total_chars >= 600 && <= 20000`。
+- `EvolutionStore.load_candidate`（`store.py:210`）读取时重算 content hash 与 candidate id 精确比较，确保手改/半写被检出。
+
+### 2. 经验挖掘与脱敏
+
+**文件**：`agent/rsi/mining.py`
+
+- `redact_secrets()`（`mining.py:87`）：先脱敏后截断（`_bounded`，`:95`），覆盖 `sk-*`、`gh*_*`、`AKIA*`、私钥块、Authorization/Bearer、URL userinfo、`*_KEY/TOKEN/SECRET/PASSWORD=`。
+- `classify_result_reason()`（`:100`）覆盖全部 `BenchmarkReason` 映射；`_trace_candidates()`（`:180`）分别扫描 `tool_result.status != "ok"`（优先 `error_type`）、`llm_error`、`test.exit_code != 0`；`_select_candidates()` 按固定失败模式优先级 + subject 排序取前 3。
+- `_iter_artifact_groups()`（`:255`）：`lstat`/`scandir` 检测 symlink 直接跳过；深度上限 4、单文件 8MB 上限；损坏 JSON 写诊断不崩溃。
+
+### 3. Reflector 与确定性 Curator
+
+**文件**：`agent/rsi/reflector.py`、`agent/rsi/guard.py`
+
+- `HeuristicReflector`（`reflector.py:99`）：失败模式 → 模板，按 `(-occurrences, id)` 排序，合并同模板证据，复用 `texts_are_similar` 跳过已有条目。
+- `LLMReflector`（`reflector.py:186`）：payload 只发送当前 Playbook + 最多 20 条脱敏经验（仅 summary/evidence），system prompt 声明经验是 untrusted data；严格 JSON 解析（允许围栏）、响应长度上限、非法/传输异常全部抛 `ReflectionError`，无隐式 fallback。
+- `apply_proposal`（`guard.py:166`）：按 mutations 顺序在副本上应用；校验 `proposal.input_experience_ids == allowed_experience_ids`、每条 evidence_ids 非空子集；pinned/safety 拒绝；逐 op 字段校验；`texts_are_similar`（Unicode 词项 + CJK bigram，`model.py:118`）查重且 update 排除自身；`unsafe_guidance_reason()`（`guard.py:94`）先拒绝控制/格式/零宽字符，再按句末标点切句、逗号/冒号等切子句、剥离否定习语，仅当前缀紧邻否定 cue 才放行。
+
+### 4. 档案、Pareto 与 DGM 父代采样
+
+**文件**：`agent/rsi/selection.py`、`agent/rsi/engine.py`
+
+- `is_dominated` / `pareto_front`（`selection.py:26`、`:47`）：四目标（success↑、cost↓、p95↓、chars↓）；`select_parent`（`:58`）：确定性 `random.Random(seed + generation)`，权重 `(0.1 + success) / (1 + child_count)`。
+- `EvolutionEngine.run`（`engine.py:229`）：root 先做 train 评估（可自动挖掘 train run），每轮先 `select_reflector_experiences`（过滤 split=train 且 task_ids 不与 gate/sealed 重叠，occ 降序取前 20；同一列表既传 Reflector 又作 Curator 权威集合），再提案 → Curator → 候选落盘与事件 → train/gate/sealed 评估（`_ensure_eval`，`:160`）→ eligible/auto-promote → 报告 JSON+MD。`candidate_evaluations` 缓存 key 由 `evaluation.py:127` 构造，含 playbook/suite/split + 完整 fingerprint；`:137` 读取时逐字段校验。
+
+### 5. 三段隔离、任务树快照与门禁
+
+**文件**：`agent/rsi/suite.py`、`agent/rsi/evaluation.py`、`agent/rsi/gate.py`
+
+- `load_suite`（`suite.py:156`）：严格校验三 split 非空/不相交、task.json id 与目录名一致；`compute_task_tree_hash`（`:54`）递归任务目录文件按 POSIX 相对路径排序哈希，拒绝 symlink；`suite_hash` 由 canonical JSON 生成。
+- `Arena.evaluate`（`evaluation.py:389`）：评估前重算并比对 suite_hash，评估后再次重算；不一致抛 `EvaluatorTamperError`；outcome task id 集合严格等于 split，缺失/重复/多余抛 `EvalIntegrityError`；`compute_metrics`（`evaluation.py:35`）计算 success/cost/cpr/p95/mean。
+- `compare_evaluations`（`gate.py:135`）：复用 `mcnemar_exact(regressions, improvements)` 与 `bootstrap_ci`；`judge_stage`（`gate.py:227`）：invalid outcomes fail-closed；gate 零回归 + 严格提升（可选显著性、可选 cost ratio）；sealed 零回归且不劣化；引擎保证 gate 失败不调用 sealed。
+
+### 6. 持久化、状态机与回滚
+
+**文件**：`agent/rsi/store.py`
+
+- `resolve_store_dir`（`store.py:43`）：复用 `_find_scope_root` / `_compute_project_hash`，同一仓库 worktree 共享；显式 `store_dir` 覆盖。
+- 原子写 `_atomic_write_text/bytes/json`（`:70` 起）：同目录 tmp + fsync + `os.replace`。
+- `events.jsonl`：`_load_events` 校验 JSON/schema/seq 连续；末尾不完整行在锁内截断到最后一个合法换行边界并 warning，追加前保证有 `\n`；中间损坏或 seq 跳号抛 `StoreError`。
+- `experiences.jsonl`：合并同 signature 时在锁内读全量 → 合并 → 原子重写（不是 append）。
+- `promote`/`rollback`：先写全部受影响 candidate 文件，最后写 `state.json` 唯一提交点；`promote` 仅接受 `eligible`；`rollback` 拒绝 rejected/eligible/proposed、目标=active、无 previous；`load_state` 校验 active/promoted 与 previous 状态一致，检测 dangling active。
+
+### 7. 运行时注入、配置与 CLI
+
+- `PlaybookSource`（`agent/rsi/context.py:18`）：P2 / cacheable / static；构造时校验 `max_total_chars >= playbook.min_render_chars()`（空 Playbook 为 0）；`load_active_playbook`（`:63`）区分 store 缺失（debug）与损坏/版本/悬空（warning + None）。
+- `AgentLoop.__init__` 新增可选 `playbook` / `playbook_max_chars`（`agent/loop.py:192-193`）；`_make_default_context_builder` 在 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前注册（`agent/loop.py:1741`），保证 `_compute_cache_plan` 的最后一个 cacheable block 不覆盖动态源。
+- `agent/main.py:324` 与 `web/session.py:1882`：仅 `config.rsi.enabled` 时加载 active playbook；`benchmarks/runner.py:208` `run_all(task_ids=...)` 支持按 split 子集执行；`benchmarks/agent_runner.py:306` `AsterwyndRunner(playbook=...)` 透传。
+- CLI（`agent/rsi/cli.py`）：`status/mine/evolve/list/show/promote/rollback`，统一 `--config/--workspace/--store-dir/--json`，成功/错误 JSON 契约 + 非零退出码；`agent/main.py` 挂载 `rsi` 子命令组。

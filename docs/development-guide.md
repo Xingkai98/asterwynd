@@ -137,6 +137,33 @@ sudo ./scripts/start-docker-daemon.sh
 
 这个脚本只用于开发和验证当前环境，不属于 benchmark 运行时语义；benchmark CLI 只负责检测 Docker 是否可用。
 
+RSI（递归自改进 Playbook）命令：
+
+```bash
+# 查看项目级 RSI store（默认 ~/.asterwynd/projects/<hash>/rsi，可用 --store-dir 覆盖）
+uv run asterwynd rsi status
+uv run asterwynd rsi list --json
+
+# 从 benchmark run / trace 挖掘 train 经验（注意：只应传入 train 划分的产物）
+uv run asterwynd rsi mine /tmp/bench-run --split train
+
+# 演进：benchmark 评估（真实 LLM）+ heuristic/llm reflector
+uv run asterwynd rsi evolve --suite /path/to/suite.json \
+  --evaluator benchmark --proposer heuristic \
+  --provider anthropic --model claude-sonnet-4 --generations 3
+
+# 离线 wiring smoke（确定性 synthetic 后端，不代表模型质量）
+uv run asterwynd rsi evolve --suite /path/to/suite.json \
+  --evaluator synthetic --proposer heuristic --generations 1
+
+# 人工审批 promote / 回滚 / 查看候选
+uv run asterwynd rsi promote <candidate-id>
+uv run asterwynd rsi show <candidate-id>
+uv run asterwynd rsi rollback
+```
+
+`rsi.enabled: true` 时 CLI/Web 构造 AgentLoop 会加载 active Playbook 并通过 P2 `PlaybookSource` 注入 system context；默认 false。`rsi.store_dir` 可覆盖项目作用域路径。RSI 只演进 Playbook 数据工件，不修改源码/测试/evaluator；`evolve` 默认不自动 promote（`--auto-promote` 显式开启并审计）。
+
 运行 benchmark 回归门禁（对比已提交基线，劣化 >5% 返回非零）：
 
 ```bash
