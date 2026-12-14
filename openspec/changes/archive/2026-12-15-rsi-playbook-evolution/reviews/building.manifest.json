@@ -5,10 +5,10 @@
   "reviewer_run_id": "building-review-rsi-playbook-evolution-2026-12-15",
   "author_run_id": "main-rsi-playbook-evolution-2026-12-15",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "4bf97f5de346ad356fee28cc2640ecd883df9154",
+  "head_sha": "b208473ae52522e06bf7e73d43b898fc2f75538e",
   "tasks_hash": "4d8b3b238138e135425ea6ec7d26361219136f9edc184d7eeaf5b7d80789fa56",
   "spec_hash": "8be3f9434b7af867833141e6f16a8724de8041acaea71745d937d717713f28c1",
-  "diff_hash": "f8aba8f0b6b4e6fbf7e15a7c6d9127a3347fb94207f18f3ade2fe06111afd0be",
+  "diff_hash": "26605cefc08dcfbb42731258e4e57615f4fc121c9b315e2a94b97d3e73d0291c",
   "report_hash": "827b9aa2c0575cc3fda04ae81653a177618d1589c58c018fc77c35182adc2949",
   "report_path": "reviews/building-review.md"
 }
