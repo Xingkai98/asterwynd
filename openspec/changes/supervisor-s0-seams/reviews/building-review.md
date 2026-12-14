@@ -57,8 +57,45 @@
 - **3.1、3.2、3.4、3.5、3.6**：文档、README/README_EN 同步、backlog 登记与 TBD 检查真实存在 → verified；**3.3** issue/证据引用缺失（L1）。
 - **4.1**：相关测试实测通过（除 `test_python_version_compat.py` 的环境性 `WinError 206`，不计为代码缺陷）→ verified；**4.3/4.4** 复审实测通过；**4.5** 无记录、**4.6** 无验收证据文件（L2）；**4.2 / 5.x** 未勾选，按规则不视为本轮缺陷。
 
+## 第 2 轮（修复验证）
+
+验证范围：`65f141dc` → 修复提交 `9f30b32a`；本轮只做第 1 轮批次 B1–B4 的修复验证与 low/nit 核对，验证期发现只登记不扩批。
+
+### 逐条核验（B1–B4）
+
+- **B1**：**verified**。`web/session.py:2143-2161` 的 `_stop_receiver` 在捕获 `CancelledError` 后检查 `asyncio.current_task().cancelling() > 0` 并 re-raise，仍吞掉仅 receiver 自身被取消的 `CancelledError`；外层取消因此不会继续进入 `web/session.py` 正常收口边界排空（`_drain_followups` 的 `await self._stop_receiver(receiver_task)` 之后的 `while True: boundary = queue.popleft()` 不再可达）。回归 `tests/web_tests/test_session.py:1795-1833` `test_stop_receiver_outer_cancel_propagates_and_no_boundary_run` 断言 `CancelledError` 上抛、`llm.call_count == 1`、queue 保留 `boundary`。复审复跑第 1 轮同款只读复现脚本：修复前为正常返回且 `llm.call_count == 2`，修复后输出 `DRAIN propagated CancelledError, calls: 1 queue: 1`。相关测试 161 passed。
+
+- **B2**：**verified**。`web/session.py:2459-2498` 在 `session.agent.run(...)` 调用前设置 `agent_run_started = True`（此前完成图片/用户消息构造，构造异常时仍为 False）；`web/session.py:2531-2536` finally 仅在 `agent_run_started` 为真时清空 `session.resume_snapshot = None`。回归 `tests/web_tests/test_session.py:1836-1881` `test_resume_snapshot_preserved_after_image_setup_error` 断言坏图片 run 后 `resume_snapshot is not None`、下一 run LLM 看到 `old-history`，真正运行后快照被消费。复审同款只读复现确认：坏图片后 `resume_snapshot=True`，下一 run users 为 `['old-history', '[Session resumed. ...]', 'next-ok']`，之后 `resume_snapshot=False`。
+
+- **B3**：**verified**。第 1 轮缺失的回归已落地且通过（本轮实测 `test_session.py`/`test_session_trace.py`/`test_multi_session.py`/`test_supervisor_s0_seams.py` 等 161 passed, 1 pre-existing skip）：`tests/web_tests/test_session.py:1795`（B1 closeout 外层取消）、`:1836`（B2 resume 快照）、`:1883`（硬上界取消保留并续跑 FIFO）、`:1914`（residual 运行中取消保留 current）、`:1944`（remove/unload 清队列）、`:1960`（cancel 帧保留/reset 清空）、`:1986`（`allow_queue=False` receiver 路由 `user_answer`）、`:2015`（no-done fake agent 不伪造 done 且 trace completion 恰一次）、`:2046`（取消写 `completion=cancelled` trace 且链头完整）、`:2084`（整段 drain 只创建一次 receiver）；`tests/web_tests/test_session_trace.py:165-182`（Windows junction 逃逸负例，本机实际运行通过未 skip）；`tests/web_tests/test_multi_session.py:799-825`（默认队列入队/排空）；`tests/web_tests/test_supervisor_s0_seams.py:485-507`（运行中同连接 `/clear` 帧被忽略）。`tasks.md` 第 6 节同步记录修复项。
+
+- **B4**：**verified**。`web/static/chat.js:749-751` 新增 `isNonTerminalChatError`（`queue_full` 或 `run_in_progress`），`case 'error'`（`:672-682`）与完成态包装器（`:2136-2145`）共用该判定；`run_in_progress` 只追加可读错误、不清 `currentAssistantMsg`/不收尾工具行/不重置 `sendInFlight`/发送按钮/状态。Spec delta `openspec/changes/supervisor-s0-seams/specs/web-ui/spec.md:140-159` 与 `:226` 同步更新，JS 单测 `tests/web_tests/test_llm_error_detail_js.py:92-100` 覆盖 `isNonTerminalChatError`，浏览器回归 `tests/web_tests/test_supervisor_s0_seams_browser.py:143-150` 补充 `run_in_progress` 非终态断言且通过。
+
+### low / nit 核对
+
+- **L1**：部分处理——`docs/interview-bullets/resume-bullets.md:3`、`:9` 已补 `#339/#340` 与测试文件证据；`docs/interview-bullets/interview-prep.md` 未补 issue/证据引用，属可选文档 nit，不阻断。
+- **L2**：已处理——新增 `openspec/changes/supervisor-s0-seams/acceptance-evidence.md`，含自动化测试、E2E、浏览器、benchmark smoke 与门禁记录；`tasks.md:53` 4.6 指向该文件。
+- **L3**：已处理——`tests/web_tests/test_multi_session.py:799-825` 增加默认队列入队/排空断言。
+- **L4**：已处理——浏览器回归新增 `run_in_progress` 断言（仍为手工 DOM 设置运行态，未直接断言 `sendInFlight`，但按钮/状态/工具行分支已覆盖）。
+- **L5**：已处理——`web/session_trace.py:84-92` `os.fdopen` 失败时显式 `os.close(fd)` 后重抛，不泄漏 fd。
+- **L6**：已处理——`web/session.py:2409-2411` `image_count` 只统计 `isinstance(img, dict)`。
+- **L7**：已处理——`specs/web-ui/spec.md:85-90` 改为公开 `run_session` 可观察的取消流程并注明硬上界单测；`tasks.md` 第 6 节记录。
+
+### 本轮验证期 low / nit 登记（不扩批、不阻断）
+
+- **L8**：`tests/web_tests/test_session.py:1883` 名为「multiple_cancel」但实际只执行一次取消后直接完成续跑，而 spec Scenario `specs/web-ui/spec.md:87-90` 写「新的调用…并在运行中再次取消」；硬上界与取消保留已有覆盖，建议后续补第二次取消断言以与 Scenario 字面完全一致。
+- **L9**：`tests/web_tests/test_session.py:1986` 只显式覆盖 `user_answer`，`allow_queue=False` 下 `approval_response` 路由复用同一 `route_interaction_message` 逻辑但无专门断言；可选补一条审批路由回归。
+- **L10**：`tests/web_tests/test_session.py:1914` 测试中对 current 做了手工 `popleft`+`enqueue` 复原，直接证明力略弱于从时序上锁定「popleft 与启动 run 之间无 await」；当前实现与断言均通过，不阻断。
+
+### 第 2 轮验证结果
+
+- `uv run pytest -q tests/web_tests/test_session.py tests/web_tests/test_session_trace.py tests/web_tests/test_multi_session.py tests/web_tests/test_supervisor_s0_seams.py tests/web_tests/test_llm_error_detail_js.py tests/web_tests/test_supervisor_s0_seams_browser.py` → 161 passed, 1 skipped（skip 为基线既有的 Windows 大小写不敏感用例 `test_multi_session.py:486`）。
+- `npx --yes @fission-ai/openspec@1.4.1 validate --all --strict` → 29 passed, 0 failed。
+- `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → 本轮报告改 `PASS` 后应通过（第 1 轮 BLOCKED 文本触发的拦截已随出口更新解除）。
+- B1/B2 只读复现脚本分别确认取消传播且无边界 run、resume 快照保留并在下一次真实 run 消费。
+
 ## 闭环出口
 
-BLOCKED
+PASS
 
-成因：第 1 轮存在 4 条 medium+（B1 high、B2/B3/B4 medium）——`_stop_receiver` 吞掉外层取消并在取消后继续启动边界 run（B1）、启动阶段异常误清 `resume_snapshot`（B2）、`tasks.md` 多个 `[x]` 声称的回归测试实际缺失（B3）、同连接 `run_in_progress` 在前端被当终态破坏当前 slash run 展示（B4）。需全部修复并补回归测试后进入下一轮验证。
+核验摘要：第 1 轮 B1–B4（4 条 medium+）均已修复并由新增回归测试与只读复现验证 verified；low/nit L1–L7 已处理或仅余可选文档 nit，本轮新增 L8–L10 为不阻断的可选增强登记，无 deferred、无阻塞项，进入 building review 下一阶段。

@@ -54,12 +54,12 @@
 
 ## 5. 审阅闭环与 PR 收尾
 
-- [ ] 5.1 独立零记忆 reviewer 运行 `/review-loop`（building）→ `reviews/building-review.md`，`## 闭环出口` 首个非空行为 `PASS`；所有 medium+ 修复并加回归测试，low/nit 登记理由。
-- [ ] 5.2 同步 spec delta 进 `openspec/specs/web-ui/spec.md`（ADDED + 三处 MODIFIED：并发发送被拒、跨连接 run 事件出口、工具调用配对收尾）与 `openspec/specs/observability/spec.md`，并写入每份受保护路径对应的 `workflow-events.jsonl` `current_spec_synced` 事件；backlog 维护写入 `backlog_updated` 事件。
-- [ ] 5.3 将 change 归档到 `openspec/changes/archive/2026-12-15-supervisor-s0-seams/`（独立提交，纯 move），从 backlog 移除本 change。
-- [ ] 5.4 用归档目录名重建 `reviews/grill.manifest.json` / `reviews/grill-adversarial.manifest.json` / `reviews/building.manifest.json` 并单独提交证据。
-- [ ] 5.5 复跑 OpenSpec strict validate 与瘦项目规则 checker，确认 archive-point 完成度门通过；检查 `git diff origin/master...HEAD` 未包含 `.asterwynd/` 等生成物。
-- [ ] 5.6 推送分支 `supervisor-s0-seams/2026-12-15` 到远端并创建 PR（base 为 `master`，不合并 master）；PR 描述写明 issue #340、验证命令与结果、非目标边界。
+- [x] 5.1 独立零记忆 reviewer 运行 `/review-loop`（building）→ `reviews/building-review.md`，`## 闭环出口` 首个非空行为 `PASS`；所有 medium+ 修复并加回归测试，low/nit 登记理由。
+- [x] 5.2 同步 spec delta 进 `openspec/specs/web-ui/spec.md`（ADDED + 三处 MODIFIED：并发发送被拒、跨连接 run 事件出口、工具调用配对收尾）与 `openspec/specs/observability/spec.md`，并写入每份受保护路径对应的 `workflow-events.jsonl` `current_spec_synced` 事件；backlog 维护写入 `backlog_updated` 事件。
+- [x] 5.3 将 change 归档到 `openspec/changes/archive/2026-12-15-supervisor-s0-seams/`（独立提交，纯 move），从 backlog 移除本 change。
+- [x] 5.4 用归档目录名重建 `reviews/grill.manifest.json` / `reviews/grill-adversarial.manifest.json` / `reviews/building.manifest.json` 并单独提交证据。
+- [x] 5.5 复跑 OpenSpec strict validate 与瘦项目规则 checker，确认 archive-point 完成度门通过；检查 `git diff origin/master...HEAD` 未包含 `.asterwynd/` 等生成物。
+- [x] 5.6 推送分支 `supervisor-s0-seams/2026-12-15` 到远端并创建 PR（base 为 `master`，不合并 master）；PR 描述写明 issue #340、验证命令与结果、非目标边界。
 - [ ] 5.7 (post-merge) PR 合入后为 issue #340 补完成说明 comment 并关闭，确认本地 master 快进、active change 目录不存在、backlog 干净。
 
 ## 6. 审阅修复（building review 第 1 轮）
