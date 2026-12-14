@@ -1004,3 +1004,80 @@ def test_allowed_write_paths_strips_surrounding_whitespace(tmp_path, monkeypatch
     )
     config = load_config(start_dir=tmp_path)
     assert config.tools.allowed_write_paths == (entry.strip(),)
+
+
+def test_rsi_config_defaults_and_null(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    config = load_config(start_dir=tmp_path)
+    assert config.rsi.enabled is False
+    assert config.rsi.store_dir is None
+    assert config.rsi.max_entries == 40
+    assert config.rsi.max_entry_chars == 400
+    assert config.rsi.max_total_chars == 6000
+    assert config.rsi.default_generations == 3
+    assert config.rsi.gate_require_significance is False
+
+    (tmp_path / "asterwynd.yaml").write_text("rsi: null\n", encoding="utf-8")
+    config = load_config(start_dir=tmp_path)
+    assert config.rsi.enabled is False
+    assert config.rsi.store_dir is None
+
+
+def test_rsi_config_parses_valid_section_and_store_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(
+        """
+rsi:
+  enabled: true
+  store_dir: ./rsi-store
+  max_entries: 20
+  max_entry_chars: 300
+  max_total_chars: 5000
+  default_generations: 7
+  gate_require_significance: true
+""",
+        encoding="utf-8",
+    )
+    config = load_config(start_dir=tmp_path)
+    assert config.rsi.enabled is True
+    assert config.rsi.store_dir == (tmp_path / "rsi-store").resolve()
+    assert config.rsi.max_entries == 20
+    assert config.rsi.max_entry_chars == 300
+    assert config.rsi.max_total_chars == 5000
+    assert config.rsi.default_generations == 7
+    assert config.rsi.gate_require_significance is True
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "rsi:\n  max_entries: 0\n",
+        "rsi:\n  max_entries: 1\n",
+        "rsi:\n  max_entries: true\n",
+        "rsi:\n  max_entry_chars: 50\n",
+        "rsi:\n  max_total_chars: 100\n",
+        "rsi:\n  max_total_chars: 20001\n",
+        "rsi:\n  max_entry_chars: 700\n  max_total_chars: 600\n",
+        "rsi:\n  default_generations: 0\n",
+        "rsi:\n  enabled: maybe\n",
+        "rsi:\n  enabled: 'true'\n",
+        "rsi:\n  gate_require_significance: 'false'\n",
+        "rsi:\n  store_dir: 123\n",
+        "rsi: []\n",
+    ],
+)
+def test_invalid_rsi_config_fails_fast(tmp_path, monkeypatch, yaml_text):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="rsi"):
+        load_config(start_dir=tmp_path)
+
+
+def test_rsi_store_dir_supports_env_expansion(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    monkeypatch.setenv("ASTERWYND_RSI_TEST_STORE", str(tmp_path / "env-store"))
+    (tmp_path / "asterwynd.yaml").write_text(
+        "rsi:\n  store_dir: $ASTERWYND_RSI_TEST_STORE\n", encoding="utf-8"
+    )
+    config = load_config(start_dir=tmp_path)
+    assert config.rsi.store_dir == (tmp_path / "env-store").resolve()

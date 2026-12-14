@@ -205,11 +205,23 @@ class BenchmarkRunner:
         tasks_dir: str | Path,
         run_id: str | None = None,
         seed: int | None = None,
+        task_ids: set[str] | None = None,
     ) -> RunMetadata:
-        task_dirs = sorted(
+        discovered = sorted(
             path for path in Path(tasks_dir).iterdir()
             if path.is_dir() and (path / "task.json").exists()
         )
+        if task_ids is None:
+            task_dirs = discovered
+        else:
+            requested = {str(item) for item in task_ids}
+            discovered_ids = {path.name for path in discovered}
+            missing = sorted(requested - discovered_ids)
+            if missing:
+                raise ValueError(
+                    "Unknown task id(s) in task_ids: " + ", ".join(missing)
+                )
+            task_dirs = [path for path in discovered if path.name in requested]
         run_id = run_id or _new_run_id()
         run_dir = self.runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)

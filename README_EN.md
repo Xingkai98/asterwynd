@@ -53,7 +53,7 @@ Most coding agents work by "the model calls tools one at a time"; when a task ne
 
 ### 2 · Context Engineering -- 9 sources layered injection + prefix cache + L1/L2 compaction
 
-Injection is not "dump everything in". `ContextBuilder` orchestrates **9 context sources** (system prompt, ASTER.md, memory index, skills, plans, todos, and more) by priority (P0 highest):
+Injection is not "dump everything in". `ContextBuilder` orchestrates **9 default context sources** (system prompt, ASTER.md, memory index, skills, plans, todos, and more) plus an optional P2 `PlaybookSource` when RSI is enabled, ordered by priority (P0 highest):
 
 - **Critical layers (P0/P1) are never truncated**; the **cacheable layers** (system prompt / ASTER.md / memory index) stay **byte-identical**, so Anthropic's `cache_control` breakpoint reliably hits the **Prompt Cache**; only P4/P5 (skills / plans) and the dynamic tail (conversation history, tool results) vary per round.
 - **AutoCompact** triggers at a token threshold and compacts in L1/L2 layers: L1 turns the middle section into a four-field structured summary (completed / pending / difficulties-and-decisions / in-progress); when accumulated L1 summaries cross the threshold, L2 compacts to top-level conclusions.
@@ -136,6 +136,22 @@ Not "looks correct", but a chain of evidence:
 
 ---
 
+### 7 · RSI Playbook Evolution -- from failure traces to provable self-improvement
+
+Asterwynd does not only get improved by humans: it can **recursively self-improve (RSI)** within a bounded, auditable scope:
+
+- **Experience mining (`mine`)**: extracts structured failure experiences from benchmark `result.json` / `trace.json` -- failure-mode classification, bounded evidence, secret redaction (redact before truncation), signature-based dedup with occurrence counts, explicit split labels; skips symlinks and enforces file-size/depth limits.
+- **Evidence-grounded Reflectors**: `HeuristicReflector` (deterministic offline) and `LLMReflector` (reuses the existing LLM Protocol, requires strict JSON, treats experience content as untrusted data, fails explicitly instead of silently degrading) turn experiences into incremental Playbook deltas (ADD / UPDATE / REMOVE).
+- **Deterministic Curator / MutationGuard**: only the structured Playbook data surface is mutable; mutations apply sequentially to a working copy; evidence must reference experience ids from the exact input set; pinned safety entries and the `safety` section are immutable; mutation/remove counts and size are bounded; NFKC + Unicode/CJK tokenizer near-duplicate rejection; clause-scoped negation-aware reward-hacking scan.
+- **Open archive and Pareto selection**: candidates are stored by content hash with `parent_id` / `generation` lineage; Pareto frontiers over train evaluations (maximize success, minimize cost, p95 latency, and Playbook size); DGM-style deterministic parent sampling weighted by success and inversely by child count; rejected candidates never enter the parent pool.
+- **Three-way isolation + task-tree snapshot hash + two-stage gate**: strictly disjoint `train` / `gate` / `sealed` splits; the task-directory tree hash is recomputed before and after evaluation to detect tampering, while missing/duplicate/extra outcomes and invalid outcomes fail closed; the gate requires zero regressions plus strict improvement (optional McNemar significance); only gate passers reach sealed, and sealed non-regression is required to promote; evaluation caches are isolated by full backend/model/provider/seed/source_repo_head/config fingerprint.
+- **Human approval by default + atomic rollback + audit**: `promote` requires an explicit command (`--auto-promote` is opt-in and audited); candidate files are written first and `state.json` is the single commit point; append-only `events.jsonl` (contiguous seq validation + safe truncation of a trailing partial line); `rollback` restores the previous or a specified historical candidate; store reads verify content hashes and pinned root safety integrity.
+- **Runtime injection**: the active Playbook is injected through a new P2 cacheable/static `PlaybookSource` (after MemoryIndex, before WorkflowAssetIndex/Todo to keep the cacheable prefix contiguous); `rsi.enabled: false` by default preserves existing behavior; the benchmark CLI never auto-loads the active playbook, and Playbook guidance only applies on root-AgentLoop paths (`workflow_mode=None` / `dynamic-record`; `template` / `dynamic-replay` are unaffected); `asterwynd rsi status|mine|evolve|list|show|promote|rollback` provides the full CLI plus JSON/Markdown reports.
+
+**Why it is hard**: the biggest risk in self-improvement is not "it cannot edit" but "it edits wrongly, cannot tell, and cannot roll back". Asterwynd builds verifiability into the loop -- data-only mutation, evidence bound to concrete train experiences, train/gate/sealed isolation, task-tree snapshot hashing against tampering, human approval by default, and an atomic rollback-capable state machine -- while stating boundaries honestly: `suite_hash` freezes task-directory file snapshots rather than all evaluator code, the heuristic safety scan is defense-in-depth rather than the only boundary, and the synthetic backend is only an offline wiring smoke.
+
+---
+
 ## Built by an Agent, for an Agent
 
 Asterwynd develops itself with **an engineering loop it defines itself** -- not a one-off demo, but a standing development discipline:
@@ -169,6 +185,7 @@ cp .env.example .env
 uv run asterwynd run "Hello"          # CLI single run
 uv run asterwynd                       # CLI interactive mode
 uv run asterwynd web --port 8000       # Web UI
+uv run asterwynd rsi status            # inspect the RSI playbook store
 uv run pytest -q                       # run tests
 
 # Local benchmark (fake runner smoke, deterministic)
@@ -248,6 +265,7 @@ agent/
 ├── observability.py         # Structured error classification
 ├── context/                 # ContextBuilder injection pipeline + Summarizer
 ├── memory/                  # MemoryManager + AutoCompact + long-term memory + git backend
+├── rsi/                     # RSI Playbook evolution: mine/reflect/Curator/archive/gate/rollback/CLI
 ├── tools/
 │   ├── registry.py          # ToolRegistry
 │   ├── sandbox/             # ProcessBackend / cgroup / Docker backends
@@ -293,7 +311,8 @@ openspec/                    # Requirements and specs (specs/ confirmed specs, c
 | **Sandbox** | ProcessBackend + cgroup v2 / Docker (`--network none`); degradation is never silent |
 | **HookManager** | 7 lifecycle cut-points; built-in logging/retry/tracing/budget hooks |
 | **MemoryManager** | AutoCompact (L1/L2 compaction, tool_call pending markers); long-term memory (write-time dedup + git-reversible + decay) |
-| **ContextBuilder** | 9 ContextSource layered injection; static-source cache + stable prefix (Prompt Cache breakpoint) |
+| **ContextBuilder** | ContextSource layered injection; static-source cache + stable prefix (Prompt Cache breakpoints); P2 PlaybookSource when RSI is enabled |
+| **RSI Playbook Evolution** | Experience mining + evidence-bound Reflector + deterministic Curator + Pareto archive/lineage + train/gate/sealed isolated evaluation + task-tree snapshot hash + statistical gate + promote/rollback audit + `asterwynd rsi` CLI |
 | **SubAgentManager** | Sub-session runtime: independent transcripts, repeated runs, concurrency queue, depth guardrails, snapshot recovery |
 | **Workflow Scheduler** | Declarative DSL execution: 4 node kinds / 2 join semantics / hierarchical aggregation / four-dimension budget / bounded envelope |
 | **Orchestration Patterns** | 4 built-in patterns (orchestrator-worker / peer-review / hierarchical / bidding), compiled to DSL templates |

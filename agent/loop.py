@@ -95,6 +95,7 @@ from agent.session import CURRENT_SCHEMA_VERSION, SessionSnapshot, SessionStore
 if TYPE_CHECKING:
     from agent.cost_tracker import CostLedger
     from agent.llm import LLM
+    from agent.rsi.model import Playbook
     from agent.mcp.manager import McpManager
     from agent.trace_recorder import TraceRecorder
 
@@ -168,6 +169,8 @@ class AgentLoop:
         artifact_scope_is_run: bool = False,
         expose_question_tool: bool = True,
         session_kind: str = "chat",
+        playbook: "Playbook | None" = None,
+        playbook_max_chars: int | None = None,
     ):
         self.llm = llm
         self.tool_registry = tool_registry
@@ -186,6 +189,8 @@ class AgentLoop:
         self.tool_registry.mode_policy.runtime_state = self.runtime_state
         self.tool_result_display = tool_result_display or ToolResultDisplayConfig()
         self.skill_runtime = skill_runtime
+        self._playbook = playbook
+        self._playbook_max_chars = playbook_max_chars
         # Whether this loop injects the workflow-asset index (Q9: root only).
         # A construction-time fact, deliberately not inferred from spawn depth.
         self.include_workflow_asset_index = include_workflow_asset_index
@@ -1730,6 +1735,17 @@ class AgentLoop:
         builder.register(AsterMdSource())
         # P2: Memory index + Todo (execution progress, Todo raised from P5 per issue #107)
         builder.register(MemoryIndexSource(persistent_memory=self.persistent_memory))
+        # P2: evolved playbook (stable cacheable prefix; must stay BEFORE the
+        # non-cacheable WorkflowAssetIndex/Todo sources so the cache_control
+        # breakpoint never covers dynamic blocks).
+        if self._playbook is not None:
+            from agent.rsi.context import PlaybookSource
+            builder.register(
+                PlaybookSource(
+                    self._playbook,
+                    max_total_chars=self._playbook_max_chars,
+                )
+            )
         # P2: workflow-asset index (Q4=B). Root loops only — a subagent loop is
         # constructed with include_workflow_asset_index=False (see
         # ``SubAgentManager._build_subagent_loop``), so this text never reaches

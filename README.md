@@ -53,7 +53,7 @@
 
 ### 2 · 上下文工程 —— 9 源分层注入 + 前缀缓存 + L1/L2 分层压缩
 
-注入不是「一股脑塞进去」。`ContextBuilder` 把系统提示、ASTER.md、记忆索引、技能、计划、待办等 **9 个上下文源**按优先级（P0 最高）编排：
+注入不是「一股脑塞进去」。`ContextBuilder` 把系统提示、ASTER.md、记忆索引、技能、计划、待办等 **9 个默认上下文源**（RSI 开启时额外追加 1 个 P2 `PlaybookSource`）按优先级（P0 最高）编排：
 
 - **critical 层（P0/P1）永不裁剪**；**可缓存层**（系统提示 / ASTER.md / 记忆索引）**字节级不变**，让 Anthropic 的 `cache_control` 断点命稳 **Prompt Cache**；P4/P5（技能 / 计划）与动态尾部（对话历史、工具结果）才是每轮可变的部分。
 - **AutoCompact** 在 token 阈值触发，按 L1/L2 分层压缩：L1 把中间部分压成四字段结构化摘要（已完成 / 待办 / 疑难与决策 / 进行中），多个 L1 累积超阈值时 L2 压成顶层结论。
@@ -136,6 +136,22 @@
 
 ---
 
+### 7 · RSI 自演进 Playbook —— 从失败轨迹到可证明的自我改进
+
+Asterwynd 不只被人改进，也能从自己的执行轨迹中**有边界地递归自改进（Recursive Self-Improvement）**：
+
+- **经验挖掘（mine）**：从 benchmark 的 `result.json` / `trace.json` 提取结构化失败经验——失败模式分类、有界证据、密钥脱敏（先脱敏后截断）、同 signature 去重累计 occurrences、显式 split 标记；不跟随符号链接、限制文件大小与递归深度。
+- **证据绑定反射（Reflector）**：`HeuristicReflector`（离线确定性）与 `LLMReflector`（复用现有 LLM Protocol，严格要求 JSON、经验视为不可信数据、不静默降级）将经验转为 Playbook 增量 delta（ADD / UPDATE / REMOVE）。
+- **确定性 Curator / MutationGuard**：只允许修改结构化 Playbook 数据面；每步增量基于当前副本顺序应用；证据必须引用本次传入的 train 经验；pinned 安全条目与 `safety` 区不可改；限制 mutation/remove 数量与体积；NFKC + Unicode/CJK tokenizer 近重复拒绝；分句级否定作用域反奖励黑客扫描。
+- **开放档案与 Pareto 选择**：候选以内容哈希为 id 落盘，记录 `parent_id` / `generation` 谱系；按 train 评估计算 Pareto 前沿（最大化成功率，最小化成本、p95 延迟、Playbook 体积）；采用 DGM 式子代数量反向加权 + 成功率加权确定性父代采样；被拒候选不进入父代池。
+- **三段隔离 + 任务树快照哈希 + 两阶段门禁**：`train` / `gate` / `sealed` 严格不相交；评估前后重算任务目录树哈希检测篡改，结果缺失/重复/多余与 invalid outcome 均 fail-closed；gate 要求零回归 + 严格提升（可选 McNemar 显著性）；只有 gate 通过者进入 sealed，sealed 零回归才可 promote；评估缓存按 backend/model/provider/seed/source_repo_head/config 完整指纹隔离。
+- **默认人工审批 + 原子回滚 + 审计**：`promote` 默认需显式命令（`--auto-promote` 显式开启并写入事件）；candidate 文件先写、`state.json` 最后写作为唯一提交点；append-only `events.jsonl`（seq 连续校验 + 末尾半行安全截断）；`rollback` 恢复 previous 或指定历史候选；store 读取校验 content_hash 与 root pinned 安全文本完整性。
+- **运行时注入**：活动 Playbook 通过新 P2 cacheable/static `PlaybookSource` 注入 system context（位于 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前，保持 cacheable 前缀连续），默认 `rsi.enabled: false` 零行为变化；benchmark CLI 不自动加载 active，Playbook 仅对经过根 AgentLoop 的 `workflow_mode=None` / `dynamic-record` 生效（`template` / `dynamic-replay` 无效）；`asterwynd rsi status|mine|evolve|list|show|promote|rollback` 提供完整 CLI 与 JSON/Markdown 报告。
+
+**为什么难**：自改进系统最大的风险不是「不会改」，而是「改错了还看不出来、回不去」。Asterwynd 把可验证性做进闭环——只改数据不碰源码、证据绑定到具体 train 经验、gate/sealed 三段隔离、任务树快照哈希防篡改、默认人工 approve、原子状态机可回滚；同时坦诚标注边界：`suite_hash` 冻结的是任务目录文件快照而非全部 evaluator 代码，heuristic 安全扫描是纵深防御而非唯一边界，synthetic 后端只是离线 wiring smoke。
+
+---
+
 ## 用 Agent 开发 Agent
 
 Asterwynd 用**自己定义的一套工程闭环**开发自己——不是一次性 demo，是持续运行的开发纪律：
@@ -169,6 +185,7 @@ cp .env.example .env
 uv run asterwynd run "Hello"          # CLI 单轮
 uv run asterwynd                       # CLI 交互模式
 uv run asterwynd web --port 8000       # Web UI
+uv run asterwynd rsi status            # 查看 RSI Playbook store
 uv run pytest -q                       # 跑测试
 
 # 本地 benchmark（fake runner smoke，确定性）
@@ -248,6 +265,7 @@ agent/
 ├── observability.py         # 结构化错误分类
 ├── context/                 # ContextBuilder 上下文注入管线 + Summarizer
 ├── memory/                  # MemoryManager + AutoCompact + 长期记忆 + git backend
+├── rsi/                     # RSI Playbook 自演进：挖掘/反射/Curator/档案/三段门禁/回滚/CLI
 ├── tools/
 │   ├── registry.py          # ToolRegistry
 │   ├── sandbox/             # ProcessBackend / cgroup / Docker 三后端
@@ -293,7 +311,8 @@ openspec/                    # 需求与规格（specs/ 已确认规格，change
 | **Sandbox** | ProcessBackend + cgroup v2 / Docker（`--network none`）双后端，降级不静默 |
 | **HookManager** | 7 个生命周期切点；内置日志/重试/追踪/预算 Hook |
 | **MemoryManager** | AutoCompact（L1/L2 分层压缩、tool_call pending 标记）；长期记忆（写时去重 + git 可逆 + 衰减） |
-| **ContextBuilder** | 9 个 ContextSource 分层注入；静态源缓存 + 稳定前缀（Prompt Cache 断点） |
+| **ContextBuilder** | ContextSource 分层注入；静态源缓存 + 稳定前缀（Prompt Cache 断点）；RSI 开启时追加 P2 PlaybookSource |
+| **RSI Playbook Evolution** | 经验挖掘 + 证据绑定 Reflector + 确定性 Curator + Pareto 档案/谱系 + train/gate/sealed 隔离评估 + 任务树快照哈希 + 统计门禁 + promote/rollback 审计 + `asterwynd rsi` CLI |
 | **SubAgentManager** | 子会话 runtime：独立 transcript、多次 run、并发队列、深度护栏、快照恢复 |
 | **Workflow Scheduler** | 声明式 DSL 执行：4 节点 / 2 汇合语义 / 树状汇聚 / 四维预算 / bounded envelope |
 | **Orchestration Patterns** | 4 个内置模式（orchestrator-worker / peer-review / hierarchical / bidding），编译为 DSL 模板 |

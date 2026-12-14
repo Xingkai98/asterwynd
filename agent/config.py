@@ -314,6 +314,23 @@ class SkillsConfig:
 
 
 @dataclass(frozen=True)
+class RsiConfig:
+    """Bounded recursive self-improvement playbook configuration.
+
+    ``enabled`` defaults to False so runtime playbook injection is opt-in.
+    ``store_dir`` overrides the project-scoped store path when set.
+    """
+
+    enabled: bool = False
+    store_dir: Path | None = None
+    max_entries: int = 40
+    max_entry_chars: int = 400
+    max_total_chars: int = 6000
+    default_generations: int = 3
+    gate_require_significance: bool = False
+
+
+@dataclass(frozen=True)
 class AggregationThresholdsConfig:
     """自动兜底阈值（change ``workflow-result-aggregation``，D6/Q4）。
 
@@ -544,6 +561,7 @@ class AsterwyndConfig:
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
+    rsi: RsiConfig = field(default_factory=RsiConfig)
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -679,6 +697,7 @@ def _load_yaml_config(
         tools=_parse_tools_config(raw.get("tools", {}), path),
         mcp=_parse_mcp_config(raw.get("mcp", {}), path),
         skills=_parse_skills_config(raw.get("skills", {}), path),
+        rsi=_parse_rsi_config(raw.get("rsi"), path),
         benchmark=_parse_benchmark_config(raw.get("benchmark", {}), path),
         memory=_parse_memory_config(raw.get("memory", {}), path),
         sandbox=_parse_sandbox_config(raw.get("sandbox", {}), path),
@@ -1533,6 +1552,66 @@ def _parse_skills_config(raw: Any, path: Path) -> SkillsConfig:
         seen.add(resolved)
         normalized.append(resolved)
     return SkillsConfig(roots=tuple(normalized))
+
+
+def _parse_rsi_config(raw: Any, path: Path) -> RsiConfig:
+    """Parse the ``rsi`` section (missing/null -> defaults; strict validation)."""
+    from agent.rsi.model import (
+        DEFAULT_MAX_ENTRIES,
+        DEFAULT_MAX_ENTRY_CHARS,
+        DEFAULT_MAX_TOTAL_CHARS,
+        PlaybookConfig,
+    )
+
+    mapping = _expect_mapping(raw, path, "rsi")
+    enabled = _parse_bool(mapping.get("enabled", False), path, "rsi.enabled")
+    gate_significance = _parse_bool(
+        mapping.get("gate_require_significance", False),
+        path,
+        "rsi.gate_require_significance",
+    )
+
+    def _positive(field: str, default: int) -> int:
+        value = mapping.get(field, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ConfigError(f"{path}: rsi.{field} must be a positive integer")
+        return value
+
+    max_entries = _positive("max_entries", DEFAULT_MAX_ENTRIES)
+    max_entry_chars = _positive("max_entry_chars", DEFAULT_MAX_ENTRY_CHARS)
+    max_total_chars = _positive("max_total_chars", DEFAULT_MAX_TOTAL_CHARS)
+    default_generations = _positive("default_generations", 3)
+    try:
+        PlaybookConfig(
+            max_entries=max_entries,
+            max_entry_chars=max_entry_chars,
+            max_total_chars=max_total_chars,
+        )
+    except ValueError as exc:
+        raise ConfigError(f"{path}: rsi: {exc}") from exc
+
+    store_dir: Path | None = None
+    raw_store_dir = mapping.get("store_dir")
+    if raw_store_dir is not None:
+        if not isinstance(raw_store_dir, str):
+            raise ConfigError(f"{path}: rsi.store_dir must be a string or null")
+        text = raw_store_dir.strip()
+        if text:
+            expanded = os.path.expandvars(text)
+            candidate = Path(expanded).expanduser()
+            if not candidate.is_absolute():
+                candidate = path.parent / candidate
+            store_dir = candidate.resolve()
+
+    return RsiConfig(
+        enabled=enabled,
+        store_dir=store_dir,
+        max_entries=max_entries,
+        max_entry_chars=max_entry_chars,
+        max_total_chars=max_total_chars,
+        default_generations=default_generations,
+        gate_require_significance=gate_significance,
+    )
 
 
 def _parse_web_config(raw: Any, path: Path) -> WebConfig:

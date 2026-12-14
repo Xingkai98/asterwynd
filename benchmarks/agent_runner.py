@@ -7,6 +7,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agent.cost_tracker import CostLedger
 from agent.loop import AgentLoop
@@ -302,8 +303,12 @@ class AsterwyndRunner(AgentRunner):
         template_pattern: str = DEFAULT_TEMPLATE_PATTERN,
         temperature: float | None = None,
         seed: int | None = None,
+        playbook: Any = None,
+        playbook_max_chars: int | None = None,
     ):
         self.llm = llm
+        self.playbook = playbook
+        self.playbook_max_chars = playbook_max_chars
         self.model = model
         resolved_mode = mode if isinstance(mode, AgentMode) else parse_agent_mode(mode)
         self.run_config = AgentRunConfig(mode=resolved_mode)
@@ -392,6 +397,8 @@ class AsterwyndRunner(AgentRunner):
             tool_result_display=self.config.tools.display,
             mcp_manager=mcp_manager,
             cost_ledger=cost_ledger,
+            playbook=self.playbook,
+            playbook_max_chars=self.playbook_max_chars,
         )
         effective_timeout = self.timeout_seconds
         # 三模式的驱动入口（grill Q8）：只有 dynamic-record（与不指定模式时的
