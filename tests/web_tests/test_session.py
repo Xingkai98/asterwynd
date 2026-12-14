@@ -1784,3 +1784,331 @@ async def test_bad_image_in_queue_error_trace_and_continues_to_next_item(tmp_pat
     assert ("bad", "error") in statuses
     assert ("first", "completed") in statuses
     assert ("good", "completed") in statuses
+
+
+# ---------------------------------------------------------------------------
+# review round 1 follow-ups (B1/B2/B3 regressions)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_receiver_outer_cancel_propagates_and_no_boundary_run(tmp_path):
+    """B1: cancel during normal closeout's receiver stop must propagate; no boundary run."""
+    from web.followup_queue import PendingUserMessage
+    from web.session import SessionEventChannel
+
+    llm = ScriptedLLM([LLMResponse(content="initial"), LLMResponse(content="boundary")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    channel = SessionEventChannel("s-b1")
+    receiver_entered_cleanup = asyncio.Event()
+
+    async def slow_receiver():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            session.followup_queue.enqueue(PendingUserMessage(content="boundary"))
+            receiver_entered_cleanup.set()
+            await asyncio.sleep(0.05)
+            raise
+
+    receiver_task = asyncio.create_task(slow_receiver())
+    drain_task = asyncio.create_task(manager._drain_followups(
+        session,
+        PendingUserMessage(content="initial"),
+        channel,
+        None,
+        receiver_task,
+        progress=None,
+    ))
+    await asyncio.wait_for(receiver_entered_cleanup.wait(), timeout=2.0)
+    drain_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drain_task
+    assert llm.call_count == 1, "boundary item must not run after outer cancellation"
+    users = [m.content for call in llm.calls for m in call.messages if m.role == "user"]
+    assert "boundary" not in users
+    assert len(session.followup_queue) == 1
+    assert session.followup_queue.popleft().content == "boundary"
+
+
+@pytest.mark.asyncio
+async def test_resume_snapshot_preserved_after_image_setup_error(tmp_path):
+    """B2: bad image setup failure must not clear resume_snapshot before AgentLoop consumes it."""
+    from agent.message import Message
+    from agent.run_config import AgentMode
+    from agent.session import CURRENT_SCHEMA_VERSION, SessionSnapshot
+
+    snapshot = SessionSnapshot(
+        schema_version=CURRENT_SCHEMA_VERSION,
+        session_id="s-resume-b2",
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+        messages=[Message(role="user", content="old-history")],
+        mode=AgentMode.BUILD,
+        todos=[],
+        active_skills=[],
+        run_id="run-old",
+        iteration=0,
+        user_system_prompt="",
+        runtime_fingerprint={},
+    )
+    llm = ScriptedLLM([LLMResponse(content="next-ok")])
+    manager = SessionManager()
+    session = manager._create_session(
+        llm,
+        tools=[],
+        resume_snapshot=snapshot,
+        workspace_root=tmp_path,
+    )
+    ev1, c1 = _recorder()
+    await manager.run_session(
+        session, "bad", ws_send=c1, images=[{"upload_id": "../bad"}]
+    )
+    assert any(e["type"] == "error" for e in ev1)
+    assert session.resume_snapshot is not None
+
+    ev2, c2 = _recorder()
+    await manager.run_session(session, "next-message", ws_send=c2)
+    assert any(e["type"] == "done" for e in ev2)
+    assert llm.call_count == 1
+    contents = [m.content for m in llm.calls[0].messages if m.role == "user"]
+    joined = "\n".join(str(c) for c in contents)
+    assert "old-history" in joined, f"resume history lost: {joined!r}"
+    # Snapshot consumed once AgentLoop actually ran.
+    assert session.resume_snapshot is None
+
+
+@pytest.mark.asyncio
+async def test_hard_bound_multiple_cancel_never_grows_and_next_drain_runs(tmp_path):
+    """B3/ADV-13: repeated cancels keep queue <= max_size+1 and preserve items."""
+    from web.followup_queue import FollowupQueue
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="A"), LLMResponse(content="B")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=1)
+    session.followup_queue = FollowupQueue(1)
+
+    task = asyncio.create_task(manager.run_session(session, "m1", ws_send=_recorder()[1]))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await manager.run_session(session, "m2", ws_send=_recorder()[1])
+    assert len(session.followup_queue) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(session.followup_queue) == 1
+    assert len(session.followup_queue) <= session.followup_queue.max_size + 1
+
+    # A new call while residual exists runs residual then current, within bound.
+    ev, collect = _recorder()
+    await manager.run_session(session, "m3", ws_send=collect)
+    assert len(session.followup_queue) == 0
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["m2", "m3"]
+
+
+@pytest.mark.asyncio
+async def test_current_admitted_before_residual_run_cancel_preserves_current(tmp_path):
+    """popleft->run has no await; cancel during residual run keeps current in queue."""
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="r1"), LLMResponse(content="m2")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=2)
+    session.followup_queue = FollowupQueue(2)
+    session.followup_queue.enqueue(PendingUserMessage(content="r1"))
+
+    task = asyncio.create_task(manager.run_session(session, "m2", ws_send=_recorder()[1]))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    # r1 was popped+running; current m2 was admitted before the await.
+    assert len(session.followup_queue) == 1
+    assert session.followup_queue.popleft().content == "m2"
+    session.followup_queue.enqueue(PendingUserMessage(content="m2"))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(session.followup_queue) == 1
+
+    await manager.run_session(session, "m3", ws_send=_recorder()[1])
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["m2", "m3"]
+
+
+@pytest.mark.asyncio
+async def test_remove_and_unload_session_clear_followup_queue(tmp_path):
+    from web.followup_queue import PendingUserMessage
+
+    manager = SessionManager(workspace_root=tmp_path)
+    session = manager._create_session(ScriptedLLM())
+    session.followup_queue.enqueue(PendingUserMessage(content="a"))
+    assert manager.unload_session(session.session_id) is True
+    assert len(session.followup_queue) == 0
+
+    session2 = manager._create_session(ScriptedLLM())
+    session2.followup_queue.enqueue(PendingUserMessage(content="b"))
+    manager.remove_session(session2.session_id)
+    assert len(session2.followup_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_frame_keeps_queue_while_reset_clears(tmp_path):
+    from web.followup_queue import PendingUserMessage
+    from web.session import SessionEventChannel
+
+    manager = SessionManager()
+    session = _queue_session(ScriptedLLM(), tmp_path)
+    session.followup_queue.enqueue(PendingUserMessage(content="keep"))
+    incoming: asyncio.Queue = asyncio.Queue()
+
+    async def receive():
+        return await incoming.get()
+
+    receiver = asyncio.create_task(manager._receive_interactions(
+        session, receive, SessionEventChannel("s"), None
+    ))
+    await incoming.put({"type": "cancel"})
+    await asyncio.sleep(0.02)
+    assert len(session.followup_queue) == 1
+    await incoming.put({"type": "reset"})
+    await _wait_until(lambda: len(session.followup_queue) == 0)
+    receiver.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await receiver
+
+
+@pytest.mark.asyncio
+async def test_allow_queue_false_receiver_routes_question_answer(tmp_path):
+    from agent.question import Question
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="done")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    incoming: asyncio.Queue = asyncio.Queue()
+
+    async def receive():
+        return await incoming.get()
+
+    q = Question(question_id="q1", title="Q", body="B?", options=["a", "b"])
+    answer_task = asyncio.create_task(session.question_handler.ask_question(q))
+    run_task = asyncio.create_task(manager.run_session(
+        session, "slash-run", ws_receive=receive, allow_queue=False,
+    ))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await incoming.put({
+        "type": "user_answer",
+        "question_id": "q1",
+        "answer": "a",
+    })
+    answer = await asyncio.wait_for(answer_task, timeout=2.0)
+    assert answer.answer == "a"
+    llm.gate.set()
+    await asyncio.wait_for(run_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_no_done_fake_agent_does_not_fabricate_done_and_finalizes_once(tmp_path):
+    from agent.anthropic_llm import _reasoning_disabled
+
+    class _NoDoneAgent:
+        class _RS:
+            current_mode = type("M", (), {"value": "build"})()
+
+        runtime_state = _RS()
+        hooks = HookManager()
+
+        async def run(self, messages, on_event=None, session_id=None,
+                      resume_snapshot=None, trace_recorder=None, run_id=None):
+            _reasoning_disabled.set(True)
+
+    manager = SessionManager()
+    session = AgentSession("s-nodone", _NoDoneAgent())
+    session.init_messages()
+    session.workspace_root = tmp_path
+    events, collect = _recorder()
+    await manager.run_session(session, "hi", ws_send=collect)
+    types = [e["type"] for e in events]
+    assert "done" not in types
+    assert types.count("reasoning_disabled") == 1
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    steps = json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+    assert [s["type"] for s in steps].count("completion") == 1
+    assert steps[-1]["data"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_early_cancel_still_writes_cancelled_trace(tmp_path):
+    """Cancellation before any LLM iteration still yields a cancelled trace."""
+    class _CancelImmediatelyAgent:
+        class _RS:
+            current_mode = type("M", (), {"value": "build"})()
+
+        runtime_state = _RS()
+        hooks = HookManager()
+
+        def __init__(self):
+            self.started = asyncio.Event()
+
+        async def run(self, messages, on_event=None, session_id=None,
+                      resume_snapshot=None, trace_recorder=None, run_id=None):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    manager = SessionManager()
+    agent = _CancelImmediatelyAgent()
+    session = AgentSession("s-early", agent)
+    session.init_messages()
+    session.workspace_root = tmp_path
+    task = asyncio.create_task(manager.run_session(session, "early", ws_send=_recorder()[1]))
+    await asyncio.wait_for(agent.started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    steps = json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+    assert steps[0]["type"] == "run_started"
+    assert steps[1]["type"] == "user_message"
+    assert steps[-1]["type"] == "completion"
+    assert steps[-1]["data"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_receiver_created_once_for_all_drained_runs(tmp_path, monkeypatch):
+    llm = _FirstCallGatedLLM([
+        LLMResponse(content="one"),
+        LLMResponse(content="two"),
+        LLMResponse(content="three"),
+    ])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=5)
+    calls = {"n": 0}
+    original = manager._receive_interactions
+
+    async def counting_receiver(*args, **kwargs):
+        calls["n"] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_receive_interactions", counting_receiver)
+    incoming: asyncio.Queue = asyncio.Queue()
+
+    async def receive():
+        return await incoming.get()
+
+    task = asyncio.create_task(manager.run_session(
+        session, "one", ws_receive=receive, ws_send=_recorder()[1],
+    ))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await manager.run_session(session, "two", ws_send=_recorder()[1])
+    await manager.run_session(session, "three", ws_send=_recorder()[1])
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert calls["n"] == 1
+    assert llm.call_count == 3

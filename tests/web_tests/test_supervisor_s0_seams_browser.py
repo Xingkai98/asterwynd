@@ -139,3 +139,12 @@ async def test_queue_full_error_is_non_terminal_for_ui(page, s0_browser_server):
     assert await page.evaluate("window.AsterwyndChatTest.pendingToolRowCount()") == 1
     assert await page.locator(SEND_SELECTOR).is_disabled()
     assert await page.locator("#status").inner_text() == "thinking..."
+
+    # 3) Busy-run rejection (run_in_progress) is non-terminal too.
+    await page.evaluate(
+        "window.AsterwyndChatTest.dispatch({type:'error', data:{"
+        "message:'another run is already in progress', code:'run_in_progress'}})"
+    )
+    assert await page.evaluate("window.AsterwyndChatTest.pendingToolRowCount()") == 1
+    assert await page.locator(SEND_SELECTOR).is_disabled()
+    assert await page.locator("#status").inner_text() == "thinking..."

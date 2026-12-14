@@ -50,7 +50,7 @@
 - [x] 4.3 运行 `npx --yes @fission-ai/openspec@1.4.1 validate --all --strict`。
 - [x] 4.4 运行 `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`。
 - [x] 4.5 运行 benchmark smoke（fake / gate-smoke 路径）确认 Web 改动未影响 coding-agent 主路径回归门禁。
-- [x] 4.6 端到端验证：真实 uvicorn + websockets 客户端发 3 条消息并读取 `.asterwynd/traces/<run_id>.json`，保存验收证据（可写入 change 根目录非 `reviews/` 文档或 tasks 记录）。
+- [x] 4.6 端到端验证：真实 uvicorn + websockets 客户端发 3 条消息并读取 `.asterwynd/traces/<run_id>.json`，验收证据记录于 `acceptance-evidence.md`。
 
 ## 5. 审阅闭环与 PR 收尾
 
@@ -61,3 +61,11 @@
 - [ ] 5.5 复跑 OpenSpec strict validate 与瘦项目规则 checker，确认 archive-point 完成度门通过；检查 `git diff origin/master...HEAD` 未包含 `.asterwynd/` 等生成物。
 - [ ] 5.6 推送分支 `supervisor-s0-seams/2026-12-15` 到远端并创建 PR（base 为 `master`，不合并 master）；PR 描述写明 issue #340、验证命令与结果、非目标边界。
 - [ ] 5.7 (post-merge) PR 合入后为 issue #340 补完成说明 comment 并关闭，确认本地 master 快进、active change 目录不存在、backlog 干净。
+
+## 6. 审阅修复（building review 第 1 轮）
+
+- [x] B1 [high]：`_stop_receiver` 区分 receiver 自身取消与外层 `run_session` 取消（`current.cancelling()>0` 时 re-raise），正常收口遇外层取消不再启动边界排队 run。回归：`tests/web_tests/test_session.py::test_stop_receiver_outer_cancel_propagates_and_no_boundary_run`。
+- [x] B2 [medium]：`run_agent` 仅在 `AgentLoop.run` 实际被调用（`agent_run_started=True`）后才清空 `session.resume_snapshot`；图片/消息构造失败保留恢复历史。回归：`tests/web_tests/test_session.py::test_resume_snapshot_preserved_after_image_setup_error`。
+- [x] B3 [medium]：补齐缺失回归——硬上界多次取消续跑、popleft→run 取消保留 current、remove/unload 清队列、cancel 帧保留队列、`allow_queue=False` receiver 路由 `user_answer`、no-done fake agent 不伪造 done 且 finalize 一次、早取消 canceled trace、receiver 整段 drain 只创建一次、trace junction 逃逸、`test_multi_session` 默认队列入队断言、slash 帧运行中忽略 E2E（见 `tests/web_tests/test_session.py` / `test_session_trace.py` / `test_multi_session.py` / `test_supervisor_s0_seams.py`）。
+- [x] B4 [medium]：前端新增 `isNonTerminalChatError`，把运行中拒绝类 `run_in_progress` 与 `queue_full` 一并按非终态处理（不改流式游标/工具行/发送状态）；spec delta 与 JS/浏览器回归同步。
+- [x] L1：简历/面试材料补 #339/#340 与测试文件证据；L2：新增 `acceptance-evidence.md` 并更新 4.6；L4：浏览器回归补 `run_in_progress` 非终态断言；L5：`_atomic_write_text` fdopen 失败关闭 fd；L6：`image_count` 只计 dict 图片项；L7：spec 多次取消 Scenario 改为可观察流程并注明硬上界单测。

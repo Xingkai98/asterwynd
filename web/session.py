@@ -2141,7 +2141,12 @@ class SessionManager:
                 channel.detach(transient_handle)
 
     async def _stop_receiver(self, receiver_task: asyncio.Task | None) -> None:
-        """Cancel and await a receiver task (idempotent, never raises)."""
+        """Cancel and await a receiver task.
+
+        Swallows the receiver's own ``CancelledError`` but re-raises when the
+        *current* task is being cancelled (outer ``run_session`` cancel): the
+        caller must not continue draining boundary items after cancellation.
+        """
         if receiver_task is None:
             return
         if not receiver_task.done():
@@ -2149,7 +2154,9 @@ class SessionManager:
         try:
             await receiver_task
         except asyncio.CancelledError:
-            pass
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
         except Exception:  # noqa: BLE001
             logger.debug("interaction receiver ended with error", exc_info=True)
 
@@ -2399,13 +2406,16 @@ class SessionManager:
         set_reasoning_disabled(session.reasoning_disabled)
 
         run_id = new_run_id()
+        image_count = (
+            sum(1 for img in images if isinstance(img, dict)) if images else 0
+        )
         web_trace = WebRunTrace(
             workspace_root=session.workspace_root or Path.cwd(),
             session_id=session.session_id,
             run_id=run_id,
             mode=session.current_mode,
             user_message=user_message,
-            image_count=len(images) if images else 0,
+            image_count=image_count,
         )
         if session.resume_snapshot is not None:
             # AgentLoop resume branch intentionally does not emit run_started;
@@ -2448,6 +2458,7 @@ class SessionManager:
         # Run agent in background, send queued events through websocket
         async def run_agent():
             nonlocal done_event
+            agent_run_started = False
             try:
                 if images:
                     from agent.message import TextBlock
@@ -2476,6 +2487,7 @@ class SessionManager:
                     session.messages.append(
                         Message(role="user", content=user_message)
                     )
+                agent_run_started = True
                 await session.agent.run(
                     session.messages,
                     on_event=on_event,
@@ -2517,9 +2529,11 @@ class SessionManager:
                 if done_event is not None:
                     await queue.put(done_event)
             finally:
-                # resume_snapshot 只消费一次：run 完成后恢复上下文已并入
-                # session.messages，后续 run 不再重复恢复。
-                session.resume_snapshot = None
+                # resume_snapshot 只消费一次：仅当 AgentLoop.run 确实被调用
+                # （resume 分支已同步重建历史到 session.messages）后才清空；
+                # 启动阶段图片/消息构造失败时必须保留快照，避免丢失恢复历史。
+                if agent_run_started:
+                    session.resume_snapshot = None
                 # reasoning 降级状态回写（issue #256 D7）：**必须在这个子 task 内做**——
                 # 置位发生在 LLM（同一子 task 的调用链），而 ContextVar 是单向的
                 # （父写子可见、子写父不可见），放到 `_run_session_locked` 的

@@ -6,7 +6,7 @@
 
 **trace**。`TraceRecorder` 记录每步：run started / user_message / iteration（assistant 预览 + tool calls + token + model + finish_reason）/ tool call / tool result（耗时 + 状态 + error_type）/ sandbox 事件 / approval 事件 / completion。trace 是**过程记录**，带 session_id + run_id，可重放完整时序。
 
-**Web run trace 落盘（Super-agent S0）**。Web 普通会话每次 run 生成 fresh `run_id` 并构造 `TraceRecorder`，终态后原子写入 `<workspace>/.asterwynd/traces/<run_id>.json`；正常链最小为 `run_started` → `user_message` → `llm_iteration` / `tool_call` / `tool_result` → `completion`，错误/取消分别记 `completion(status="error"/"cancelled")`。正常路径把 `done` 广播延迟到 `AgentLoop.run` 返回且 finally 配对修复完成之后，先写文件再广播 `done`——保证客户端收到 `done` 时磁盘 trace 已有、且 `completion` 是最后一步；写盘失败只 warning，不改变 run 结果与 live 事件（参考 OTel exporter 失败不打断 agent 的取舍）。resume 首轮沿用 AgentLoop 既有"不发 `run_started` 事件"语义，由 Web 层在 trace 里补齐链头。
+**Web run trace 落盘（Super-agent S0）**。Web 普通会话每次 run 生成 fresh `run_id` 并构造 `TraceRecorder`，终态后原子写入 `<workspace>/.asterwynd/traces/<run_id>.json`；正常链最小为 `run_started` → `user_message` → `llm_iteration` / `tool_call` / `tool_result` → `completion`，错误/取消分别记 `completion(status="error"/"cancelled")`。正常路径把 `done` 广播延迟到 `AgentLoop.run` 返回且 finally 配对修复完成之后，先写文件再广播 `done`——保证客户端收到 `done` 时磁盘 trace 已有、且 `completion` 是最后一步；写盘失败只 warning，不改变 run 结果与 live 事件（参考 OTel exporter 失败不打断 agent 的取舍）。前端把 `queue_full` 与运行中拒绝的 `run_in_progress` 都按非终态错误展示，避免打断仍在流式输出的 slash/当前 run。resume 首轮沿用 AgentLoop 既有"不发 `run_started` 事件"语义，由 Web 层在 trace 里补齐链头。
 
 **成本归属**。`CostLedger` 在每轮 LLM 调用后记录 token，按 **session × phase × tool** 三维记账，`compute_cost` 按模型单价算成本，flush 落 JSONL。每个 session 能出"哪个 phase、哪个工具花了多少"的账单。
 

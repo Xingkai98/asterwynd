@@ -27,11 +27,13 @@ vm.createContext(context);
 const code =
   'const ERROR_MESSAGES = ' + match[1] + ';\n' +
   extractFn('isQueueFullError') + '\n' +
+  extractFn('isNonTerminalChatError') + '\n' +
   extractFn('readableErrorMessage') + '\n' +
   'const __inputs = ' + JSON.stringify(inputs) + ';\n' +
   'globalThis.__result = {' +
   ' errors: __inputs.errors.map(item => readableErrorMessage(item)),' +
   ' queueFull: __inputs.queueFull.map(item => isQueueFullError(item)),' +
+  ' nonTerminal: __inputs.nonTerminal.map(item => isNonTerminalChatError(item)),' +
   ' queueFullText: ERROR_MESSAGES.queue_full,' +
   ' runInProgressText: ERROR_MESSAGES.run_in_progress' +
   '};';
@@ -46,8 +48,12 @@ def _require_node():
         pytest.skip("node unavailable")
 
 
-def _call(errors=None, queue_full=None):
-    inputs = {"errors": errors or [], "queueFull": queue_full or []}
+def _call(errors=None, queue_full=None, non_terminal=None):
+    inputs = {
+        "errors": errors or [],
+        "queueFull": queue_full or [],
+        "nonTerminal": non_terminal or [],
+    }
     result = subprocess.run(
         ["node", "-e", _HARNESS, str(CHAT_JS), json.dumps(inputs)],
         check=True, capture_output=True, text=True, encoding="utf-8",
@@ -81,3 +87,14 @@ def test_is_queue_full_error_classification():
     assert out["queueFull"] == [True, False, False, False, False, False]
     assert out["queueFullText"]
     assert out["runInProgressText"]
+
+
+def test_non_terminal_chat_error_includes_busy_run_rejection():
+    out = _call(non_terminal=[
+        {"code": "queue_full"},
+        {"code": "run_in_progress"},
+        {"code": "model_error"},
+        {},
+        None,
+    ])
+    assert out["nonTerminal"] == [True, True, False, False, False]

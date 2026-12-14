@@ -671,7 +671,7 @@ function handleEvent(event) {
 
     case 'error': {
       const data = event.data || {};
-      if (isQueueFullError(data)) {
+      if (isNonTerminalChatError(data)) {
         addMessage('error', readableErrorMessage(data));
         break;
       }
@@ -738,11 +738,16 @@ const ERROR_MESSAGES = {
   queue_full: '待处理消息队列已满，请等当前任务结束后再试。',
 };
 
-// Non-terminal errors (e.g. follow-up queue full) must not be treated as the
-// end of the active run: they only show a readable error and keep streaming /
-// tool-row / send-button state untouched (change supervisor-s0-seams).
+// Non-terminal errors (follow-up queue full / busy-run rejection) must not be
+// treated as the end of the active run: they only show a readable error and
+// keep streaming / tool-row / send-button state untouched (change
+// supervisor-s0-seams).
 function isQueueFullError(data) {
   return Boolean(data && data.code === 'queue_full');
+}
+
+function isNonTerminalChatError(data) {
+  return isQueueFullError(data) || Boolean(data && data.code === 'run_in_progress');
 }
 
 function readableErrorMessage(data) {
@@ -2131,7 +2136,7 @@ function applySlashSuggestion(index) {
 const origHandleEvent = handleEvent;
 handleEvent = function(event) {
   origHandleEvent(event);
-  const nonTerminalError = event.type === 'error' && isQueueFullError(event.data);
+  const nonTerminalError = event.type === 'error' && isNonTerminalChatError(event.data);
   if (event.type === 'done' || (event.type === 'error' && !nonTerminalError)) {
     sendInFlight = false;
     sendBtn.disabled = !shouldReconnect;

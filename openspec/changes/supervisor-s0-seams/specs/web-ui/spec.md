@@ -82,11 +82,11 @@
 - **THEN** `m4` SHALL 入队到队尾，`len(queue)` 为 3
 - **AND** `message_queued.position` SHALL 为 3（与实际等待位置一致）
 
-#### Scenario: 多次取消后队列总长度不增长
+#### Scenario: 多次取消后队列总长度不增长且保留已有项
 
-- **GIVEN** `web.followup_queue_max_size=1`，满残留 + 等待中的本次调用消息使队列总长度达到 `max_size + 1 = 2`，`run_session` 在收尾前被取消
-- **WHEN** 后续再次以 `allow_queue=True` 提交新消息并重复取消
-- **THEN** 队列总长度 SHALL 始终 ≤ `max_size + 1`
+- **GIVEN** `web.followup_queue_max_size=1`，一次 gated run 执行中队列已有 1 条等待消息（总长度 `max_size`）
+- **WHEN** 该 `run_session` 被取消（等待项保留在队列），随后新的 `allow_queue=True` 调用提交新消息并在运行中再次取消
+- **THEN** 队列总长度 SHALL 始终 ≤ `max_size + 1`（硬上界；直接构造满队列 + 豁免条目时同样不得突破）
 - **AND** 新调用 SHALL 先按 FIFO 排空残留/已有项，再将本次消息纳入并最终执行，不得丢失既有消息
 
 #### Scenario: drain 正常收口与取消分支的边界入队语义
@@ -137,9 +137,9 @@ Web session 的 follow-up 排队行为 SHALL 由 `WebConfig` 配置项控制：
 - **THEN** 配置加载 SHALL 抛出 `ConfigError` 并指出 `web.followup_queue_max_size`
 - **AND** 系统 SHALL NOT 以「1 个槽位」或静默默认值继续运行
 
-### Requirement: Web UI 展示 queue_full 可读错误（非终态）
+### Requirement: Web UI 将运行中拒绝类错误按非终态展示
 
-Web 前端 `readableErrorMessage` SHALL 在 `ERROR_MESSAGES` 中映射 `code="queue_full"` 为用户可读中文文案；其他错误码与 `detail` 追加逻辑 SHALL 保持不变。前端收到 `queue_full` 错误 SHALL 将其作为**非终态**错误处理：只追加可读错误提示，SHALL NOT 清空当前 assistant 流式游标、SHALL NOT 收尾未配对工具行、SHALL NOT 重置 `sendInFlight` / 发送按钮为完成态或把连接状态改为完成。前端 SHALL 通过可独立单测的非终态判定函数（按事件 `data.code`）区分 `queue_full` 与终态 `error`。
+Web 前端 `readableErrorMessage` SHALL 在 `ERROR_MESSAGES` 中映射 `code="queue_full"` 与 `code="run_in_progress"` 为用户可读中文文案；其他错误码与 `detail` 追加逻辑 SHALL 保持不变。前端收到 `queue_full` 或运行中拒绝类 `run_in_progress` 错误时 SHALL 将其作为**非终态**错误处理：只追加可读错误提示，SHALL NOT 清空当前 assistant 流式游标、SHALL NOT 收尾未配对工具行、SHALL NOT 重置 `sendInFlight` / 发送按钮为完成态或把连接状态改为完成。前端 SHALL 通过可独立单测的非终态判定函数（按事件 `data.code` 判定 `queue_full`/`run_in_progress`）区分非终态与终态 `error`。
 
 #### Scenario: queue_full 渲染可读文案且不打断当前 run
 
@@ -149,6 +149,14 @@ Web 前端 `readableErrorMessage` SHALL 在 `ERROR_MESSAGES` 中映射 `code="qu
 - **AND** 非终态判定 SHALL 返回 true（终态判定为 false）
 - **AND** 当前 assistant 流式输出与工具行状态 SHALL 保持不变
 - **AND** 当前 run 的 `done` 事件仍会按正常终态处理
+
+#### Scenario: 运行中 run_in_progress 拒绝不打断当前 slash run 展示
+
+- **GIVEN** 一次 slash 命令触发的单次 run 正在流式输出/执行工具
+- **WHEN** 同连接再发普通 chat，服务端回 `{"type":"error","data":{"code":"run_in_progress","message":"..."}}`
+- **THEN** 前端 SHALL 展示对应可读错误
+- **AND** 非终态判定 SHALL 返回 true，当前 assistant 流式游标、未配对工具行、`sendInFlight`/发送按钮与状态 SHALL 保持不变
+- **AND** 当前 slash run 的后续 `done` 仍按正常终态处理
 
 ## MODIFIED Requirements
 
@@ -215,7 +223,7 @@ Web Chat SHALL 把 `tool_call` 与 `tool_result` 事件配成**同一行**，且
 
 - **顺序**：同一 run 内按到达顺序 FIFO 配对；同名调用优先匹配同名未配对项。
 - **兜底**：取不到未配对项时新建一行（覆盖参数解析失败路径的重排与重连补发）。
-- **收尾**：`done` 与终态 `error` 事件到达时，剩余未配对行 SHALL 被标记为异常并清空队列，避免僵尸行认领下一轮的结果；**非终态错误**（例如 `code="queue_full"` 的 `error` 事件）SHALL NOT 触发该收尾、SHALL NOT 清空未配对队列、SHALL NOT 打断当前 run 的流式展示。
+- **收尾**：`done` 与终态 `error` 事件到达时，剩余未配对行 SHALL 被标记为异常并清空队列，避免僵尸行认领下一轮的结果；**非终态错误**（`code="queue_full"` 或运行中拒绝的 `code="run_in_progress"` 等）SHALL NOT 触发该收尾、SHALL NOT 清空未配对队列、SHALL NOT 打断当前 run 的流式展示。
 - **重绘**：`session_history` 与 `/clear` SHALL 清空未配对队列（消息区已整体重绘，行引用已失效）。
 
 依据（grill Q4/D5）：`agent/loop.py` 的两处发射点都成对相邻，`_execute_tool_calls` 对每个 entry 恰好返回一条结果并按原顺序回放，所以「最早未配对」是正确的一侧；取最近会把同名多次调用整体错位。不新增协议 id 是本 change 的刻意取舍（无 id 也能配准，加了会把展示层 change 变成协议 change）。

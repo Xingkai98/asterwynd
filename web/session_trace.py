@@ -82,7 +82,12 @@ def _atomic_write_text(target: Path, text: str) -> None:
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
             fh.write(text)
             fh.flush()
         os.replace(tmp_path, target)

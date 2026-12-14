@@ -479,3 +479,29 @@ async def test_resume_first_run_trace_has_header(tmp_path):
     assert types.count("run_started") == 1
     assert types.count("user_message") == 1
     assert types[-1] == "completion"
+
+
+@pytest.mark.asyncio
+async def test_slash_frame_during_active_run_is_ignored_not_queued(tmp_path):
+    llm = _FirstCallGatedLLM([LLMResponse(content="first")])
+    app = create_app(llm, workspace_root=tmp_path)
+    with _run_server(app) as server:
+        async with connect(f"{server.ws_url}/ws/new") as ws:
+            created = await _recv(ws)
+            sid = created["session_id"]
+            await ws.send(json.dumps({"type": "chat", "content": "first"}))
+            assert await _wait_for(llm.started.is_set)
+            await ws.send(json.dumps({"type": "chat", "content": "/clear"}))
+            await ws.send(json.dumps({"type": "ping"}))
+            events = await _collect_until(
+                ws, lambda evs: any(e["type"] == "pong" for e in evs)
+            )
+            assert not [e for e in events if e["type"] == "command_result"]
+            assert not [e for e in events if e["type"] == "message_queued"]
+            assert not [e for e in events if e["type"] == "error"]
+            llm.release.set()
+            await _collect_until(ws, lambda evs: any(e["type"] == "done" for e in evs))
+    assert llm.call_count == 1
+    session = app.state.session_manager.get_session(sid)
+    assert len(session.followup_queue) == 0
+    assert [m.content for m in session.messages if m.role == "user"] == ["first"]

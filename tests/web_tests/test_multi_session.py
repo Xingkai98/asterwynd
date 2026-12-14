@@ -795,6 +795,36 @@ async def test_run_session_mutual_exclusion(tmp_path):
     assert any(e["type"] == "done" for e in events)
 
 
+@pytest.mark.asyncio
+async def test_run_session_default_queues_when_busy(tmp_path):
+    """Default-enabled followup queue enqueues busy submissions (S0)."""
+    llm = ScriptedLLM([LLMResponse(content="one"), LLMResponse(content="two")])
+    app = create_app(llm, workspace_root=tmp_path)
+    mgr = app.state.session_manager
+    session = await mgr.create_session_async(llm)
+    await session.run_lock.acquire()
+    events: list[dict] = []
+
+    async def send(event: dict):
+        events.append(event)
+
+    try:
+        await mgr.run_session(session, "queued", ws_send=send)
+        assert any(e["type"] == "message_queued" for e in events)
+        assert not any(e["type"] == "error" for e in events)
+        assert len(session.followup_queue) == 1
+    finally:
+        session.run_lock.release()
+    # A subsequent call drains residual then current.
+    events.clear()
+    await mgr.run_session(session, "next", ws_send=send)
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["queued", "next"]
+
+
 # ---------------------------------------------------------------------------
 # reset preserves workspace/mode
 # ---------------------------------------------------------------------------

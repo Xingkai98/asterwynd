@@ -160,3 +160,23 @@ def test_atomic_write_failure_removes_temp_file(tmp_path, monkeypatch):
 def test_invalid_run_id_finalize_returns_false(tmp_path):
     trace = _make_trace(tmp_path, run_id="../escape")
     assert trace.finalize("completed") is False
+
+
+def test_run_trace_path_rejects_junction_escape(tmp_path):
+    import subprocess
+
+    if os.name != "nt":
+        pytest.skip("Windows junction test")
+    outside = tmp_path.parent / "s0-junction-outside"
+    outside.mkdir(exist_ok=True)
+    workspace = tmp_path / "ws-junction"
+    workspace.mkdir()
+    link = workspace / ".asterwynd"
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"junction creation unavailable: {proc.stderr or proc.stdout}")
+    with pytest.raises(ValueError):
+        run_trace_path(workspace, "abc123")
