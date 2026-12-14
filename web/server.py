@@ -892,7 +892,17 @@ def create_app(
                         if command_result.metadata.get("run_agent"):
                             skill_runtime = getattr(session.agent, "skill_runtime", None)
                             skill_name = command_result.metadata.get("skill_name")
-                            if skill_runtime is not None and skill_name:
+                            agent_input = str(
+                                command_result.metadata.get("agent_input") or ""
+                            ).strip()
+                            if not agent_input:
+                                agent_input = user_text
+                            # Only queue skill activation when this command-triggered
+                            # run will actually start; a rejected command must not
+                            # leak activation into a later follow-up run (change
+                            # supervisor-s0-seams ADV-2). No await occurs between
+                            # this check and run_session acquiring the lock.
+                            if not session.run_lock.locked() and skill_runtime is not None and skill_name:
                                 skill_runtime.queue_activation(
                                     str(skill_name),
                                     source=str(
@@ -902,16 +912,12 @@ def create_app(
                                         )
                                     ),
                                 )
-                            agent_input = str(
-                                command_result.metadata.get("agent_input") or ""
-                            ).strip()
-                            if not agent_input:
-                                agent_input = user_text
                             await session_manager.run_session(
                                 session,
                                 agent_input,
                                 ws_receive=ws.receive_json,
                                 handle=handle,
+                                allow_queue=False,
                             )
                             continue
                         await ws.send_json({
@@ -1095,6 +1101,7 @@ def create_app(
                             },
                         })
                         continue
+                    session.followup_queue.clear()
                     session.approval_handler.fail_pending("session reset")
                     session.question_handler.fail_pending("session reset")
                     # G18/D11：``reset`` 在 ``remove_session`` 之前必须**逐个 cancel**

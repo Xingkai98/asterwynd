@@ -100,6 +100,15 @@ class TraceRecorder:
             data["run_id"] = self.run_id
         self.record("run_started", **data)
 
+    def record_user_message(self, content: str, image_count: int = 0) -> None:
+        """Record the user input that started a run (change supervisor-s0-seams).
+
+        Bounded like the other recorder text fields unless ``full_trace`` is on.
+        """
+        if not self.full_trace:
+            content = bound_text(content) if content else ""
+        self.record("user_message", content=content, image_count=int(image_count))
+
     def record_mode_changed(self, transition: dict[str, Any]) -> None:
         new_mode = transition.get("new_mode")
         if isinstance(new_mode, str):

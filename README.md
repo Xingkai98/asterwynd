@@ -42,6 +42,7 @@
 - **树状分层汇聚**：模型显式声明 aggregate 树（leaf→shard→domain→root），单汇聚直接上游 >10 时调度器自动插入分层 aggregate，每层受 token 预算约束（leaf 300 / shard 800 / domain 1500 / root 3000）——**上百个叶子也不会撑爆父 agent 上下文**。
 - **父 agent 永远 bounded**：父只收 bounded envelope（`workflow_id`/`status`/`completed`/`failed`/`pending`/`root_result_ref`），子级结果落盘 `result_ref`，按需显式 inspect，不默认展开。
 - **零成本试错**：`DryRunWorkflow` 不真跑，就能看到图会怎么走、文本会怎么流——模型不必写一次性真 workflow 探路。
+- **会话级 follow-up 队列（Super-agent S0）**：同一 Web session 运行中到达的后续用户消息进入有界 FIFO 队列（turn 边界 later 语义），当前 run 结束后按序启动独立 run；容量硬上界、`queue_full` 显式拒绝、`message_queued` 回执、`reset` 清空，配置可关闭回退旧行为。
 
 <p align="center">
   <img src="./docs/assets/readme/workflow-orchestration.svg" alt="Workflow 编排：声明 → 调度 → 预算/账本/可见" width="1000" />
@@ -122,7 +123,7 @@
 
 不是「看起来对」，而是留下一条证据链：
 
-- **TraceRecorder**：全链路 step 流（`run_started` → `llm_iteration` → `tool_call` → `approval` → `sandbox` → `compaction` → `completion`）。
+- **TraceRecorder**：全链路 step 流（`run_started` → `user_message` → `llm_iteration` → `tool_call` → `approval` → `sandbox` → `compaction` → `completion`）；Web 每次 run 原子落盘 `.asterwynd/traces/<run_id>.json`（错误/取消有终态、`done` 前写完、写失败不反噬 run）。
 - **CostLedger 成本归因**：在既有 `by_session` / `by_phase` / `by_tool` 三维之外，增 workflow 四维归因 `by_workflow` / `by_node` / `by_depth` / `by_edge`——能回答「哪个节点最贵、哪层重复 token 最多、动态 vs 固定 pattern 差多少」。
 - **ErrorClassifier**：结构化错误分类（4 类业务错误 + `unknown` 兜底，审批拒绝归到 `permission_denied`）。
 - **运行态图可视化**：Web 端实时 DAG（节点八档状态、边六档状态，route 控制边单列，桌面/手机双布局）。

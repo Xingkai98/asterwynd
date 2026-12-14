@@ -163,6 +163,8 @@ Web UI 位于 `web/`，使用 FastAPI、WebSocket 和原生前端实现。
 
 - `web/server.py`: FastAPI app、WebSocket endpoint、静态文件服务。
 - `web/session.py`: 会话管理，每个 session 维护一组消息和 AgentLoop。
+- `web/followup_queue.py`: 会话级内存 FIFO follow-up 队列（`PendingUserMessage` / `FollowupQueue`）。普通 follow-up 入队要求总长度 `< max_size`；锁空闲 `run_session` 的本次调用消息可以 `capacity_exempt` 占用硬上界 `max_size + 1` 的第 +1 槽位。总长度硬上界不随取消/收尾累计增长。
+- `web/session_trace.py`: Web run 的 trace 落盘（`WebRunTrace` / `run_trace_path`）：每 run 以 `session_id` + fresh `run_id` 构造 `TraceRecorder`，终态后原子写入 `<workspace>/.asterwynd/traces/<run_id>.json`；路径锚定 workspace root 并拒绝不安全 run_id / Windows 保留设备名。落盘失败只 warning、不反噬 run。
 - `web/debug_hook.py`: DebugHook，捕获每轮 LLM 输入输出、工具调用和错误/完成事件；Memory compact 事件由 AgentLoop 通过 Web session 的 `on_event("memory_compaction", ...)` 发送，payload 含 before/after messages·tokens 与压缩层级元数据。
 - `web/static/`: Chat、Debug 与 Workflow 页面前端资源。
 
@@ -171,6 +173,10 @@ Web UI 当前包含 Hub、Chat、Group、Workflow 和 Debug 五个视图（Group
 Web session 的 run 事件出口是 **session 级、与单条 WebSocket 连接解耦**的（`AgentSession.event_channel`）：浏览器断开（移动端切后台/锁屏）只解绑该连接，不会终止正在执行的 run，也不会把 pending 审批/提问判定为失败。重连命中同一内存 session 时，服务端按 `session_resumed → session_history → pending 卡片补发 → workflow 快照` 的顺序推送，把仍处于 pending 的 `approval_request` / `user_question` 卡片补发回前端（已作答/已超时/已取消的请求不补发）。同一 session 存在多条连接（多 tab / 多设备）时 run 事件广播给全部连接，作答采用「先答者胜」，终态广播回所有连接。
 
 pending 交互有显式超时，由 `WebConfig.question_timeout_seconds`（缺省 300 秒）与 `WebConfig.approval_timeout_seconds`（缺省 600 秒）配置，语义是**总等待时长**：从 pending 建立时开始计时，连接断开与保持都不影响计时。提问超时返回 `[Error: ...]` 答复；审批超时按 fail-closed 判定为 `unavailable`（绝不放行不可逆操作），AgentLoop 继续运行而不是永久挂起。`reset` / `cancel` 与 run 真正结束仍立即失败 pending。注意 `{"type":"cancel"}` 只失败 pending 交互、**不停止 workflow run**；真正停图走 `{"type":"cancel_workflow"}`。
+
+**Follow-up 消息排队（Super-agent S0，#339/#340）**：默认开启（`web.followup_queue_enabled=true`，容量 `web.followup_queue_max_size=20`）。同一用户态 session（`chat` / `persona_chat`；群内 `room_member` 禁用）已有 run 时，另一连接调用 `run_session` 或运行中同连接 WebSocket 发来的普通 `chat` 帧进入 `AgentSession.followup_queue`（FIFO），当前 run 结束后在 `run_lock` 内按「残留 → 本次 → 新消息」逐条起新 run；每条排队消息独立产生 `run_started`/`done`/`TurnOutcome`/trace，派发不调 LLM。通过锁占用分支或运行中接收任务入队成功时，服务端向提交连接定点发送 `message_queued`（含 `session_id`、1-based `position`）；队列满返回定点 `queue_full`（前端按**非终态**错误展示，不清当前流式消息/工具行/发送状态）。锁空闲 `run_session` 的本次调用消息不发送 `message_queued`；若等待队列已达硬上界 `max_size+1`，同一同步段先 `popleft` 一条残留腾位、立即把本次消息入队再执行被取出的残留，任何 `await` 前当前消息一定已在队列中（取消不丢、reset 可清）。receiver 生命周期覆盖整段 `run_session`（单次运行与 drain 都创建），正常收口先停 receiver 再排空边界入队项；外层取消分支只停 receiver 并保留队列。`allow_queue=False`（slash 命令触发的 run、`WebSessionRunner`）绕过队列排空，锁空闲时单次运行且运行期间暂停入队（同/跨连接新 chat 都显式回 `run_in_progress`），slash 命令的 skill activation 仅在 run 确实会启动时排队。`reset` 清空队列；`cancel` 只失败 pending；`remove_session`/`unload_session` 清空队列。
+
+**Web run trace 落盘（Super-agent S0）**：Web 每次 run 生成 fresh `run_id` 并构造 `TraceRecorder`（携带 `session_id`/`run_id`/mode）。正常路径延迟广播 `done` 到 `AgentLoop.run` 返回且 finally 配对修复完成之后，先 finalize trace 再投递 `done`，保证磁盘上的 `completion` 是最后一步（live 事件序列不变）；错误 run 记 `completion(status="error")`、取消记 `"cancelled"`，坏图片/启动阶段异常也落入统一 error 终态且不打断后续排队项。trace 文件位于 `<workspace>/.asterwynd/traces/<run_id>.json`，保持 `schema_version: "1.1"`，正常链最小为 `run_started` → `user_message` → `llm_iteration` / `tool_call` / `tool_result` → `completion`。resume 首轮沿用 AgentLoop 既有「不发 `run_started` 事件」语义，trace 由 Web 层补齐链头且不重复。写入使用同目录临时文件 + UTF-8 + `os.replace`，路径经 workspace root 锚定的包含校验；失败只 warning 且 best-effort 清理临时文件，不改变 run 结果/`last_turn`/会话持久化。
 
 ### Workflow 视图
 

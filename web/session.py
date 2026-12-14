@@ -18,6 +18,7 @@ from agent.approval import (
 from agent.question import FailClosedQuestionHandler, Question, QuestionAnswer
 from agent.config import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    DEFAULT_FOLLOWUP_QUEUE_MAX_SIZE,
     DEFAULT_QUESTION_TIMEOUT_SECONDS,
     AsterwyndConfig,
     append_sidecar_workspace,
@@ -26,7 +27,7 @@ from agent.llm import HTTP_BODY_ATTRIBUTE
 from agent.loop import AgentLoop
 from agent.message import Message, extract_text, repair_tool_call_pairing
 from agent.mcp import build_mcp_manager
-from agent.run_identity import new_session_id
+from agent.run_identity import new_run_id, new_session_id
 from agent.run_config import AgentMode, AgentRunConfig, ModePolicy, parse_agent_mode
 from agent.session import (
     KIND_CHAT,
@@ -51,6 +52,8 @@ from agent.team.runner import (
     is_silent,
 )
 from web.debug_hook import DebugHook
+from web.followup_queue import FollowupQueue, PendingUserMessage
+from web.session_trace import WebRunTrace
 
 logger = logging.getLogger("asterwynd.web.session")
 
@@ -76,6 +79,51 @@ def _bounded_text(text: str, limit: int = LLM_ERROR_DETAIL_LIMIT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "…[truncated]"
+
+
+def _normalize_queue_images(raw_images) -> tuple[dict, ...]:
+    """Normalize chat ``images`` payload into a tuple of dicts."""
+    if not isinstance(raw_images, (list, tuple)):
+        return ()
+    return tuple(dict(img) for img in raw_images if isinstance(img, dict))
+
+
+def _normalize_queue_message(content, raw_images) -> PendingUserMessage | None:
+    text = content.strip() if isinstance(content, str) else ""
+    images = _normalize_queue_images(raw_images)
+    if not text and not images:
+        return None
+    return PendingUserMessage(content=text, images=images)
+
+
+def _run_in_progress_payload() -> dict:
+    return {
+        "type": "error",
+        "data": {
+            "message": "another run is already in progress",
+            "code": "run_in_progress",
+        },
+    }
+
+
+async def _send_receipt(channel, handle, payload: dict) -> None:
+    """Point-send a receipt that survives receiver cancellation at run boundary.
+
+    ``asyncio.shield`` alone raises ``CancelledError`` immediately to the outer
+    task; we explicitly await the shielded send before propagating cancellation
+    so an accepted queued message's ``message_queued`` receipt is not lost.
+    """
+    send_task = asyncio.create_task(channel.send_to(handle, payload))
+    try:
+        await asyncio.shield(send_task)
+    except asyncio.CancelledError:
+        try:
+            await send_task
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    except Exception:  # noqa: BLE001 - send_to swallows; defensive
+        logger.debug("receipt send failed", exc_info=True)
 
 
 def _group_failure_summary(data: dict) -> str:
@@ -1509,9 +1557,21 @@ class AgentSession:
         agent: AgentLoop,
         approval_handler: WebApprovalHandler | None = None,
         question_handler: WebQuestionHandler | None = None,
+        *,
+        followup_queue: FollowupQueue | None = None,
+        followup_queue_enabled: bool = True,
+        kind: str = KIND_CHAT,
     ):
         self.session_id = session_id
         self.agent = agent
+        self.kind = kind
+        self.followup_queue_enabled = bool(followup_queue_enabled)
+        self.followup_queue = (
+            followup_queue
+            if followup_queue is not None
+            else FollowupQueue(DEFAULT_FOLLOWUP_QUEUE_MAX_SIZE)
+        )
+        self.followup_queue_suspended = False
         self.approval_handler = approval_handler or WebApprovalHandler(session_id)
         self.question_handler = question_handler or WebQuestionHandler(session_id)
         self.messages: list[Message] = []
@@ -1895,7 +1955,18 @@ class SessionManager:
             expose_question_tool=expose_question_tool,
             session_kind=kind,
         )
-        session = AgentSession(session_id, agent, approval_handler, question_handler)
+        session = AgentSession(
+            session_id,
+            agent,
+            approval_handler,
+            question_handler,
+            followup_queue=FollowupQueue(self.config.web.followup_queue_max_size),
+            followup_queue_enabled=(
+                self.config.web.followup_queue_enabled
+                and kind != KIND_ROOM_MEMBER
+            ),
+            kind=kind,
+        )
         session.workspace_root = session_workspace
         # manager 与 session 1:1（Q1）：给该 session 的 manager 装 session 级 sender。
         # sender 持有 session 而非某次 run 的 queue，因此 ``wait=false`` 的后台图在
@@ -1933,6 +2004,7 @@ class SessionManager:
         session = self._sessions.pop(session_id, None)
         if session is None:
             return False
+        session.followup_queue.clear()
         if session.graph_forwarder is not None:
             session.graph_forwarder.detach()
             session.graph_forwarder = None
@@ -1979,6 +2051,8 @@ class SessionManager:
 
     def remove_session(self, session_id: str, workspace: str | Path | None = None):
         session = self._sessions.pop(session_id, None)
+        if session is not None:
+            session.followup_queue.clear()
         # Q1：session 被移除（reset / hub DELETE）时摘掉 sender，避免后台 workflow
         # 继续往一个已死 session 的 ws 推事件。
         if session is not None and session.graph_forwarder is not None:
@@ -2014,12 +2088,14 @@ class SessionManager:
         *,
         handle: ConnectionHandle | None = None,
         progress: ProgressCallback | None = None,
+        allow_queue: bool = True,
     ) -> None:
         """Run the agent with user message, streaming events via the session channel.
 
-        同一 session 并发 run 互斥（issue #117 D8）：锁被占用时回发 error
-        事件并返回，不阻塞 WS 连接；成功则整个 run 流程（含 queue drain）都
-        在锁内，避免两个 WebSocket 并发驱动同一 AgentLoop。
+        同一 session 并发 run 互斥（issue #117 D8）。默认队列启用时（change
+        supervisor-s0-seams），锁被占用时新到达的普通 chat 消息进入 session 级
+        FIFO follow-up 队列；锁空闲时 ``allow_queue=True`` 按「残留 → 本次 →
+        新消息」FIFO 排空，否则只执行本次消息一次（不读取/不排空既有等待队列）。
 
         ``handle`` 是发起本次 run 的连接（``websocket_endpoint`` 传入，已在
         session 的 ``event_channel`` 上 attach）。直接调用（测试/内嵌）时可只传
@@ -2033,34 +2109,207 @@ class SessionManager:
             transient_handle = channel.attach(ConnectionHandle(ws_send, label="transient"))
             handle = transient_handle
         try:
-            # Python 3.12 的 asyncio.Lock 无 acquire_nowait；wait_for(timeout=0)
-            # 会因 acquire 的调度延迟误判（锁可用也超时）。改用 locked() 检查 +
-            # acquire()：asyncio 单线程事件循环下，locked() 检查与 acquire() 的
-            # 锁设置之间无 await 点（acquire 对可用锁是同步路径），故无
-            # check-then-act 竞态；锁被占用时在 if 直接拒绝，不会走到 acquire
-            # 阻塞（区别于 async with 写法）。
             if session.run_lock.locked():
-                # 定点发送（M3）：跑到别的 tab 的 DOM 里会让用户看到莫名其妙的错误。
-                # ``code`` 供前端映射成用户可读文案（Q4）。
-                await channel.send_to(handle, {
-                    "type": "error",
-                    "data": {
-                        "message": "another run is already in progress",
-                        "code": "run_in_progress",
-                    },
-                })
+                if (
+                    allow_queue
+                    and session.followup_queue_enabled
+                    and not session.followup_queue_suspended
+                ):
+                    message = _normalize_queue_message(user_message, images)
+                    if message is None:
+                        message = PendingUserMessage(content=user_message, images=())
+                    await self._enqueue_followup(session, message, channel, handle)
+                else:
+                    await channel.send_to(handle, _run_in_progress_payload())
                 return
             await session.run_lock.acquire()
             try:
-                await self._run_session_locked(
-                    session, user_message, channel, handle, ws_receive, images,
+                await self._run_session_under_lock(
+                    session,
+                    user_message,
+                    channel,
+                    handle,
+                    ws_receive,
+                    images,
                     progress=progress,
+                    allow_queue=allow_queue,
                 )
             finally:
                 session.run_lock.release()
         finally:
             if transient_handle is not None:
                 channel.detach(transient_handle)
+
+    async def _stop_receiver(self, receiver_task: asyncio.Task | None) -> None:
+        """Cancel and await a receiver task (idempotent, never raises)."""
+        if receiver_task is None:
+            return
+        if not receiver_task.done():
+            receiver_task.cancel()
+        try:
+            await receiver_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            logger.debug("interaction receiver ended with error", exc_info=True)
+
+    async def _enqueue_followup(
+        self,
+        session: AgentSession,
+        message: PendingUserMessage,
+        channel: SessionEventChannel,
+        handle: ConnectionHandle | None,
+    ) -> bool:
+        if not session.followup_queue.enqueue(message):
+            await _send_receipt(channel, handle, {
+                "type": "error",
+                "data": {
+                    "message": "follow-up message queue is full",
+                    "code": "queue_full",
+                },
+            })
+            return False
+        await _send_receipt(channel, handle, {
+            "type": "message_queued",
+            "data": {
+                "session_id": session.session_id,
+                "position": len(session.followup_queue),
+            },
+        })
+        return True
+
+    async def _run_session_under_lock(
+        self,
+        session: AgentSession,
+        user_message: str,
+        channel: SessionEventChannel,
+        handle: ConnectionHandle | None,
+        ws_receive,
+        images: list[dict] | None,
+        *,
+        progress: ProgressCallback | None,
+        allow_queue: bool,
+    ) -> None:
+        single_run = (not allow_queue) or (not session.followup_queue_enabled)
+        receiver_task: asyncio.Task | None = None
+        if single_run:
+            suspended = (not allow_queue) and session.followup_queue_enabled
+            if suspended:
+                # Set synchronously before creating the receiver / first await.
+                session.followup_queue_suspended = True
+            try:
+                if ws_receive is not None:
+                    receiver_task = asyncio.create_task(
+                        self._receive_interactions(session, ws_receive, channel, handle)
+                    )
+                try:
+                    await self._run_session_locked(
+                        session, user_message, channel, handle, images,
+                        progress=progress,
+                    )
+                finally:
+                    await self._stop_receiver(receiver_task)
+            finally:
+                if suspended:
+                    session.followup_queue_suspended = False
+            return
+
+        if ws_receive is not None:
+            receiver_task = asyncio.create_task(
+                self._receive_interactions(session, ws_receive, channel, handle)
+            )
+        pending_current = _normalize_queue_message(user_message, images)
+        if pending_current is None:
+            pending_current = PendingUserMessage(content=user_message, images=())
+        try:
+            await self._drain_followups(
+                session,
+                pending_current,
+                channel,
+                handle,
+                receiver_task,
+                progress=progress,
+            )
+        finally:
+            await self._stop_receiver(receiver_task)
+
+    async def _drain_followups(
+        self,
+        session: AgentSession,
+        pending_current: PendingUserMessage,
+        channel: SessionEventChannel,
+        handle: ConnectionHandle | None,
+        receiver_task: asyncio.Task | None,
+        *,
+        progress: ProgressCallback | None,
+    ) -> None:
+        """Drain follow-up queue under run_lock (change supervisor-s0-seams).
+
+        Invariants:
+        - every waiting message (residual, current caller message, newly
+          queued) lives in ``session.followup_queue``;
+        - admission / ``popleft`` / run start have **no await** between them,
+          so nothing popped-and-unstarted can be lost on cancellation and the
+          current caller message is always queued before the first await;
+        - lock-free caller messages are not acked with ``message_queued``;
+        - normal final closeout stops the receiver and drains boundary items
+          until empty; the ``CancelledError`` branch stops the receiver and
+          preserves the queue without starting further runs.
+        """
+        queue = session.followup_queue
+
+        async def _run_item(item: PendingUserMessage) -> None:
+            try:
+                await self._run_session_locked(
+                    session,
+                    item.content,
+                    channel,
+                    handle,
+                    list(item.images) if item.images else None,
+                    progress=progress,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - isolate one bad item, keep draining
+                logger.exception(
+                    "Queued session run failed unexpectedly; continuing drain"
+                )
+            await asyncio.sleep(0)
+
+        while True:
+            # All admission/popleft work is synchronous (no await).
+            if pending_current is not None and queue.enqueue(
+                pending_current, capacity_exempt=True
+            ):
+                pending_current = None
+            item = queue.popleft()
+            if item is not None and pending_current is not None:
+                # Queue was at hard bound (max_size + 1); popleft freed a slot.
+                queue.enqueue(pending_current, capacity_exempt=True)
+                pending_current = None
+            if item is None:
+                # Let the receiver process already-ready frames before closing.
+                await asyncio.sleep(0)
+                if pending_current is not None and queue.enqueue(
+                    pending_current, capacity_exempt=True
+                ):
+                    pending_current = None
+                item = queue.popleft()
+                if item is not None and pending_current is not None:
+                    queue.enqueue(pending_current, capacity_exempt=True)
+                    pending_current = None
+                if item is None:
+                    # Normal final closeout: stop receiver, then drain any
+                    # boundary items that raced in during receiver shutdown.
+                    await self._stop_receiver(receiver_task)
+                    receiver_task = None
+                    while True:
+                        boundary = queue.popleft()
+                        if boundary is None:
+                            break
+                        await _run_item(boundary)
+                    return
+            await _run_item(item)
 
     async def _receive_interactions(
         self,
@@ -2079,6 +2328,10 @@ class SessionManager:
         ``JSONDecodeError``，那不是「连接没了」。把两者混为一谈会把仍然活着的连接从
         出口摘掉，run 后续事件全丢（客户端界面停在半截）。因此解码失败只记录并继续
         下一条；只有 ``ws_receive`` 真的抛（连接层异常）才 detach 退出。
+
+        运行中普通 ``chat`` 帧（change supervisor-s0-seams）：队列启用时入队并回
+        ``message_queued``；队列禁用时保持旧忽略行为；``allow_queue=False`` 单次
+        运行期间（``followup_queue_suspended``）显式回 ``run_in_progress``。
         """
         while True:
             try:
@@ -2105,7 +2358,24 @@ class SessionManager:
                 continue
             if not await route_interaction_message(session, raw, channel, handle=handle):
                 msg_type = raw.get("type")
+                if msg_type == "chat":
+                    if not session.followup_queue_enabled:
+                        continue
+                    message = _normalize_queue_message(
+                        raw.get("content", ""), raw.get("images")
+                    )
+                    if message is None or message.content.startswith("/"):
+                        continue
+                    if session.followup_queue_suspended:
+                        await _send_receipt(
+                            channel, handle, _run_in_progress_payload()
+                        )
+                        continue
+                    await self._enqueue_followup(session, message, channel, handle)
+                    continue
                 if msg_type in {"reset", "cancel"}:
+                    if msg_type == "reset":
+                        session.followup_queue.clear()
                     fail_pending_interactions(session, f"{msg_type} received")
 
     async def _run_session_locked(
@@ -2114,12 +2384,11 @@ class SessionManager:
         user_message: str,
         channel: SessionEventChannel,
         handle: ConnectionHandle | None,
-        ws_receive=None,
-        images: list[dict] | None = None,
+        images: list[dict] | tuple[dict, ...] | None = None,
         *,
         progress: ProgressCallback | None = None,
     ) -> None:
-        """``run_session`` 的锁内实现：实际驱动 AgentLoop 与 queue drain。"""
+        """``run_session`` 的锁内实现：实际驱动一次 AgentLoop run 与事件出口。"""
         queue: asyncio.Queue = asyncio.Queue()
         observer = ProgressObserver(progress) if progress is not None else None
 
@@ -2129,9 +2398,33 @@ class SessionManager:
         # 回写在 `run_agent` 的 finally（子 task 内），见那里的注释。
         set_reasoning_disabled(session.reasoning_disabled)
 
+        run_id = new_run_id()
+        web_trace = WebRunTrace(
+            workspace_root=session.workspace_root or Path.cwd(),
+            session_id=session.session_id,
+            run_id=run_id,
+            mode=session.current_mode,
+            user_message=user_message,
+            image_count=len(images) if images else 0,
+        )
+        if session.resume_snapshot is not None:
+            # AgentLoop resume branch intentionally does not emit run_started;
+            # record the trace chain header here without changing live events.
+            web_trace.record_resume_header()
+        done_event: dict | None = None
+
         async def on_event(event_type: str, data: dict):
+            nonlocal done_event
             if observer is not None:
                 await observer.on_loop_event(event_type, data)
+            if event_type == "run_started":
+                web_trace.on_loop_event(event_type, data)
+            if event_type == "done":
+                # Defer broadcasting done until AgentLoop.run returns (so its
+                # finally pairing-repair steps land before completion) and the
+                # trace file is persisted.
+                done_event = {"type": event_type, "data": data}
+                return
             await queue.put({"type": event_type, "data": data})
 
         # Wire question handler's event sender to the queue
@@ -2152,31 +2445,50 @@ class SessionManager:
             debug_hook = DebugHook(emit=emit_debug, force_enabled=True)
             session.agent.hooks.hooks.append(debug_hook)
 
-        if images:
-            from agent.message import TextBlock
-            from agent.uploads import create_image_message, create_image_message_from_upload
-            content_blocks: list = [TextBlock(text=user_message)] if user_message else []
-            for img in images:
-                upload_id = str(img.get("upload_id", "")).strip()
-                if upload_id:
-                    content_blocks.append(create_image_message_from_upload(upload_id))
-                    continue
-                data_url = str(img.get("url", ""))
-                if data_url:
-                    content_blocks.append(create_image_message(data_url))
-            session.messages.append(Message(role="user", content=content_blocks if content_blocks else user_message))
-        else:
-            session.messages.append(Message(role="user", content=user_message))
-
         # Run agent in background, send queued events through websocket
         async def run_agent():
+            nonlocal done_event
             try:
+                if images:
+                    from agent.message import TextBlock
+                    from agent.uploads import (
+                        create_image_message,
+                        create_image_message_from_upload,
+                    )
+                    content_blocks: list = [TextBlock(text=user_message)] if user_message else []
+                    for img in images:
+                        if not isinstance(img, dict):
+                            continue
+                        upload_id = str(img.get("upload_id", "")).strip()
+                        if upload_id:
+                            content_blocks.append(
+                                create_image_message_from_upload(upload_id)
+                            )
+                            continue
+                        data_url = str(img.get("url", ""))
+                        if data_url:
+                            content_blocks.append(create_image_message(data_url))
+                    session.messages.append(Message(
+                        role="user",
+                        content=content_blocks if content_blocks else user_message,
+                    ))
+                else:
+                    session.messages.append(
+                        Message(role="user", content=user_message)
+                    )
                 await session.agent.run(
                     session.messages,
                     on_event=on_event,
+                    trace_recorder=web_trace.trace_recorder,
                     session_id=session.session_id,
+                    run_id=run_id,
                     resume_snapshot=session.resume_snapshot,
                 )
+            except asyncio.CancelledError:
+                # AgentLoop.run's finally (pairing repair trace steps) already
+                # ran before CancelledError propagated here.
+                web_trace.finalize("cancelled")
+                raise
             except Exception as exc:
                 logger.exception("Session run failed")
                 error_data = {"message": f"{type(exc).__name__}: {exc}"}
@@ -2188,6 +2500,7 @@ class SessionManager:
                     error_data["status_code"] = status
                 if isinstance(body, str) and body:
                     error_data["detail"] = _bounded_text(body)
+                web_trace.finalize("error", error_data["message"])
                 await queue.put({"type": "error", "data": error_data})
                 await queue.put({
                     "type": "done",
@@ -2196,6 +2509,13 @@ class SessionManager:
                         "stop_reason": "error",
                     },
                 })
+            else:
+                content = ""
+                if done_event is not None:
+                    content = str((done_event.get("data") or {}).get("content") or "")
+                web_trace.finalize("completed", content)
+                if done_event is not None:
+                    await queue.put(done_event)
             finally:
                 # resume_snapshot 只消费一次：run 完成后恢复上下文已并入
                 # session.messages，后续 run 不再重复恢复。
@@ -2217,16 +2537,15 @@ class SessionManager:
                                       "this session will stop sending them back",
                         },
                     })
+                if not web_trace.finalized:
+                    # Fallback for a normal return with no done event (fake
+                    # agents) or paths that bypassed the else branch.
+                    web_trace.finalize("completed", "")
                 await queue.put(None)  # sentinel
 
         if observer is not None:
             session.agent.hooks.hooks.append(observer)
         agent_task = asyncio.create_task(run_agent())
-        receiver_task = None
-        if ws_receive is not None:
-            receiver_task = asyncio.create_task(
-                self._receive_interactions(session, ws_receive, channel, handle)
-            )
 
         # 本回合的出口（Decision 4 的四态 + Decision 17 的「仅实际发言才触发」）：
         # 文本**只**取自本次 run 的 ``done`` 事件，绝不回退到「读 session 最后一条
@@ -2234,6 +2553,7 @@ class SessionManager:
         turn_text = ""
         turn_error = False
         turn_error_message = ""
+        outer_cancelled = False
         try:
             # drain 永不退出、永远消费 queue（M2）：无绑定连接时事件被丢弃而不是
             # 无界堆积；单条连接 send 失败只摘该连接（channel.broadcast 内部处理），
@@ -2255,22 +2575,27 @@ class SessionManager:
                         # 不要用后续无状态码的 error 清空已得到的 HTTP 摘要。
                         turn_error_message = summary
                 await channel.broadcast(event)
+        except asyncio.CancelledError:
+            outer_cancelled = True
+            raise
         finally:
             # run 真正结束：pending 立即失败（既有语义，tasks 2.4）。断连走不到这里——
             # 断连只摘连接，run 继续跑到 sentinel。
             fail_pending_interactions(session, "session run ended")
-            if receiver_task is not None and not receiver_task.done():
-                receiver_task.cancel()
-                try:
-                    await receiver_task
-                except asyncio.CancelledError:
-                    pass
             if not agent_task.done():
                 agent_task.cancel()
-                try:
-                    await agent_task
-                except asyncio.CancelledError:
-                    pass
+            try:
+                await agent_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001 - 不让子 task 异常掩盖收尾
+                logger.exception("Session run task failed unexpectedly")
+            # Finalize AFTER agent_task settled so AgentLoop.run's finally
+            # pairing-repair trace steps precede completion.
+            if not web_trace.finalized:
+                web_trace.finalize(
+                    "cancelled" if outer_cancelled else "completed", ""
+                )
             if observer is not None:
                 # 覆盖正常结束/超时/取消/异常；必须在整个 run 的 finally 里摘除，
                 # 不能只放在正常路径（否则后续 run 会重复触发）。
@@ -2297,6 +2622,7 @@ class SessionManager:
                 await listener(session.last_turn, user_message)
             except Exception:  # noqa: BLE001 - 监听失败不得影响会话本身
                 logger.exception("turn listener failed for session %s", session.session_id)
+
 
 
 class WebSessionRunner:
@@ -2343,7 +2669,7 @@ class WebSessionRunner:
         try:
             await asyncio.wait_for(
                 self._manager.run_session(
-                    session, message, progress=on_progress
+                    session, message, progress=on_progress, allow_queue=False
                 ),
                 timeout=effective_timeout,
             )

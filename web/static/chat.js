@@ -669,11 +669,17 @@ function handleEvent(event) {
       }
       break;
 
-    case 'error':
+    case 'error': {
+      const data = event.data || {};
+      if (isQueueFullError(data)) {
+        addMessage('error', readableErrorMessage(data));
+        break;
+      }
       currentAssistantMsg = null;
       settleOrphanToolRows();
       addMessage('error', readableErrorMessage(event.data));
       break;
+    }
 
     case 'debug':
       debugEvents.push(event);
@@ -729,7 +735,15 @@ function handleEvent(event) {
 // 服务端带 ``code`` 字段时按 code 映射，未知 code 回退到原始 message。
 const ERROR_MESSAGES = {
   run_in_progress: '上一条消息仍在执行中，请稍候再发送。',
+  queue_full: '待处理消息队列已满，请等当前任务结束后再试。',
 };
+
+// Non-terminal errors (e.g. follow-up queue full) must not be treated as the
+// end of the active run: they only show a readable error and keep streaming /
+// tool-row / send-button state untouched (change supervisor-s0-seams).
+function isQueueFullError(data) {
+  return Boolean(data && data.code === 'queue_full');
+}
 
 function readableErrorMessage(data) {
   const payload = data || {};
@@ -2117,7 +2131,8 @@ function applySlashSuggestion(index) {
 const origHandleEvent = handleEvent;
 handleEvent = function(event) {
   origHandleEvent(event);
-  if (event.type === 'done' || event.type === 'error') {
+  const nonTerminalError = event.type === 'error' && isQueueFullError(event.data);
+  if (event.type === 'done' || (event.type === 'error' && !nonTerminalError)) {
     sendInFlight = false;
     sendBtn.disabled = !shouldReconnect;
     statusEl.textContent = shouldReconnect ? 'connected' : 'ended';

@@ -1074,7 +1074,7 @@ async def test_reasoning_disabled_written_back_from_real_run_path():
             current_mode = type("M", (), {"value": "build"})()
         runtime_state = _RS()
 
-        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None):
+        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None, trace_recorder=None, run_id=None):
             # 真实路径下这里在 run_agent 子 task 内执行
             _reasoning_disabled.set(True)
 
@@ -1099,7 +1099,7 @@ async def test_reasoning_disabled_injected_into_next_run():
             current_mode = type("M", (), {"value": "build"})()
         runtime_state = _RS()
 
-        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None):
+        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None, trace_recorder=None, run_id=None):
             seen["injected"] = _reasoning_disabled.get()
 
     manager = SessionManager()
@@ -1122,7 +1122,7 @@ async def test_reasoning_disabled_emits_visible_event_once():
             current_mode = type("M", (), {"value": "build"})()
         runtime_state = _RS()
 
-        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None):
+        async def run(self, messages, on_event=None, session_id=None, resume_snapshot=None, trace_recorder=None, run_id=None):
             _reasoning_disabled.set(True)
 
     manager = SessionManager()
@@ -1137,3 +1137,650 @@ async def test_reasoning_disabled_emits_visible_event_once():
     types = [e["type"] for e in events]
     assert types.count("reasoning_disabled") == 1, f"应恰好一次可见事件: {types}"
     assert session.reasoning_disabled is True
+
+
+# ---------------------------------------------------------------------------
+# change supervisor-s0-seams: follow-up queue + Web run trace persistence
+# ---------------------------------------------------------------------------
+
+import json
+
+
+class _FirstCallGatedLLM(ScriptedLLM):
+    """Block the first chat call until ``gate`` is set (deterministic active run)."""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+        self._first = True
+
+    async def chat(self, messages, tools=None, model="gpt-4"):
+        if self._first:
+            self._first = False
+            self.started.set()
+            await self.gate.wait()
+        return await super().chat(messages, tools, model)
+
+
+def _queue_session(llm, tmp_path, *, max_size: int = 20, enabled: bool = True,
+                   tools=None, session_id: str = "s-queue"):
+    from web.followup_queue import FollowupQueue
+
+    registry = ToolRegistry()
+    for tool in tools or []:
+        registry.register(tool)
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=registry,
+        hooks=HookManager(),
+    )
+    session = AgentSession(session_id, agent)
+    session.init_messages()
+    session.workspace_root = tmp_path
+    session.followup_queue = FollowupQueue(max_size)
+    session.followup_queue_enabled = enabled
+    return session
+
+
+def _recorder():
+    events: list[dict] = []
+
+    async def collect(event: dict):
+        events.append(event)
+
+    return events, collect
+
+
+async def _wait_until(predicate, timeout: float = 2.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    assert predicate()
+
+
+def _trace_files(tmp_path):
+    traces = tmp_path / ".asterwynd" / "traces"
+    return sorted(traces.glob("*.json")) if traces.exists() else []
+
+
+@pytest.mark.asyncio
+async def test_queue_concurrent_run_session_fifo_and_no_extra_llm_calls(tmp_path):
+    llm = _FirstCallGatedLLM([
+        LLMResponse(content="A"),
+        LLMResponse(content="B"),
+        LLMResponse(content="C"),
+    ])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+    ev3, c3 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "first", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+
+    await manager.run_session(session, "second", ws_send=c2)
+    await manager.run_session(session, "third", ws_send=c3)
+    assert len(session.followup_queue) == 2
+    q2 = [e for e in ev2 if e["type"] == "message_queued"]
+    q3 = [e for e in ev3 if e["type"] == "message_queued"]
+    assert [e["data"]["position"] for e in q2] == [1]
+    assert [e["data"]["position"] for e in q3] == [2]
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    assert llm.call_count == 3
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["first", "second", "third"]
+    assert [e["type"] for e in ev1].count("done") == 3
+    assert not [e for e in ev1 if e["type"] == "error"]
+    assert [m.content for m in session.messages if m.role == "user"] == [
+        "first", "second", "third",
+    ]
+    assert len(_trace_files(tmp_path)) == 3
+
+
+@pytest.mark.asyncio
+async def test_queue_full_targeted_error_and_queue_unchanged(tmp_path):
+    llm = _FirstCallGatedLLM([LLMResponse(content="A"), LLMResponse(content="B")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=1)
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+    ev3, c3 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "first", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+
+    await manager.run_session(session, "second", ws_send=c2)
+    await manager.run_session(session, "third", ws_send=c3)
+    assert [e["type"] for e in ev2] == ["message_queued"]
+    err = [e for e in ev3 if e["type"] == "error"]
+    assert len(err) == 1 and err[0]["data"]["code"] == "queue_full"
+    assert len(session.followup_queue) == 1
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    assert llm.call_count == 2
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["first", "second"]
+    assert "third" not in [m.content for m in session.messages if m.role == "user"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_queue_rejects_with_run_in_progress(tmp_path):
+    llm = _FirstCallGatedLLM([LLMResponse(content="A")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, enabled=False)
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "first", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await manager.run_session(session, "second", ws_send=c2)
+    assert [e["type"] for e in ev2] == ["error"]
+    assert ev2[0]["data"]["code"] == "run_in_progress"
+    assert len(session.followup_queue) == 0
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert llm.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_residual_full_queue_new_call_drains_without_queue_full(tmp_path):
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = ScriptedLLM([LLMResponse(content="r1"), LLMResponse(content="m3")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=1)
+    session.followup_queue = FollowupQueue(1)
+    assert session.followup_queue.enqueue(PendingUserMessage(content="r1"))
+    events, collect = _recorder()
+
+    await manager.run_session(session, "m3", ws_send=collect)
+
+    assert not [e for e in events if e["type"] == "error"]
+    assert llm.call_count == 2
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["r1", "m3"]
+    assert len(session.followup_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_lockfree_call_is_not_acked_with_message_queued(tmp_path):
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = ScriptedLLM([LLMResponse(content="r1"), LLMResponse(content="m2")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=3)
+    session.followup_queue = FollowupQueue(3)
+    session.followup_queue.enqueue(PendingUserMessage(content="r1"))
+    events, collect = _recorder()
+
+    await manager.run_session(session, "m2", ws_send=collect)
+    assert not [e for e in events if e["type"] == "message_queued"]
+    assert llm.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_busy_position_includes_waiting_current(tmp_path):
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = _FirstCallGatedLLM([
+        LLMResponse(content="r1"),
+        LLMResponse(content="m3"),
+        LLMResponse(content="m4"),
+    ])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=5)
+    session.followup_queue = FollowupQueue(5)
+    session.followup_queue.enqueue(PendingUserMessage(content="r1"))
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "m3", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await _wait_until(lambda: len(session.followup_queue) == 1)
+    await manager.run_session(session, "m4", ws_send=c2)
+    queued = [e for e in ev2 if e["type"] == "message_queued"]
+    assert queued[0]["data"]["position"] == 2
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["r1", "m3", "m4"]
+
+
+@pytest.mark.asyncio
+async def test_allow_queue_false_single_run_suspends_new_chat_and_keeps_residual(tmp_path):
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="done")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=2)
+    session.followup_queue = FollowupQueue(2)
+    session.followup_queue.enqueue(PendingUserMessage(content="residual"))
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+    incoming: asyncio.Queue = asyncio.Queue()
+
+    async def receive():
+        return await incoming.get()
+
+    task = asyncio.create_task(manager.run_session(
+        session, "slash-run", ws_send=c1, ws_receive=receive, allow_queue=False,
+    ))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+
+    # Same-connection receiver rejects chat while suspended; ping still works.
+    await incoming.put({"type": "chat", "content": "same-conn"})
+    await _wait_until(lambda: any(e["type"] == "error" for e in ev1))
+    same_err = next(e for e in ev1 if e["type"] == "error")
+    assert same_err["data"]["code"] == "run_in_progress"
+    assert not [e for e in ev1 if e["type"] == "message_queued"]
+    await incoming.put({"type": "ping"})
+    await _wait_until(lambda: any(e["type"] == "pong" for e in ev1))
+
+    # Another connection's lock-occupied branch also rejects (no queueing).
+    await manager.run_session(session, "other-conn", ws_send=c2)
+    assert [e["type"] for e in ev2] == ["error"]
+    assert ev2[0]["data"]["code"] == "run_in_progress"
+    assert len(session.followup_queue) == 1
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert llm.call_count == 1
+    assert len(session.followup_queue) == 1
+    users = [m.content for m in session.messages if m.role == "user"]
+    assert users == ["slash-run"]
+
+
+@pytest.mark.asyncio
+async def test_room_member_session_disables_followup_queue(tmp_path):
+    from agent.config import AsterwyndConfig, WebConfig
+
+    manager = SessionManager(
+        config=AsterwyndConfig(web=WebConfig(followup_queue_max_size=7))
+    )
+    chat_session = manager._create_session(ScriptedLLM())
+    room_session = manager._create_session(ScriptedLLM(), kind="room_member")
+    assert chat_session.kind == "chat"
+    assert chat_session.followup_queue_enabled is True
+    assert chat_session.followup_queue.max_size == 7
+    assert room_session.kind == "room_member"
+    assert room_session.followup_queue_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_reset_during_residual_clears_waiting_current_and_new_messages_do_not_overtake(tmp_path):
+    from web.followup_queue import FollowupQueue, PendingUserMessage
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="r1"), LLMResponse(content="m4")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=4)
+    session.followup_queue = FollowupQueue(4)
+    session.followup_queue.enqueue(PendingUserMessage(content="r1"))
+    session.followup_queue.enqueue(PendingUserMessage(content="r2"))
+    ev, collect = _recorder()
+    incoming: asyncio.Queue = asyncio.Queue()
+
+    async def receive():
+        return await incoming.get()
+
+    task = asyncio.create_task(manager.run_session(
+        session, "m3", ws_send=collect, ws_receive=receive,
+    ))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await _wait_until(lambda: len(session.followup_queue) == 2)
+
+    await incoming.put({"type": "reset"})
+    await _wait_until(lambda: len(session.followup_queue) == 0)
+    await incoming.put({"type": "chat", "content": "m4"})
+    await _wait_until(lambda: len(session.followup_queue) == 1)
+
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["r1", "m4"]
+    queued = [e for e in ev if e["type"] == "message_queued"]
+    assert queued and queued[-1]["data"]["position"] == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_cancel_preserves_queue_and_next_drain_fifo(tmp_path):
+    from web.followup_queue import FollowupQueue
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="A"), LLMResponse(content="B")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=1)
+    session.followup_queue = FollowupQueue(1)
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "m1", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await manager.run_session(session, "m2", ws_send=c2)
+    assert len(session.followup_queue) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(session.followup_queue) == 1
+
+    ev3, c3 = _recorder()
+    await manager.run_session(session, "m3", ws_send=c3)
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    # First call was cancelled before ScriptedLLM recorded it; m2/m3 run now.
+    assert users == ["m2", "m3"]
+    assert not [e for e in ev3 if e["type"] == "error"]
+
+
+@pytest.mark.asyncio
+async def test_receiver_ping_still_works_and_boundary_receipt_survives_cancel(tmp_path):
+    import web.session as session_mod
+    from web.session import ConnectionHandle, SessionEventChannel, _send_receipt
+
+    delivered: list[dict] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_send(payload: dict):
+        started.set()
+        await release.wait()
+        delivered.append(payload)
+
+    channel = SessionEventChannel("s-receipt")
+    handle = channel.attach(ConnectionHandle(slow_send, label="slow"))
+
+    async def runner():
+        await _send_receipt(channel, handle, {
+            "type": "message_queued",
+            "data": {"session_id": "s-receipt", "position": 1},
+        })
+
+    task = asyncio.create_task(runner())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done(), "must wait for shielded send before propagating cancellation"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert delivered and delivered[0]["type"] == "message_queued"
+
+
+@pytest.mark.asyncio
+async def test_normal_closeout_drains_boundary_items_after_receiver_stops(tmp_path):
+    from web.followup_queue import PendingUserMessage
+    from web.session import SessionEventChannel
+
+    llm = ScriptedLLM([LLMResponse(content="initial"), LLMResponse(content="boundary")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    channel = SessionEventChannel("s-closeout")
+
+    async def receiver_that_enqueues_on_cancel():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            session.followup_queue.enqueue(PendingUserMessage(content="boundary"))
+            raise
+
+    receiver_task = asyncio.create_task(receiver_that_enqueues_on_cancel())
+    await manager._drain_followups(
+        session,
+        PendingUserMessage(content="initial"),
+        channel,
+        None,
+        receiver_task,
+        progress=None,
+    )
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["initial", "boundary"]
+    assert len(session.followup_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_web_run_trace_includes_required_steps_and_completion_last(tmp_path):
+    llm = ScriptedLLM([
+        LLMResponse(
+            content=None,
+            tool_calls=[ToolCallDelta(id="c1", name="Echo", arguments="{}")],
+            stop_reason="tool_calls",
+        ),
+        LLMResponse(content="done"),
+    ])
+    registry = ToolRegistry()
+    registry.register(EchoTool())
+    manager = SessionManager()
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=registry,
+        hooks=HookManager(),
+    )
+    session = AgentSession("s-trace", agent)
+    session.init_messages()
+    session.workspace_root = tmp_path
+    events, collect = _recorder()
+
+    await manager.run_session(session, "run echo", ws_send=collect)
+
+    assert events[-1]["type"] == "done"
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    data = json.loads(files[0].read_text(encoding="utf-8"))
+    assert files[0].name == f"{data['run_id']}.json"
+    assert data["session_id"] == "s-trace"
+    assert data["schema_version"] == "1.1"
+    types = [step["type"] for step in data["steps"]]
+    assert types[0] == "run_started"
+    assert types[1] == "user_message"
+    assert types[-1] == "completion"
+    for required in ("llm_iteration", "tool_call", "tool_result"):
+        assert required in types
+    assert data["steps"][-1]["data"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_error_run_trace_has_completion_error(tmp_path):
+    llm = ScriptedLLM([RuntimeError("boom")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    events, collect = _recorder()
+    await manager.run_session(session, "fail", ws_send=collect)
+    assert any(e["type"] == "error" for e in events)
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    steps = json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+    assert steps[-1]["type"] == "completion"
+    assert steps[-1]["data"]["status"] == "error"
+    assert "RuntimeError: boom" in steps[-1]["data"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_trace_completion_last_before_pairing_repair_check(tmp_path):
+    class SlowTool(Tool):
+        name = "SlowTool"
+        description = "blocks until cancelled"
+        parameters = {}
+
+        def __init__(self):
+            self.started = asyncio.Event()
+
+        async def execute(self, **kwargs) -> str:
+            self.started.set()
+            await asyncio.Event().wait()
+            return "never"
+
+    tool = SlowTool()
+    tool_parameters(
+        name="SlowTool",
+        description="blocks",
+        parameters={"type": "object", "properties": {}, "required": []},
+    )(SlowTool)
+    llm = ScriptedLLM([LLMResponse(
+        content=None,
+        tool_calls=[ToolCallDelta(id="c1", name="SlowTool", arguments="{}")],
+        stop_reason="tool_calls",
+    )])
+    registry = ToolRegistry()
+    registry.register(tool)
+    manager = SessionManager()
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=registry,
+        hooks=HookManager(),
+    )
+    session = AgentSession("s-cancel", agent)
+    session.init_messages()
+    session.workspace_root = tmp_path
+    events, collect = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "cancel me", ws_send=collect))
+    await asyncio.wait_for(tool.started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    steps = json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+    assert steps[-1]["type"] == "completion"
+    assert steps[-1]["data"]["status"] == "cancelled"
+    repair_indexes = [
+        i for i, s in enumerate(steps) if s["type"] == "tool_pairing_repaired"
+    ]
+    assert repair_indexes, [s["type"] for s in steps]
+    assert max(repair_indexes) < len(steps) - 1
+
+
+@pytest.mark.asyncio
+async def test_trace_write_failure_does_not_affect_run(tmp_path, monkeypatch):
+    import web.session_trace as st
+
+    def boom(target, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(st, "_atomic_write_text", boom)
+    llm = ScriptedLLM([LLMResponse(content="ok")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path)
+    events, collect = _recorder()
+    await manager.run_session(session, "hi", ws_send=collect)
+    assert any(e["type"] == "done" for e in events)
+    assert not any(e["type"] == "error" for e in events)
+    assert session.last_turn is not None and session.last_turn.text == "ok"
+    assert _trace_files(tmp_path) == []
+
+    # Subsequent run still works.
+    llm.responses.append(LLMResponse(content="ok2"))
+    events2, collect2 = _recorder()
+    await manager.run_session(session, "hi2", ws_send=collect2)
+    assert any(e["type"] == "done" for e in events2)
+
+
+@pytest.mark.asyncio
+async def test_resume_run_trace_has_header_without_live_run_started(tmp_path):
+    from agent.run_config import AgentMode
+    from agent.session import CURRENT_SCHEMA_VERSION, SessionSnapshot
+
+    snapshot = SessionSnapshot(
+        schema_version=CURRENT_SCHEMA_VERSION,
+        session_id="s-resume-trace",
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+        messages=[Message(role="user", content="old")],
+        mode=AgentMode.BUILD,
+        todos=[],
+        active_skills=[],
+        run_id="run-old",
+        iteration=0,
+        user_system_prompt="",
+        runtime_fingerprint={},
+    )
+    llm = ScriptedLLM([LLMResponse(content="resumed")])
+    manager = SessionManager()
+    session = manager._create_session(
+        llm,
+        tools=[],
+        resume_snapshot=snapshot,
+        workspace_root=tmp_path,
+    )
+    events, collect = _recorder()
+    await manager.run_session(session, "next", ws_send=collect)
+    assert "run_started" not in [e["type"] for e in events]
+    files = _trace_files(tmp_path)
+    assert len(files) == 1
+    steps = json.loads(files[0].read_text(encoding="utf-8"))["steps"]
+    types = [s["type"] for s in steps]
+    assert types[0] == "run_started"
+    assert types[1] == "user_message"
+    assert types.count("run_started") == 1
+    assert types.count("user_message") == 1
+    assert types[-1] == "completion"
+
+
+@pytest.mark.asyncio
+async def test_bad_image_in_queue_error_trace_and_continues_to_next_item(tmp_path):
+    from web.followup_queue import FollowupQueue
+
+    llm = _FirstCallGatedLLM([LLMResponse(content="first"), LLMResponse(content="good")])
+    manager = SessionManager()
+    session = _queue_session(llm, tmp_path, max_size=3)
+    session.followup_queue = FollowupQueue(3)
+    ev1, c1 = _recorder()
+    ev2, c2 = _recorder()
+    ev3, c3 = _recorder()
+
+    task = asyncio.create_task(manager.run_session(session, "first", ws_send=c1))
+    await asyncio.wait_for(llm.started.wait(), timeout=2.0)
+    await manager.run_session(
+        session, "bad", ws_send=c2, images=[{"upload_id": "../bad"}]
+    )
+    await manager.run_session(session, "good", ws_send=c3)
+    llm.gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    assert llm.call_count == 2
+    users = [
+        [m.content for m in call.messages if m.role == "user"][-1]
+        for call in llm.calls
+    ]
+    assert users == ["first", "good"]
+    error_events = [e for e in ev1 if e["type"] == "error"]
+    assert error_events and "ValueError" in error_events[0]["data"]["message"]
+    files = _trace_files(tmp_path)
+    assert len(files) == 3
+    statuses = []
+    for f in files:
+        steps = json.loads(f.read_text(encoding="utf-8"))["steps"]
+        statuses.append((steps[1]["data"]["content"], steps[-1]["data"]["status"]))
+    assert ("bad", "error") in statuses
+    assert ("first", "completed") in statuses
+    assert ("good", "completed") in statuses

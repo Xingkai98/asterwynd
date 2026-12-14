@@ -42,6 +42,7 @@ Most coding agents work by "the model calls tools one at a time"; when a task ne
 - **Tree-shaped hierarchical aggregation**: the model explicitly declares an aggregate tree (leaf->shard->domain->root); when a single aggregate has >10 direct upstreams the scheduler inserts hierarchical aggregates automatically, each layer bounded by a token budget (leaf 300 / shard 800 / domain 1500 / root 3000) -- **hundreds of leaves will not blow up the parent agent's context**.
 - **Parent agent is always bounded**: the parent receives only a bounded envelope (`workflow_id`/`status`/`completed`/`failed`/`pending`/`root_result_ref`); child results spill to disk via `result_ref` and are inspected explicitly on demand, not expanded by default.
 - **Zero-cost trial and error**: `DryRunWorkflow` shows how the graph will route and how text will flow without actually running it -- the model no longer needs to write a one-off real workflow to probe.
+- **Session-level follow-up queue (Super-agent S0)**: messages arriving while a Web session already has an active run enter a bounded FIFO queue (turn-boundary "later" semantics) and each starts its own run in order after the current one finishes; hard capacity bound, explicit `queue_full` rejection, `message_queued` receipts, `reset` clearing, and a config toggle to restore the old behavior.
 
 <p align="center">
   <img src="./docs/assets/readme/workflow-orchestration.svg" alt="Workflow orchestration: declare -> schedule -> budget/ledger/visibility" width="1000" />
@@ -122,7 +123,7 @@ Once tools multiply, full injection both wastes tokens and dilutes attention. As
 
 Not "looks correct", but a chain of evidence:
 
-- **TraceRecorder**: a full step stream (`run_started` -> `llm_iteration` -> `tool_call` -> `approval` -> `sandbox` -> `compaction` -> `completion`).
+- **TraceRecorder**: a full step stream (`run_started` -> `user_message` -> `llm_iteration` -> `tool_call` -> `approval` -> `sandbox` -> `compaction` -> `completion`); every Web run atomically persists `.asterwynd/traces/<run_id>.json` (error/cancelled terminal states, written before `done`, write failures never affect the run).
 - **CostLedger attribution**: on top of the legacy `by_session` / `by_phase` / `by_tool`, it adds four workflow dimensions `by_workflow` / `by_node` / `by_depth` / `by_edge` -- answering "which node is most expensive, which layer repeats the most tokens, how much do dynamic vs fixed patterns differ".
 - **ErrorClassifier**: structured error classification (4 business classes + `unknown` fallback; approval rejection maps to `permission_denied`).
 - **Runtime graph visualization**: a live DAG in the Web UI (eight node statuses, six edge statuses, route control edges listed separately, desktop/mobile dual layout).

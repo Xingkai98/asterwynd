@@ -1004,3 +1004,51 @@ def test_allowed_write_paths_strips_surrounding_whitespace(tmp_path, monkeypatch
     )
     config = load_config(start_dir=tmp_path)
     assert config.tools.allowed_write_paths == (entry.strip(),)
+
+
+def test_parse_web_followup_queue_config_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    config = load_config(start_dir=tmp_path)
+    assert config.web.followup_queue_enabled is True
+    assert config.web.followup_queue_max_size == 20
+
+
+def test_parse_web_followup_queue_config_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(
+        """
+web:
+  followup_queue_enabled: false
+  followup_queue_max_size: 7
+""",
+        encoding="utf-8",
+    )
+    config = load_config(start_dir=tmp_path)
+    assert config.web.followup_queue_enabled is False
+    assert config.web.followup_queue_max_size == 7
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("followup_queue_enabled", "yes"),
+        ("followup_queue_enabled", 1),
+        ("followup_queue_max_size", 0),
+        ("followup_queue_max_size", -1),
+        ("followup_queue_max_size", "2"),
+        ("followup_queue_max_size", True),
+        ("followup_queue_max_size", False),
+    ],
+)
+def test_parse_web_followup_queue_rejects_invalid(tmp_path, monkeypatch, field, value):
+    import json as _json
+
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    yaml_value = _json.dumps(value)
+    (tmp_path / "asterwynd.yaml").write_text(
+        f"web:\n  {field}: {yaml_value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(start_dir=tmp_path)
+    assert f"web.{field}" in str(excinfo.value)

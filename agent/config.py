@@ -433,6 +433,11 @@ class SubagentsConfig:
 DEFAULT_QUESTION_TIMEOUT_SECONDS = 300
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 600
 
+#: 会话级 follow-up 消息队列缺省容量（change supervisor-s0-seams）。
+#: 与 ``SubagentsConfig.max_queued_runs=20`` 的仓内先例对齐；队列总长度硬上界为
+#: ``max_size + 1``（多出的 1 个槽位用于锁空闲 run_session 的本次调用消息）。
+DEFAULT_FOLLOWUP_QUEUE_MAX_SIZE = 20
+
 
 @dataclass(frozen=True)
 class WebConfig:
@@ -451,6 +456,12 @@ class WebConfig:
     workspaces: tuple[Path, ...] = ()
     question_timeout_seconds: int = DEFAULT_QUESTION_TIMEOUT_SECONDS
     approval_timeout_seconds: int = DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    #: 运行中到达的后续用户消息是否进入 session 级 FIFO 队列（默认开启）。
+    #: 关闭后恢复旧行为：并发 run 回 ``run_in_progress``，同连接 chat 帧被忽略。
+    followup_queue_enabled: bool = True
+    #: 等待中的 follow-up 队列上限（普通 follow-up 最多 max_size 条；
+    #: 锁空闲 run_session 的本次调用消息可占用硬上界 max_size + 1 的第 +1 槽位）。
+    followup_queue_max_size: int = DEFAULT_FOLLOWUP_QUEUE_MAX_SIZE
 
 
 def workspaces_sidecar_path(base_dir: str | Path) -> Path:
@@ -1566,7 +1577,24 @@ def _parse_web_config(raw: Any, path: Path) -> WebConfig:
             "web.approval_timeout_seconds",
             path=path,
         ),
+        followup_queue_enabled=_parse_bool(
+            mapping.get("followup_queue_enabled", True),
+            path,
+            "web.followup_queue_enabled",
+        ),
+        followup_queue_max_size=_parse_positive_int_field(
+            mapping.get("followup_queue_max_size", DEFAULT_FOLLOWUP_QUEUE_MAX_SIZE),
+            "web.followup_queue_max_size",
+            path=path,
+        ),
     )
+
+
+def _parse_positive_int_field(raw: Any, field_name: str, *, path: Path) -> int:
+    """Strict positive-int parsing for web config fields (reject bool)."""
+    if isinstance(raw, bool):
+        raise ConfigError(f"{path}: {field_name} must be a positive integer")
+    return _validate_positive_int(raw, field_name, path=path)
 
 
 def _parse_timeout_seconds(raw: Any, field_name: str, *, path: Path) -> int:

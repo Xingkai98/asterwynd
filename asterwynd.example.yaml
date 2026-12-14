@@ -123,3 +123,9 @@ web:
   workspaces: []
   # 说明：hub 的「Workspace → + 添加」写入 <本配置文件目录>/.asterwynd/workspaces.yaml，
   # 启动时与上面的 workspaces 合并生效；该文件由程序独占写入，不会改写本文件。
+  # 运行中到达的后续用户消息是否进入 session 级 FIFO 队列（默认开启）。
+  # 关闭后恢复旧行为：并发 run 回 run_in_progress，同连接运行中 chat 帧被忽略。
+  followup_queue_enabled: true
+  # 等待中的 follow-up 队列上限（普通 follow-up 最多 max_size；满时返回 queue_full）。
+  # 锁空闲 run_session 的本次调用消息可临时占用硬上界 max_size + 1 的第 +1 槽位。
+  followup_queue_max_size: 20

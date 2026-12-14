@@ -9,7 +9,7 @@
 - **Bullet 4** · ContextBuilder 上下文系统
 - **Bullet 5** · 长期记忆系统
 - **Bullet 6** · 3 层纵深防御安全体系
-- **Bullet 7** · 全链路可观测体系与 Benchmark 评测闭环
+- **Bullet 7** · 全链路可观测体系与 Benchmark 评测闭环（含 Web run trace 落盘）
 
 
 ---
@@ -512,7 +512,7 @@ MCP 工具是外部注入的，不在 Asterwynd 的编译时安全控制范围�
 
 可观测体系和 Benchmark 评测闭环是我认为做 Agent 框架必须有的东西——没有数据，所有优化都是拍脑袋。
 
-可观测侧有三个组件。TraceRecorder 是全链轨迹记录器，定义了 18 种事件类型——run 开始、LLM 调用、工具调用和结果、沙箱事件、审批请求和响应、文件编辑、内存压缩等。每个事件携带时间戳和结构化 data，最终序列化为 JSON 写入文件。我特别关注了 benchmark 场景——runner 为每个 task 创建独立 TraceRecorder 实例，注入 task_id，基准测试结果可以逐 task 追溯。
+可观测侧有三个组件。TraceRecorder 是全链轨迹记录器，定义了 18 种事件类型——run 开始、user_message、LLM 调用、工具调用和结果、沙箱事件、审批请求和响应、文件编辑、内存压缩、completion 等。每个事件携带时间戳和结构化 data，最终序列化为 JSON 写入文件。我特别关注了 benchmark 场景——runner 为每个 task 创建独立 TraceRecorder 实例，注入 task_id，基准测试结果可以逐 task 追溯。Web 普通会话也补齐了 run trace 落盘：每次 run 生成 fresh run_id，终态原子写 `<workspace>/.asterwynd/traces/<run_id>.json`（同目录临时文件 + UTF-8 + `os.replace`，路径锚定 workspace），错误/取消分别记 `completion=error/cancelled`；`done` 延迟到 `AgentLoop.run` 返回且 finally 修复完成、trace finalize 后再广播，写盘失败只 warning 不影响 run。
 
 CostLedger 是成本归因系统，bill 方法返回三层聚合——by_session 按会话、by_phase 按运行阶段（building/review/planning/bypass）、by_tool 按工具。定价表是 cache-aware 四档（fresh input / cache read / cache write / output），按前缀匹配计算成本，覆盖 17 个主流模型。Ledger 通过 JSONL 持久化，支持增量 flush。三层归因的价值在于——你可以回答"review 阶段的成本占比是多少"、"哪个工具消耗了最多的 token"。
 

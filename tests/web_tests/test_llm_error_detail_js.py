@@ -1,4 +1,4 @@
-"""chat.js readableErrorMessage 的纯函数契约（issue #304）。"""
+"""chat.js readableErrorMessage / non-terminal queue_full contract."""
 import json
 import shutil
 import subprocess
@@ -8,21 +8,35 @@ import pytest
 
 CHAT_JS = Path(__file__).parents[2] / "web" / "static" / "chat.js"
 
-_HARNESS = """
+_HARNESS = r"""
 const fs = require('fs');
 const vm = require('vm');
-const src = fs.readFileSync(process.argv[1], 'utf8');
-const start = src.indexOf('function readableErrorMessage');
-if (start < 0) throw new Error('readableErrorMessage not found');
-const end = src.indexOf('\\n}\\n', start);
-if (end < 0) throw new Error('readableErrorMessage end not found');
-const fn = src.slice(start, end + 3);
+const src = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const match = src.match(/const ERROR_MESSAGES = (\{[\s\S]*?\});/);
+if (!match) throw new Error('ERROR_MESSAGES not found');
+function extractFn(name) {
+  const start = src.indexOf('function ' + name);
+  if (start < 0) throw new Error(name + ' not found');
+  const end = src.indexOf('\n}\n', start);
+  if (end < 0) throw new Error(name + ' end not found');
+  return src.slice(start, end + 3);
+}
+const inputs = JSON.parse(process.argv[2]);
 const context = {};
 vm.createContext(context);
-vm.runInContext("const ERROR_MESSAGES = {run_in_progress: 'BUSY'};" + fn, context);
-const inputs = JSON.parse(process.argv[2]);
-const out = inputs.map((item) => context.readableErrorMessage(item));
-process.stdout.write(JSON.stringify(out));
+const code =
+  'const ERROR_MESSAGES = ' + match[1] + ';\n' +
+  extractFn('isQueueFullError') + '\n' +
+  extractFn('readableErrorMessage') + '\n' +
+  'const __inputs = ' + JSON.stringify(inputs) + ';\n' +
+  'globalThis.__result = {' +
+  ' errors: __inputs.errors.map(item => readableErrorMessage(item)),' +
+  ' queueFull: __inputs.queueFull.map(item => isQueueFullError(item)),' +
+  ' queueFullText: ERROR_MESSAGES.queue_full,' +
+  ' runInProgressText: ERROR_MESSAGES.run_in_progress' +
+  '};';
+vm.runInContext(code, context);
+process.stdout.write(JSON.stringify(context.__result));
 """
 
 
@@ -32,7 +46,8 @@ def _require_node():
         pytest.skip("node unavailable")
 
 
-def _call(inputs):
+def _call(errors=None, queue_full=None):
+    inputs = {"errors": errors or [], "queueFull": queue_full or []}
     result = subprocess.run(
         ["node", "-e", _HARNESS, str(CHAT_JS), json.dumps(inputs)],
         check=True, capture_output=True, text=True, encoding="utf-8",
@@ -41,11 +56,28 @@ def _call(inputs):
 
 
 def test_readable_error_message_appends_detail():
-    out = _call([
+    out = _call(errors=[
         {"message": "HTTPStatusError: 400", "detail": "provider body"},
         {"message": "only message"},
         {"code": "run_in_progress"},
+        {"code": "queue_full"},
     ])
-    assert out[0] == "HTTPStatusError: 400\nprovider body"
-    assert out[1] == "only message"
-    assert out[2] == "BUSY"
+    errors = out["errors"]
+    assert errors[0] == "HTTPStatusError: 400\nprovider body"
+    assert errors[1] == "only message"
+    assert errors[2] == "上一条消息仍在执行中，请稍候再发送。"
+    assert errors[3] == "待处理消息队列已满，请等当前任务结束后再试。"
+
+
+def test_is_queue_full_error_classification():
+    out = _call(queue_full=[
+        {"code": "queue_full"},
+        {"code": "run_in_progress"},
+        {},
+        None,
+        "bad",
+        {"code": "QUEUE_FULL"},
+    ])
+    assert out["queueFull"] == [True, False, False, False, False, False]
+    assert out["queueFullText"]
+    assert out["runInProgressText"]

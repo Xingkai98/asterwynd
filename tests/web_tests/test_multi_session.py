@@ -764,8 +764,14 @@ def test_websocket_resume_allowlist_rerun_stays_in_allowlist_store(tmp_path):
 
 @pytest.mark.asyncio
 async def test_run_session_mutual_exclusion(tmp_path):
+    """Old rejection behavior is preserved when followup queue is disabled.
+
+    Default-enabled queueing behavior lives in
+    ``test_supervisor_s0_seams.py`` (change supervisor-s0-seams).
+    """
     mock_llm = ScriptedLLM([LLMResponse(content="hi")])
-    app = create_app(mock_llm, workspace_root=tmp_path)
+    config = AsterwyndConfig(web=WebConfig(followup_queue_enabled=False))
+    app = create_app(mock_llm, workspace_root=tmp_path, config=config)
     mgr = app.state.session_manager
     session = await mgr.create_session_async(mock_llm)
 
