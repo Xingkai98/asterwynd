@@ -2,13 +2,13 @@
   "schema": "witnessloop/review-manifest@v1",
   "change_id": "2026-12-15-supervisor-s0-seams",
   "stage": "grill",
-  "reviewer_run_id": "grill-reviewer-2026-12-15-supervisor-s0-seams-54fdea9efde3",
-  "author_run_id": "grill-author-2026-12-15-supervisor-s0-seams-54fdea9efde3",
+  "reviewer_run_id": "grill-reviewer-2026-12-15-supervisor-s0-seams-b41751105d09",
+  "author_run_id": "grill-author-2026-12-15-supervisor-s0-seams-b41751105d09",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "54fdea9efde3642b2f109a1e2cafb7ab735cb623",
+  "head_sha": "b41751105d096e28423e7330b0e6f9035d61903e",
   "tasks_hash": "9c2d3656925879eb24799d917b9bb5d5d732f0c3fa2c92b44df855b8cf48d4a2",
   "spec_hash": "9359a262739dc8b2ff4095c4eae0f5c9d50ed4242a01b98452bc0637c5d99a47",
-  "diff_hash": "c1dba1a510ce94243eccdd115ec78a0b72b9a5836811be22eca3288b019564f6",
+  "diff_hash": "7c3ac3854590c06d88f16f71bf6c818d505fc38b6f191bf73579b0330cc035be",
   "report_hash": "549ac52466607cd40c196fbf6a7716b5a605fc51cb17d8da8a7ce09e5a76322e",
   "report_path": "reviews/grill-design.md"
 }
