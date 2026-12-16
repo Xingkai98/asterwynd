@@ -181,6 +181,7 @@ def create_app(
         manager=session_manager,
         llm=llm,
         config=config,
+        cost_ledger=session_manager.cost_ledger,
         event_sink=_team_event_sink,
     )
     app.state.team_service = team_service

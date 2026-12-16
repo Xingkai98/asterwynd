@@ -606,6 +606,9 @@ class AgentLoop:
         resume_snapshot: SessionSnapshot | None = None,
     ) -> RunResult:
         resolved_run_id = run_id or new_run_id()
+        # 新任务（run）准入检查：日预算已耗尽时在进入循环 / 调 LLM 前拒绝，
+        # 返回结构化原因（DailyBudgetExceeded）；不写消息、不碰 trace 身份。
+        self._preflight_run_budget()
         if trace_recorder:
             trace_recorder.set_run_identity(
                 session_id=session_id,
@@ -824,18 +827,28 @@ class AgentLoop:
 
             contextualized = await self._messages_with_run_context(messages)
             await self.hooks.before_iteration(iteration, contextualized)
-            response, streamed = await self._call_llm(
-                messages=contextualized,
-                tools=tool_schemas if tool_schemas else None,
-                on_event=on_event,
+            # 预算 preflight 在真正调用 provider 之前（change supervisor-s1-cost-gates）：
+            # - workflow 四维预算已超限则不再发起下一次 LLM 调用；
+            # - 全局 USD 日预算按 prompt 估算先预扣（reserve），调用后按实际 usage 记账，
+            #   finally 释放预扣（成功/异常/Cancelled 都不泄漏预扣额）。
+            budget_reservation = self._preflight_budget_before_llm(
+                contextualized, tool_schemas if tool_schemas else None
             )
-            await self.hooks.after_llm_call(response)
-            if response.usage:
-                token_counters["input"] += response.usage.input_tokens
-                token_counters["output"] += response.usage.output_tokens
-                token_counters["cache_read"] += response.usage.cache_read_input_tokens
-                token_counters["cache_creation"] += response.usage.cache_creation_input_tokens
-                self._record_llm_cost(session_id, response)
+            try:
+                response, streamed = await self._call_llm(
+                    messages=contextualized,
+                    tools=tool_schemas if tool_schemas else None,
+                    on_event=on_event,
+                )
+                await self.hooks.after_llm_call(response)
+                if response.usage:
+                    token_counters["input"] += response.usage.input_tokens
+                    token_counters["output"] += response.usage.output_tokens
+                    token_counters["cache_read"] += response.usage.cache_read_input_tokens
+                    token_counters["cache_creation"] += response.usage.cache_creation_input_tokens
+                    self._record_llm_cost(session_id, response)
+            finally:
+                self._release_budget_reservation(budget_reservation)
             if trace_recorder:
                 trace_recorder.record_iteration(
                     iteration,
@@ -1235,6 +1248,69 @@ class AgentLoop:
             query_parts.append("recently used: " + ", ".join(tool_hints))
         query = " ".join(query_parts)
         return self.tool_registry.select_schemas(query, k=5)
+
+    def _preflight_run_budget(self) -> None:
+        """日预算已耗尽时在 run 入口拒绝新任务（明确原因由异常携带）。"""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        checker = getattr(ledger, "check_daily_budget", None)
+        if callable(checker):
+            checker(label=f"agent_run:{self.runtime_state.current_mode.value}")
+
+    def _preflight_budget_before_llm(self, messages, tools):
+        """在 ``_call_llm`` 之前做预算 preflight 并预扣日预算。
+
+        顺序：先检查 workflow 四维预算（已超限直接抛 ``WorkflowBudgetExceeded``，
+        不发起调用），再为全局 USD 日预算按 prompt 估算预扣 ``reserve_daily_usd``；
+        日预算不足/超限时在 provider 调用前抛 ``DailyBudgetExceeded``。日预算上限为 0
+        （不限）时不预扣、不改变旧行为。
+        """
+        manager = self.subagent_manager
+        if manager is not None:
+            checker = getattr(manager, "check_workflow_budget_before_llm", None)
+            if callable(checker):
+                checker()
+        ledger = self.cost_ledger
+        if ledger is None:
+            return None
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return None
+        reserver = getattr(ledger, "reserve_daily_usd", None)
+        if not callable(reserver):
+            return None
+        amount = self._estimate_call_reserve_usd(messages, tools)
+        return reserver(
+            amount, label=f"llm_call:{self.runtime_state.current_mode.value}"
+        )
+
+    def _estimate_call_reserve_usd(self, messages, tools) -> float:
+        """估算一次调用要预扣的 USD：prompt token 成本 + 配置的固定预留额。"""
+        from agent.cost_tracker import compute_cost_cached
+
+        try:
+            prompt_tokens = self.memory.count_tokens(messages)
+        except Exception:  # noqa: BLE001 - 估算失败退化为未计 prompt
+            prompt_tokens = 0
+        if tools:
+            try:
+                prompt_tokens += max(1, len(str(tools)) // 4)
+            except Exception:  # noqa: BLE001
+                pass
+        model = str(getattr(self.llm, "model", "unknown") or "unknown")
+        estimate = compute_cost_cached(model, prompt_tokens, 0, 0, 0).cost
+        extra = float(getattr(self.cost_ledger, "reserve_usd_per_call", 0.0) or 0.0)
+        return max(estimate, 0.0) + extra
+
+    def _release_budget_reservation(self, reservation) -> None:
+        if reservation is None:
+            return
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        releaser = getattr(ledger, "release_daily_reservation", None)
+        if callable(releaser):
+            releaser(reservation)
 
     def _record_llm_cost(self, session_id: str | None, response: LLMResponse) -> None:
         """记一次 LLM 调用的成本：CostLedger 四维归因 + workflow 四维预算。

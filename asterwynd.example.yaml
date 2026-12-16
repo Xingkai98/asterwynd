@@ -116,6 +116,13 @@ benchmark:
   parallel: 1
   timeout_seconds: 600
 
+# 全局成本闸（change supervisor-s1-cost-gates）：跨 run / workflow 的 USD 日预算。
+# 按 ledger entry 的 UTC 日期（ts）归集；0 = 不限（默认，置 0 即回退到既有行为）。
+cost_budget:
+  daily_usd: 0
+  # 每次 LLM 调用前在 prompt 估算之外额外预扣的 USD 金额（0 = 只按 prompt 估算预扣）。
+  reserve_usd_per_call: 0
+
 web:
   # Web UI（asterwynd web）允许操作的额外工作区路径（必须是绝对路径，~ 可展开）。
   # 主 workspace（启动目录或 --workspace）始终有效，不在这里重复列；列出的路径

@@ -1,0 +1,43 @@
+## 1. 规格与设计
+
+- [x] 1.1 完成 proposal/design，定义 S1 范围与非目标（不含 S2/S3、Message.source/Thread/Router/Trigger）。
+- [x] 1.2 编写 `specs/cost-governance/spec.md` delta（ledger ts/日 rollup、unattributed、日预算/reserve、preflight/Web/Workflow 拒绝、benchmark 兼容）。
+- [x] 1.3 完成 grilling 设计追问记录 `reviews/grill-design.md`（≥3 条 Confirmed Decisions 含来源，Open Questions 均记录确认）。
+- [x] 1.4 完成设计阶段对抗验证记录 `reviews/grill-adversarial.md`。
+- [x] 1.5 维护 `## Reference Implementation Research`（full/enabled，findings 与 design impact 完整）和 `## Impact Analysis`。
+
+## 2. 测试先行
+
+- [x] 2.1 新增 `tests/agent/test_supervisor_s1_cost_gate.py`：`ts`/JSONL 往返/旧条目兼容、UTC 日界 rollup、reserve/release/超限拒绝原因/次日重置/零上限不限、`unattributed` 桶、loop 入口与第二次迭代前拦截、异常释放预扣、workflow 预算 preflight、subagent/workflow 派发前拒绝。
+- [x] 2.2 新增 `tests/web_tests/test_supervisor_s1_cost_gate.py`：SessionManager 共享 ledger 注入、Web run 记账带 `ts` 与 `unattributed`、flush 路径、配置 `daily_usd` 接线、预算耗尽时新 run 返回 `daily_usd_budget_exceeded` 且不落用户消息、run 内第二次调用被拒。
+- [x] 2.3 新增 `tests/benchmark/test_supervisor_s1_cost_compat.py`：`$/resolved-task` 与日 rollup 口径兼容、自托管零成本仍可计算。
+- [x] 2.4 追加 `tests/agent/test_config.py`：`cost_budget` 默认值、覆盖、非法值（负数/bool/字符串/null/非映射）拒绝。
+
+## 3. 实现
+
+- [x] 3.1 `agent/cost_tracker.py`：entry `ts`（UTC ISO-8601）、`daily_cost_usd`/`daily_budget_snapshot`/`entries_for_day`、`unattributed` 桶、`reserve_daily_usd`/`release_daily_reservation`/`check_daily_budget`/`available_usd`/`reserved_usd`、`DailyBudgetExceeded`/`BudgetReservation`。
+- [x] 3.2 `agent/config.py` + `asterwynd.example.yaml`：`CostBudgetConfig` 与顶层 `cost_budget` 严格解析与示例。
+- [x] 3.3 `agent/loop.py`：`run()` 入口准入、`_call_llm` 前 workflow 四维预算 preflight 与日预算估算预扣、`finally` 释放。
+- [x] 3.4 `agent/subagent/manager.py`：`_check_admission` 日预算准入、`check_workflow_budget_before_llm`、`_run_loop` 捕获预算拒绝并记录明确 reason。
+- [x] 3.5 `agent/subagent/scheduler.py`：`preflight_llm_call_budget`、`_dispatch` 分派前日预算检查与 `budget_exceeded` envelope 明示原因。
+- [x] 3.6 `web/session.py` / `web/team.py` / `web/server.py`：SessionManager 共享 `CostLedger` 注入 AgentLoop/SubAgentManager/TeamService；Web run 入口预算拒绝错误事件与 `code/reason`。
+- [x] 3.7 `agent/main.py`：CLI ledger 读取 `cost_budget`；`DailyBudgetExceeded` 输出明确拒绝原因并返回 error 结果。
+- [x] 3.8 文档：`docs/architecture.md` 记录 S1 成本闸、ledger `ts`/日 rollup/`unattributed`/Web 共享 ledger/拒绝语义；确认 README 无事实变更。
+
+## 4. 验证
+
+- [x] 4.1 运行相关测试：`tests/agent/test_supervisor_s1_cost_gate.py`、`tests/web_tests/test_supervisor_s1_cost_gate.py`、`tests/benchmark/test_supervisor_s1_cost_compat.py`、`tests/agent/test_config.py`。
+- [x] 4.2 运行回归测试：`tests/agent/subagent`、`tests/agent/test_loop.py`、`tests/agent/test_cost_ledger.py`、`tests/web_tests`、`tests/benchmark`。
+- [x] 4.3 运行 `uv run pytest -q` 全量测试并记录真实结果。
+- [x] 4.4 运行 `npx --yes @fission-ai/openspec@1.4.1 validate --all --strict`。
+- [x] 4.5 运行 `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`。
+- [x] 4.6 运行 benchmark smoke（gate-smoke，`--skip-p95`）确认 coding-agent 主路径回归门禁不受影响。
+- [x] 4.7 运行 `witnessloop check --base origin/master --head HEAD` 并修复证据漂移。
+
+## 5. 审阅与收尾
+
+- [x] 5.1 reviewer 自审修复：记录 `reviews/building-review.md`（逐任务验证、修复项、`## 闭环出口` 为 PASS）。
+- [x] 5.2 同步 `openspec/specs/cost-governance/spec.md` 正式规格并写入 `workflow-events.jsonl` 受保护路径事件。
+- [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s1-cost-gates/`，确认 backlog 不引用已归档 change。
+- [x] 5.4 用归档目录名重建 grill / grill-adversarial / building 三份 witnessloop manifest；同步修复 S0 三份 manifest 在当前 revision 的哈希/绑定漂移。
+- [ ] 5.5 (post-merge) PR 合入后为 issue #352 补完成说明 comment 并关闭，确认本地 master 快进、active change 目录不存在、backlog 干净。

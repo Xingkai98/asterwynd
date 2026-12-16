@@ -1052,3 +1052,45 @@ def test_parse_web_followup_queue_rejects_invalid(tmp_path, monkeypatch, field, 
     with pytest.raises(ConfigError) as excinfo:
         load_config(start_dir=tmp_path)
     assert f"web.{field}" in str(excinfo.value)
+
+
+def test_parse_cost_budget_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    config = load_config(start_dir=tmp_path)
+    assert config.cost_budget.daily_usd == 0.0
+    assert config.cost_budget.reserve_usd_per_call == 0.0
+
+
+def test_parse_cost_budget_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(
+        """
+cost_budget:
+  daily_usd: 2.5
+  reserve_usd_per_call: 0.05
+""",
+        encoding="utf-8",
+    )
+    config = load_config(start_dir=tmp_path)
+    assert config.cost_budget.daily_usd == 2.5
+    assert config.cost_budget.reserve_usd_per_call == 0.05
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "cost_budget:\n  daily_usd: -1\n",
+        "cost_budget:\n  daily_usd: true\n",
+        "cost_budget:\n  daily_usd: '1.0'\n",
+        "cost_budget:\n  daily_usd: null\n",
+        "cost_budget:\n  reserve_usd_per_call: -0.1\n",
+        "cost_budget:\n  reserve_usd_per_call: false\n",
+        "cost_budget: null\n",
+        "cost_budget: 1.0\n",
+    ],
+)
+def test_parse_cost_budget_rejects_invalid(tmp_path, monkeypatch, yaml_text):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="cost_budget"):
+        load_config(start_dir=tmp_path)

@@ -33,7 +33,8 @@ from agent.message import Message
 from agent.openai_llm import OpenAILLM
 from agent.anthropic_llm import AnthropicLLM
 from agent.run_config import AgentMode, AgentRunConfig, ModePolicy, parse_agent_mode
-from agent.cost_tracker import CostLedger
+from agent.result import RunResult, StopReason
+from agent.cost_tracker import CostLedger, DailyBudgetExceeded
 from agent.subagent.manager import SubAgentManager
 from benchmarks.agent_runner import DEFAULT_TEMPLATE_PATTERN, WORKFLOW_MODES
 from agent.tools.factory import build_default_tool_registry, build_sandbox_from_config
@@ -296,7 +297,10 @@ def _build_agent_core(
     ])
 
     memory = MemoryManager(max_tokens=80_000)
-    cost_ledger = CostLedger()
+    cost_ledger = CostLedger(
+        daily_usd_limit=config.cost_budget.daily_usd,
+        reserve_usd_per_call=config.cost_budget.reserve_usd_per_call,
+    )
     subagent_manager = SubAgentManager(
         llm=llm,
         config=config,
@@ -625,18 +629,27 @@ async def _run_agent_with_cli_streaming(
             status = data.get("status", "")
             typer.echo(f"【Approval】{status}", err=True)
 
-    if "on_event" not in inspect.signature(agent.run).parameters:
-        return await agent.run(messages, session_id=session_id, run_id=run_id)
+    try:
+        if "on_event" not in inspect.signature(agent.run).parameters:
+            return await agent.run(messages, session_id=session_id, run_id=run_id)
 
-    kwargs = dict(
-        messages=messages,
-        on_event=on_event,
-        session_id=session_id,
-        run_id=run_id,
-    )
-    if resume_snapshot is not None:
-        kwargs["resume_snapshot"] = resume_snapshot
-    return await agent.run(**kwargs)
+        kwargs = dict(
+            messages=messages,
+            on_event=on_event,
+            session_id=session_id,
+            run_id=run_id,
+        )
+        if resume_snapshot is not None:
+            kwargs["resume_snapshot"] = resume_snapshot
+        return await agent.run(**kwargs)
+    except DailyBudgetExceeded as exc:
+        typer.echo(f"\n【预算拒绝】{exc}", err=True)
+        return RunResult(
+            content="",
+            stop_reason=StopReason.ERROR,
+            tool_calls_made=[],
+            error=str(exc),
+        )
 
 
 def _print_plan_document(agent: AgentLoop) -> None:

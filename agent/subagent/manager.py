@@ -34,6 +34,8 @@ from agent.subagent.context import (
 )
 from agent.subagent.snapshot import SubagentSnapshotStore
 from agent.subagent.workflow_store import WorkflowStore
+from agent.subagent.workflow_budget import WorkflowBudgetExceeded
+from agent.cost_tracker import DailyBudgetExceeded
 
 if TYPE_CHECKING:
     from agent.config import AsterwyndConfig
@@ -639,6 +641,29 @@ class SubAgentManager:
             "edge": getattr(run, "edge", None),
         }
 
+    def check_daily_budget(self, *, label: str | None = None) -> None:
+        """全局 USD 日预算准入检查（无 ledger / 上限 0 时无操作）。"""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        checker = getattr(ledger, "check_daily_budget", None)
+        if callable(checker):
+            checker(label=label)
+
+    def check_workflow_budget_before_llm(self) -> None:
+        """loop 调用 LLM 前的 workflow 四维预算 preflight（无 workflow 身份时无操作）。
+
+        真正超限时由调度器置粘性 stop_new 并抛 ``WorkflowBudgetExceeded``，保证下一次
+        provider 调用不会发生；异常在 ``_run_loop`` 被映射为 run 的 ``budget_exceeded``。
+        """
+        workflow_id = current_workflow_id()
+        if workflow_id is None:
+            return
+        scheduler = self._workflows.get(workflow_id)
+        checker = getattr(scheduler, "preflight_llm_call_budget", None)
+        if callable(checker):
+            checker()
+
     def record_workflow_llm_usage(
         self,
         *,
@@ -1227,6 +1252,30 @@ class SubAgentManager:
                 input_tokens=tracker.input_tokens,
                 output_tokens=tracker.output_tokens,
             )
+        except DailyBudgetExceeded as exc:
+            self._write_checkpoint(session, run)
+            self._mark_budget_exceeded(
+                session,
+                run,
+                "daily_usd",
+                trace,
+                tokens=tracker.tokens,
+                input_tokens=tracker.input_tokens,
+                output_tokens=tracker.output_tokens,
+                reason=str(exc),
+            )
+        except WorkflowBudgetExceeded as exc:
+            self._write_checkpoint(session, run)
+            self._mark_budget_exceeded(
+                session,
+                run,
+                exc.dimension,
+                trace,
+                tokens=tracker.tokens,
+                input_tokens=tracker.input_tokens,
+                output_tokens=tracker.output_tokens,
+                reason=str(exc),
+            )
         except asyncio.CancelledError:
             self._write_checkpoint(session, run)
             if run._budget_kill_reason is not None:
@@ -1454,11 +1503,12 @@ class SubAgentManager:
         tokens: int | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        reason: str | None = None,
     ) -> None:
         if run.status in TERMINAL_RUN_STATUSES:
             return  # already terminal
         run.status = "budget_exceeded"
-        run.reason = f"budget exceeded ({dimension})"
+        run.reason = reason or f"budget exceeded ({dimension})"
         run.finished_at = time.time()
         run.trace = trace.to_dict() if trace is not None else None
         # Backfill cost summary (review M1): the run consumed real tokens even
@@ -1667,6 +1717,9 @@ class SubAgentManager:
         Called before the run record is created so a rejected spawn leaves no
         trace in the session.
         """
+        # 全局 USD 日预算准入（change supervisor-s1-cost-gates）：已耗尽/无可预扣
+        # 余额时在创建 run record 之前拒绝，异常携带结构化原因（used/reserved/limit）。
+        self.check_daily_budget(label="subagent")
         depth = current_spawn_depth() + 1
         if depth > self.max_depth:
             raise RuntimeError(

@@ -1,0 +1,402 @@
+"""Supervisor S1 补闸回归：ledger ts / 日 rollup / 预扣 / preflight / unattributed。
+
+对应 change ``supervisor-s1-cost-gates`` 与 issue #339 的 S1 验收：
+- ledger entry 带 UTC ``ts``，可按 UTC 日 rollup（旧条目缺 ts 兼容）；
+- 全局 USD 日预算 + 分派前 reserve，超限抛 ``DailyBudgetExceeded``（含明确原因）；
+- loop 在真正 ``_call_llm`` 之前做日预算与 workflow 四维预算 preflight；
+- 无 node/run 归因键的调用进 ``bill()["unattributed"]``，既有归因维度不变。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from agent.config import AsterwyndConfig, WorkflowBudgetConfig
+from agent.cost_tracker import CostLedger, DailyBudgetExceeded
+from agent.hooks.manager import HookManager
+from agent.llm import LLMResponse, Usage
+from agent.loop import AgentLoop
+from agent.message import Message
+from agent.run_config import AgentMode
+from agent.subagent.manager import SubAgentManager
+from agent.subagent.scheduler import WorkflowScheduler
+from agent.subagent.workflow import parse_workflow_spec
+from agent.tools.registry import ToolRegistry
+from agent.workspace_policy import WorkspacePolicy
+
+
+class _Clock:
+    def __init__(self, dt: datetime) -> None:
+        self.dt = dt
+
+    def __call__(self) -> float:
+        return self.dt.timestamp()
+
+
+class CountingLLM:
+    def __init__(self, responses: list[LLMResponse], model: str = "gpt-4o-mini") -> None:
+        self._responses = list(responses)
+        self.model = model
+        self.call_count = 0
+
+    async def chat(self, messages, tools=None, model="gpt-4"):
+        self.call_count += 1
+        if self._responses:
+            return self._responses.pop(0)
+        return LLMResponse(content="done", stop_reason="end_turn", usage=Usage(10, 10))
+
+
+# --- ts 与日 rollup ---------------------------------------------------------
+
+
+def test_ledger_record_adds_utc_ts_and_roundtrips_jsonl(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 12, 16, 10, 30, tzinfo=timezone.utc))
+    ledger = CostLedger(now_fn=clock)
+    ledger.record("gpt-4o-mini", 1000, 500, session_id="s1", phase="building")
+    entry = ledger._entries[-1]
+    assert entry["ts"].startswith("2026-12-16T10:30:00")
+    assert entry["ts"].endswith("+00:00")
+
+    path = tmp_path / "ledger.jsonl"
+    ledger.flush(path)
+    raw = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    assert raw["ts"] == entry["ts"]
+
+    loaded = CostLedger()
+    loaded.load(path)
+    assert loaded.daily_cost_usd("2026-12-16") == pytest.approx(
+        ledger.daily_cost_usd("2026-12-16")
+    )
+    assert loaded.bill()["by_session"] == ledger.bill()["by_session"]
+
+
+def test_old_entries_without_ts_still_load_and_are_excluded_from_daily_rollup(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy.jsonl"
+    legacy = {
+        "model": "gpt-4o-mini",
+        "input_tokens": 1000,
+        "output_tokens": 500,
+        "cost": 0.00045,
+        "session_id": "s-old",
+        "phase": "building",
+        "tool_name": None,
+        "workflow_id": None,
+        "node_id": None,
+        "depth": None,
+        "edge": None,
+    }
+    path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    ledger = CostLedger()
+    ledger.load(path)
+    assert ledger.daily_cost_usd("2026-12-16") == 0.0
+    assert ledger.bill()["by_session"]["s-old"]["tokens"] == 1500
+    assert ledger.total() == pytest.approx(0.00045)
+
+
+def test_daily_rollup_splits_by_utc_day_and_reports_snapshot() -> None:
+    clock = _Clock(datetime(2026, 12, 16, 23, 59, tzinfo=timezone.utc))
+    ledger = CostLedger(now_fn=clock)
+    # gpt-4o: 200k input = 200000/1e6 * 2.50 = $0.50
+    ledger.record("gpt-4o", 200_000, 0, session_id="s1", phase="building")
+    clock.dt = datetime(2026, 12, 17, 0, 1, tzinfo=timezone.utc)
+    ledger.record("gpt-4o", 400_000, 0, session_id="s1", phase="building")
+
+    assert ledger.daily_cost_usd("2026-12-16") == pytest.approx(0.5)
+    assert ledger.daily_cost_usd("2026-12-17") == pytest.approx(1.0)
+    assert ledger.daily_cost_usd() == pytest.approx(1.0)  # clock is now day 2
+    snap = ledger.daily_budget_snapshot("2026-12-16")
+    assert snap["date"] == "2026-12-16"
+    assert snap["used_usd"] == pytest.approx(0.5)
+    assert snap["enforced"] is False
+    assert snap["remaining_usd"] is None
+    assert snap["unattributed"]["tokens"] == 200_000
+
+
+# --- reserve / 日预算 -------------------------------------------------------
+
+
+def test_daily_budget_reserve_release_and_reject_with_explicit_reason() -> None:
+    clock = _Clock(datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=1.0, now_fn=clock)
+
+    first = ledger.reserve_daily_usd(0.6, label="call-1")
+    assert first.enforced is True
+    assert ledger.reserved_usd() == pytest.approx(0.6)
+    assert ledger.available_usd() == pytest.approx(0.4)
+
+    with pytest.raises(DailyBudgetExceeded) as excinfo:
+        ledger.reserve_daily_usd(0.6, label="call-2")
+    exc = excinfo.value
+    assert exc.code == "daily_usd_budget_exceeded"
+    assert exc.day == "2026-12-16"
+    assert exc.used_usd == pytest.approx(0.0)
+    assert exc.reserved_usd == pytest.approx(0.6)
+    assert exc.requested_usd == pytest.approx(0.6)
+    assert exc.limit_usd == pytest.approx(1.0)
+    assert exc.label == "call-2"
+    message = str(exc)
+    assert "daily USD budget exceeded" in message
+    assert "2026-12-16" in message
+    assert "used $0.000000" in message and "limit $1.000000" in message
+    assert exc.to_dict()["reason"] == "daily_usd_budget_exceeded"
+    # 被拒的预扣不得泄漏
+    assert ledger.reserved_usd() == pytest.approx(0.6)
+
+    ledger.release_daily_reservation(first)
+    assert ledger.reserved_usd() == pytest.approx(0.0)
+    # 恰好用满上限允许；超出拒绝
+    exact = ledger.reserve_daily_usd(1.0)
+    assert exact.amount_usd == pytest.approx(1.0)
+    ledger.release_daily_reservation(exact)
+    with pytest.raises(DailyBudgetExceeded):
+        ledger.reserve_daily_usd(1.0001)
+
+    # 实际记账进入当日 used；用满后新调用被拒
+    ledger.record("gpt-4o", 400_000, 0, session_id="s1", phase="building")  # $1.00
+    assert ledger.daily_cost_usd() == pytest.approx(1.0)
+    with pytest.raises(DailyBudgetExceeded):
+        ledger.check_daily_budget(label="new-task")
+    with pytest.raises(DailyBudgetExceeded):
+        ledger.reserve_daily_usd(0.0, label="zero-request")
+
+
+def test_daily_budget_zero_limit_is_unlimited_and_non_enforcing() -> None:
+    ledger = CostLedger(daily_usd_limit=0.0, now_fn=_Clock(datetime(2026, 12, 16, tzinfo=timezone.utc)))
+    res = ledger.reserve_daily_usd(999.0, label="unlimited")
+    assert res.enforced is False
+    assert ledger.reserved_usd() == 0.0
+    ledger.record("claude-sonnet-5", 10_000_000, 10_000_000, session_id="s1", phase="building")
+    ledger.check_daily_budget()  # 不抛
+    ledger.release_daily_reservation(res)  # 幂等
+    assert ledger.available_usd() is None
+
+
+def test_daily_budget_resets_on_next_utc_day() -> None:
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=1.0, now_fn=clock)
+    ledger.record("gpt-4o", 400_000, 0, session_id="s1", phase="building")  # $1
+    with pytest.raises(DailyBudgetExceeded):
+        ledger.check_daily_budget()
+    clock.dt = datetime(2026, 12, 17, 0, 0, 1, tzinfo=timezone.utc)
+    ledger.check_daily_budget()  # 新的一天余额恢复
+    res = ledger.reserve_daily_usd(0.5)
+    assert res.day == "2026-12-17"
+    ledger.release_daily_reservation(res)
+
+
+# --- unattributed 桶 --------------------------------------------------------
+
+
+def test_bill_unattributed_bucket_covers_root_calls_without_node_or_workflow() -> None:
+    ledger = CostLedger()
+    ledger.record("gpt-4o-mini", 1000, 500, session_id="web-s1", phase="building")
+    ledger.record(
+        "gpt-4o-mini",
+        2000,
+        1000,
+        session_id="sub-1",
+        phase="building",
+        workflow_id="wf1",
+        node_id="n1",
+        depth=0,
+        edge="<root>->n1",
+    )
+    bill = ledger.bill()
+    assert bill["unattributed"]["tokens"] == 1500
+    expected = (1000 / 1_000_000) * 0.15 + (500 / 1_000_000) * 0.60
+    assert bill["unattributed"]["cost"] == pytest.approx(expected, abs=1e-9)
+    assert bill["unattributed"]["estimated"] is False
+    # attributed 的调用不进 unattributed；既有四维桶仍不含无键记录
+    assert set(bill["by_node"].keys()) == {"n1"}
+    assert bill["by_session"]["web-s1"]["tokens"] == 1500
+
+
+# --- preflight 前移：真正调用前拦下 ------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_loop_rejects_run_before_any_llm_call_when_daily_budget_exhausted() -> None:
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=0.5, now_fn=clock)
+    ledger.record("gpt-4o", 1_000_000, 0, session_id="seed", phase="building")  # $2.50
+    llm = CountingLLM([LLMResponse(content="never")])
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+
+    with pytest.raises(DailyBudgetExceeded) as excinfo:
+        await loop.run([Message(role="user", content="hi")])
+
+    assert llm.call_count == 0
+    assert "daily USD budget exceeded" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_loop_blocks_second_llm_call_before_dispatch_when_budget_runs_out() -> None:
+    """预算在第一次调用后超限 → 第二次迭代在 ``_call_llm`` 之前被拦下。"""
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    # 第一次调用 gpt-4o-mini 1000 in + 1000 out = $0.00075 > limit 0.0005
+    ledger = CostLedger(daily_usd_limit=0.0005, now_fn=clock)
+    llm = CountingLLM([
+        LLMResponse(
+            content="part",
+            stop_reason="max_tokens",
+            usage=Usage(input_tokens=1000, output_tokens=1000),
+        ),
+        LLMResponse(content="should not be called", stop_reason="end_turn"),
+    ])
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+
+    with pytest.raises(DailyBudgetExceeded):
+        await loop.run([Message(role="user", content="hi")])
+
+    assert llm.call_count == 1
+    assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_loop_releases_reservation_when_llm_call_raises() -> None:
+    ledger = CostLedger(daily_usd_limit=1.0, now_fn=_Clock(datetime(2026, 12, 16, tzinfo=timezone.utc)))
+
+    class FailingLLM:
+        model = "gpt-4o-mini"
+
+        async def chat(self, messages, tools=None, model="gpt-4"):
+            raise RuntimeError("provider down")
+
+    loop = AgentLoop(
+        llm=FailingLLM(),
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    with pytest.raises(RuntimeError, match="provider down"):
+        await loop.run([Message(role="user", content="hi")])
+    assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_loop_preflight_blocks_next_call_when_workflow_budget_exceeded(tmp_path: Path) -> None:
+    """workflow 四维预算在第一次调用后超限 → 下一次 LLM 调用前被拦下。"""
+    config = AsterwyndConfig()
+    config = _with_workflow_budget(config, max_total_tokens=100)
+    llm = CountingLLM([
+        LLMResponse(
+            content="part",
+            stop_reason="max_tokens",
+            usage=Usage(input_tokens=60, output_tokens=60),
+        ),
+        LLMResponse(content="must not run", stop_reason="end_turn"),
+    ])
+    manager = SubAgentManager(
+        llm=llm,
+        config=config,
+        parent_mode=AgentMode.BUILD,
+        workspace_policy=WorkspacePolicy(workspace_root=tmp_path),
+        cost_ledger=CostLedger(),
+    )
+    spec = {
+        "goal": "g",
+        "nodes": [{"id": "n0", "kind": "subagent", "task": "t0"}],
+        "edges": [],
+    }
+    result = await WorkflowScheduler(manager).run(parse_workflow_spec(spec))
+    assert result["status"] == "budget_exceeded"
+    assert result["budget"]["exceeded_dimension"] == "tokens"
+    assert llm.call_count == 1
+
+
+# --- 新任务 / workflow 分派前拒绝 -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_subagent_admission_rejects_new_run_when_daily_budget_exhausted(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=0.1, now_fn=clock)
+    ledger.record("gpt-4o", 1_000_000, 0, session_id="seed", phase="building")
+    llm = CountingLLM([LLMResponse(content="never")])
+    manager = SubAgentManager(
+        llm=llm,
+        config=AsterwyndConfig(),
+        parent_mode=AgentMode.BUILD,
+        workspace_policy=WorkspacePolicy(workspace_root=tmp_path),
+        cost_ledger=ledger,
+    )
+    created = manager.create_subagent(name="worker")
+    with pytest.raises(DailyBudgetExceeded) as excinfo:
+        await manager.run_subagent(subagent_id=created["subagent_id"], task="do it")
+    assert "daily USD budget exceeded" in str(excinfo.value)
+    assert llm.call_count == 0
+    # 被拒的新任务不留下 run record
+    assert manager._sessions[created["subagent_id"]].runs == []
+
+
+@pytest.mark.asyncio
+async def test_workflow_dispatch_rejects_before_dispatch_when_daily_budget_exhausted(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=0.1, now_fn=clock)
+    ledger.record("gpt-4o", 1_000_000, 0, session_id="seed", phase="building")
+    llm = CountingLLM([LLMResponse(content="never")])
+    manager = SubAgentManager(
+        llm=llm,
+        config=AsterwyndConfig(),
+        parent_mode=AgentMode.BUILD,
+        workspace_policy=WorkspacePolicy(workspace_root=tmp_path),
+        cost_ledger=ledger,
+    )
+    spec = {
+        "goal": "g",
+        "nodes": [{"id": "n0", "kind": "subagent", "task": "t0"}],
+        "edges": [],
+    }
+    result = await WorkflowScheduler(manager).run(parse_workflow_spec(spec))
+    assert result["status"] == "budget_exceeded"
+    assert result["budget"]["exceeded"] is True
+    assert result["budget"]["exceeded_dimension"] == "daily_usd"
+    assert "daily USD budget exceeded" in result["budget"]["reason"]
+    assert llm.call_count == 0
+
+
+def _with_workflow_budget(config: AsterwyndConfig, **overrides):
+    import dataclasses
+
+    budget = WorkflowBudgetConfig(**overrides)
+    workflow = dataclasses.replace(config.subagents.workflow, budget=budget)
+    subagents = dataclasses.replace(config.subagents, workflow=workflow)
+    return dataclasses.replace(config, subagents=subagents)
+
+
+@pytest.mark.asyncio
+async def test_loop_respects_outstanding_reservation_before_llm_call() -> None:
+    """其他分派持有的预扣会占用余额：新调用不得越过预扣后的剩余额度。"""
+    ledger = CostLedger(
+        daily_usd_limit=0.01,
+        now_fn=_Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)),
+    )
+    held = ledger.reserve_daily_usd(0.01, label="in-flight-task")
+    llm = CountingLLM([LLMResponse(content="never")])
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    with pytest.raises(DailyBudgetExceeded) as excinfo:
+        await loop.run([Message(role="user", content="hi")])
+    assert excinfo.value.reserved_usd == pytest.approx(0.01)
+    assert llm.call_count == 0
+    ledger.release_daily_reservation(held)
+    assert ledger.reserved_usd() == 0.0

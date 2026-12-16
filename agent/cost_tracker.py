@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from itertools import count
 from pathlib import Path
+from typing import Callable
 
 _logger = logging.getLogger("asterwynd.cost_tracker")
 
@@ -120,6 +124,75 @@ def format_cost(cost: float | None) -> str:
     return f"${cost:.4f}"
 
 
+#: 全局 USD 日预算拒绝的结构化 reason（web error / envelope 共用）。
+DAILY_BUDGET_REASON = "daily_usd_budget_exceeded"
+
+
+class DailyBudgetExceeded(RuntimeError):
+    """全局 USD 日预算不足或已超限（change ``supervisor-s1-cost-gates``）。
+
+    异常属性保留 day / used / reserved / requested / limit，调用方可给用户返回
+    明确原因；``str(exc)`` 同时是人类可读句子（含日期、四项金额与可选 scope）。
+    """
+
+    code = DAILY_BUDGET_REASON
+
+    def __init__(
+        self,
+        *,
+        day: str,
+        used_usd: float,
+        reserved_usd: float,
+        requested_usd: float,
+        limit_usd: float,
+        label: str | None = None,
+    ) -> None:
+        self.day = day
+        self.used_usd = float(used_usd)
+        self.reserved_usd = float(reserved_usd)
+        self.requested_usd = float(requested_usd)
+        self.limit_usd = float(limit_usd)
+        self.label = label
+        scope = f" ({label})" if label else ""
+        if self.requested_usd <= 1e-12:
+            detail = (
+                f"used ${self.used_usd:.6f} + reserved ${self.reserved_usd:.6f} "
+                f">= limit ${self.limit_usd:.6f}"
+            )
+        else:
+            detail = (
+                f"used ${self.used_usd:.6f} + reserved ${self.reserved_usd:.6f} "
+                f"+ requested ${self.requested_usd:.6f} > limit ${self.limit_usd:.6f}"
+            )
+        super().__init__(
+            f"daily USD budget exceeded for {day} UTC{scope}: {detail}"
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "reason": self.code,
+            "dimension": "daily_usd",
+            "day": self.day,
+            "used_usd": round(self.used_usd, 9),
+            "reserved_usd": round(self.reserved_usd, 9),
+            "requested_usd": round(self.requested_usd, 9),
+            "limit_usd": self.limit_usd,
+            "label": self.label,
+            "message": str(self),
+        }
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    """一次分派前的日预算预扣凭证（``release_daily_reservation`` 释放）。"""
+
+    reservation_id: str
+    amount_usd: float
+    day: str
+    label: str | None = None
+    enforced: bool = True
+
+
 #: 四维分桶值的 round 位数（Q16：与 envelope ``total_cost`` 的 9 位对齐）。
 BUCKET_ROUND = 9
 
@@ -156,10 +229,29 @@ class CostLedger:
     D3/Q12/Q16）。
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        daily_usd_limit: float = 0.0,
+        reserve_usd_per_call: float = 0.0,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
+        limit = float(daily_usd_limit or 0.0)
+        reserve = float(reserve_usd_per_call or 0.0)
+        if limit < 0:
+            raise ValueError("daily_usd_limit must be non-negative (0 = unlimited)")
+        if reserve < 0:
+            raise ValueError("reserve_usd_per_call must be non-negative")
         self._entries: list[dict] = []
         self._total_cost: float = 0.0
         self._flushed_count: int = 0
+        #: 全局 USD 日预算上限；0 = 不限（默认，恢复既有行为）。
+        self.daily_usd_limit = limit
+        #: 每次 LLM 调用预扣时在 prompt 估算之外追加的固定 USD 预留额（0 = 不加）。
+        self.reserve_usd_per_call = reserve
+        self._now_fn = now_fn or time.time
+        self._reservations: dict[str, BudgetReservation] = {}
+        self._reservation_seq = count(1)
 
     def record(
         self,
@@ -176,6 +268,7 @@ class CostLedger:
         edge: str | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        ts: str | None = None,
     ) -> None:
         cost = compute_cost(model, input_tokens, output_tokens)
         # 四维归因的 cost 走 cache-aware 四档定价（Q12：否则 by_node/by_edge 与
@@ -200,6 +293,7 @@ class CostLedger:
             "node_id": node_id,
             "depth": depth,
             "edge": edge,
+            "ts": ts if ts is not None else self._now_datetime().isoformat(),
         }
         self._entries.append(entry)
         if cost is not None:
@@ -207,6 +301,210 @@ class CostLedger:
 
     def total(self) -> float:
         return self._total_cost
+
+    # -- 时间戳 / 日 rollup / 预扣（change supervisor-s1-cost-gates） ----------
+
+    def _now_datetime(self) -> datetime:
+        return datetime.fromtimestamp(float(self._now_fn()), tz=timezone.utc)
+
+    @staticmethod
+    def _day_from_datetime(value: datetime) -> str:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).date().isoformat()
+
+    def _normalize_day(self, day: date | datetime | str | None = None) -> str:
+        if day is None:
+            return self._day_from_datetime(self._now_datetime())
+        if isinstance(day, datetime):
+            return self._day_from_datetime(day)
+        if isinstance(day, date):
+            return day.isoformat()
+        text = str(day).strip()
+        if not text:
+            return self._day_from_datetime(self._now_datetime())
+        if len(text) == 10:
+            return date.fromisoformat(text).isoformat()
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return self._day_from_datetime(parsed)
+
+    @staticmethod
+    def _entry_day(entry: dict) -> str | None:
+        raw = entry.get("ts")
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).date().isoformat()
+
+    @staticmethod
+    def _entry_cached_cost(entry: dict) -> tuple[float, bool]:
+        raw = entry.get("cost_cached")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw), bool(entry.get("cost_known", True))
+        estimate = compute_cost_cached(
+            str(entry.get("model") or "unknown"),
+            int(entry.get("input_tokens") or 0),
+            int(entry.get("cache_read_tokens") or 0),
+            int(entry.get("cache_write_tokens") or 0),
+            int(entry.get("output_tokens") or 0),
+        )
+        return estimate.cost, estimate.known
+
+    def entries_for_day(self, day: date | datetime | str | None = None) -> list[dict]:
+        day_key = self._normalize_day(day)
+        return [e for e in self._entries if self._entry_day(e) == day_key]
+
+    def daily_cost_usd(self, day: date | datetime | str | None = None) -> float:
+        """某 UTC 日的累计 LLM 美元成本（cache-aware；旧条目缺 ts 不计入）。
+
+        ``cost_cached`` 是含 cache 四档、未知模型按均值估算的口径——与
+        ``$/resolved-task`` 的 cache-aware 计价一致，且未知模型不会静默记 0。
+        """
+        total = 0.0
+        for entry in self.entries_for_day(day):
+            cost, _known = self._entry_cached_cost(entry)
+            total += cost
+        return total
+
+    #: 语义别名（与 daily_cost_usd 同口径）。
+    def daily_spend_usd(self, day: date | datetime | str | None = None) -> float:
+        return self.daily_cost_usd(day)
+
+    def daily_unattributed(self, day: date | datetime | str | None = None) -> dict:
+        bucket = {"tokens": 0, "cost": 0.0, "estimated": False}
+        for entry in self.entries_for_day(day):
+            if entry.get("workflow_id") is not None or entry.get("node_id") is not None:
+                continue
+            bucket["tokens"] += int(entry.get("input_tokens") or 0) + int(
+                entry.get("output_tokens") or 0
+            )
+            cost, known = self._entry_cached_cost(entry)
+            bucket["cost"] += cost
+            if not known:
+                bucket["estimated"] = True
+        bucket["cost"] = round(bucket["cost"], BUCKET_ROUND)
+        return bucket
+
+    def reserved_usd(self, day: date | datetime | str | None = None) -> float:
+        day_key = self._normalize_day(day)
+        return sum(
+            r.amount_usd for r in self._reservations.values() if r.day == day_key
+        )
+
+    def available_usd(self, day: date | datetime | str | None = None) -> float | None:
+        if self.daily_usd_limit <= 0:
+            return None
+        day_key = self._normalize_day(day)
+        remaining = (
+            self.daily_usd_limit
+            - self.daily_cost_usd(day_key)
+            - self.reserved_usd(day_key)
+        )
+        return max(remaining, 0.0)
+
+    def daily_budget_snapshot(self, day: date | datetime | str | None = None) -> dict:
+        day_key = self._normalize_day(day)
+        used = self.daily_cost_usd(day_key)
+        reserved = self.reserved_usd(day_key)
+        limit = self.daily_usd_limit
+        remaining = (
+            max(limit - used - reserved, 0.0) if limit > 0 else None
+        )
+        return {
+            "date": day_key,
+            "enforced": limit > 0,
+            "limit_usd": limit,
+            "used_usd": round(used, BUCKET_ROUND),
+            "reserved_usd": round(reserved, BUCKET_ROUND),
+            "remaining_usd": (
+                round(remaining, BUCKET_ROUND) if remaining is not None else None
+            ),
+            "unattributed": self.daily_unattributed(day_key),
+        }
+
+    def check_daily_budget(
+        self,
+        *,
+        day: date | datetime | str | None = None,
+        label: str | None = None,
+    ) -> None:
+        """仅检查日预算当前是否已无余额（不预扣）；``0`` 上限 = 不限。"""
+        if self.daily_usd_limit <= 0:
+            return
+        day_key = self._normalize_day(day)
+        used = self.daily_cost_usd(day_key)
+        reserved = self.reserved_usd(day_key)
+        if self.daily_usd_limit - used - reserved <= 1e-12:
+            raise DailyBudgetExceeded(
+                day=day_key,
+                used_usd=used,
+                reserved_usd=reserved,
+                requested_usd=0.0,
+                limit_usd=self.daily_usd_limit,
+                label=label,
+            )
+
+    def reserve_daily_usd(
+        self,
+        amount_usd: float = 0.0,
+        *,
+        label: str | None = None,
+        day: date | datetime | str | None = None,
+    ) -> BudgetReservation:
+        """分派前预扣 ``amount_usd`` 美元；余额不足时抛 ``DailyBudgetExceeded``。
+
+        判定用 ``used + reserved + requested > limit``（恰好到上限允许；已无余额
+        则任何新预扣/调用都拒绝）。``limit == 0``（不限）时返回 non-enforced 凭证，
+        保持旧行为。所有状态变更同步完成（asyncio 协作调度下原子）。
+        """
+        day_key = self._normalize_day(day)
+        requested = max(float(amount_usd or 0.0), 0.0)
+        if self.daily_usd_limit <= 0:
+            return BudgetReservation(
+                reservation_id=f"daily-res-{next(self._reservation_seq)}",
+                amount_usd=0.0,
+                day=day_key,
+                label=label,
+                enforced=False,
+            )
+        used = self.daily_cost_usd(day_key)
+        reserved = self.reserved_usd(day_key)
+        remaining = self.daily_usd_limit - used - reserved
+        if remaining <= 1e-12 or requested > remaining + 1e-12:
+            raise DailyBudgetExceeded(
+                day=day_key,
+                used_usd=used,
+                reserved_usd=reserved,
+                requested_usd=requested,
+                limit_usd=self.daily_usd_limit,
+                label=label,
+            )
+        reservation = BudgetReservation(
+            reservation_id=f"daily-res-{next(self._reservation_seq)}",
+            amount_usd=requested,
+            day=day_key,
+            label=label,
+            enforced=True,
+        )
+        self._reservations[reservation.reservation_id] = reservation
+        return reservation
+
+    def release_daily_reservation(
+        self, reservation: BudgetReservation | str | None
+    ) -> None:
+        if reservation is None:
+            return
+        rid = (
+            reservation.reservation_id
+            if isinstance(reservation, BudgetReservation)
+            else str(reservation)
+        )
+        self._reservations.pop(rid, None)
 
     def bill(self, *, workflow_id: str | None = None) -> dict:
         """Return per-dimension aggregation.
@@ -231,6 +529,7 @@ class CostLedger:
         by_node: dict[str, dict] = {}
         by_depth: dict[str, dict] = {}
         by_edge: dict[str, dict] = {}
+        unattributed: dict = {"tokens": 0, "cost": 0.0, "estimated": False}
         for e in self._entries:
             for dim, key in (
                 (by_session, e["session_id"]),
@@ -241,6 +540,17 @@ class CostLedger:
                 bucket["tokens"] += e["input_tokens"] + e["output_tokens"]
                 if e["cost"] is not None:
                     bucket["cost"] += e["cost"]
+            # 无 node/run（workflow/node）归因键的调用（根 loop / Web / CLI 等）
+            # 进全局 ``unattributed`` 桶，不再只散落在 legacy 三维里；既有四维
+            # 归因维度仍保持「无键不进桶」的兼容语义（by_node 等不变）。
+            if e.get("workflow_id") is None and e.get("node_id") is None:
+                unattributed["tokens"] += int(e.get("input_tokens") or 0) + int(
+                    e.get("output_tokens") or 0
+                )
+                cached_cost, known = self._entry_cached_cost(e)
+                unattributed["cost"] += cached_cost
+                if not known:
+                    unattributed["estimated"] = True
             # 四维归因：键缺失（None）的记录不进桶——不带归因键 = 不进任何归因维度。
             # 指定 workflow_id 时先按它过滤，避免跨 workflow 的桶键重名串账。
             if workflow_id is not None and e.get("workflow_id") != workflow_id:
@@ -264,6 +574,7 @@ class CostLedger:
         for dim in (by_workflow, by_node, by_depth, by_edge):
             for bucket in dim.values():
                 bucket["cost"] = round(bucket["cost"], BUCKET_ROUND)
+        unattributed["cost"] = round(unattributed["cost"], BUCKET_ROUND)
         return {
             "by_session": by_session,
             "by_phase": by_phase,
@@ -272,6 +583,7 @@ class CostLedger:
             "by_node": by_node,
             "by_depth": by_depth,
             "by_edge": by_edge,
+            "unattributed": unattributed,
         }
 
     def flush(self, path: str | Path) -> None:

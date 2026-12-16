@@ -23,6 +23,7 @@ from agent.config import (
     AsterwyndConfig,
     append_sidecar_workspace,
 )
+from agent.cost_tracker import CostLedger, DailyBudgetExceeded
 from agent.llm import HTTP_BODY_ATTRIBUTE
 from agent.loop import AgentLoop
 from agent.message import Message, extract_text, repair_tool_call_pairing
@@ -1639,10 +1640,21 @@ class SessionManager:
         workspace_root: Path | None = None,
         allowed_workspaces: list[Path] | None = None,
         sidecar_path: Path | None = None,
+        cost_ledger: CostLedger | None = None,
     ):
         self._sessions: dict[str, AgentSession] = {}
         self.debug_enabled = debug_enabled
         self.config = config or AsterwyndConfig()
+        # 全局成本账本（change supervisor-s1-cost-gates）：Web 全部会话 / 子 agent
+        # / 群聊记忆 review 共享同一个 ledger；日预算按 ledger.ts 的 UTC 日归集。
+        self.cost_ledger = (
+            cost_ledger
+            if cost_ledger is not None
+            else CostLedger(
+                daily_usd_limit=self.config.cost_budget.daily_usd,
+                reserve_usd_per_call=self.config.cost_budget.reserve_usd_per_call,
+            )
+        )
         self.workspace_root = workspace_root
         # 主 workspace：CLI --workspace 或启动目录（CLI 同语义）。
         self.primary_workspace = (workspace_root or Path.cwd()).resolve()
@@ -1934,6 +1946,7 @@ class SessionManager:
             workspace_policy=workspace_policy,
             parent_mode=run_config.mode,
             sandbox=sandbox,
+            cost_ledger=self.cost_ledger,
         )
         skill_runtime = SkillRuntime.from_roots(self.config.skills.roots)
 
@@ -1954,6 +1967,7 @@ class SessionManager:
             persistent_memory=persona_memory,
             expose_question_tool=expose_question_tool,
             session_kind=kind,
+            cost_ledger=self.cost_ledger,
         )
         session = AgentSession(
             session_id,
@@ -2460,6 +2474,12 @@ class SessionManager:
             nonlocal done_event
             agent_run_started = False
             try:
+                # 新任务准入：日预算已耗尽时在写用户消息 / 调 LLM 之前拒绝，
+                # 返回明确原因（error event code=daily_usd_budget_exceeded）。
+                ledger = getattr(session.agent, "cost_ledger", None)
+                budget_checker = getattr(ledger, "check_daily_budget", None)
+                if callable(budget_checker):
+                    budget_checker(label=f"web_session:{session.session_id}")
                 if images:
                     from agent.message import TextBlock
                     from agent.uploads import (
@@ -2502,8 +2522,14 @@ class SessionManager:
                 web_trace.finalize("cancelled")
                 raise
             except Exception as exc:
-                logger.exception("Session run failed")
+                if isinstance(exc, DailyBudgetExceeded):
+                    logger.warning("Session run rejected by budget: %s", exc)
+                else:
+                    logger.exception("Session run failed")
                 error_data = {"message": f"{type(exc).__name__}: {exc}"}
+                if isinstance(exc, DailyBudgetExceeded):
+                    error_data["code"] = exc.code
+                    error_data["reason"] = exc.to_dict()
                 body = getattr(exc, HTTP_BODY_ATTRIBUTE, "")
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 if isinstance(status, int):

@@ -1,0 +1,121 @@
+# Design: Supervisor S1 补闸——ledger ts、Web 记账与全局 USD 日预算
+
+## Context
+
+基线 `b6de3855` 上：
+
+- `CostLedger.record`（`agent/cost_tracker.py`）记录 model/token/cost/cache/归因键，但 entry 无 `ts`，不能按日聚合；
+- `AgentLoop` 只在 `_record_llm_cost` 中记录调用后成本，没有在 `_call_llm` 前判定 budget；
+- 全局只有 `WorkflowBudget`（单 workflow）与 `BudgetTracker`（单 subagent run），没有跨 run / workflow 的 USD 日上限与调用前 reserve；
+- Web `SessionManager` 构造 `AgentLoop`/`SubAgentManager` 时不传 `cost_ledger`，导致 Web 侧零记账；无 node/run 归因键的调用在 `bill()` 中被四维归因维度忽略；
+- benchmark 的 `$/resolved-task` 由 `TaskResult` 的 token 字段独立计算（`benchmarks/statistics.py`、`benchmarks/report.py`），不能因 ledger/预算改动而破坏。
+
+## Goals / Non-Goals
+
+**Goals**
+
+- ledger 每条 entry 带 UTC `ts`，支持按 UTC 日 cache-aware rollup；
+- 无 node/run 归因的调用进入 `bill()["unattributed"]`，且既有三维/四维账单不变；
+- 新增全局 USD 日预算（跨 run/workflow）与分派前 reserve，超限调用/新任务被拒并携带明确原因；
+- preflight 位于 `_call_llm` 之前；Web 侧接入共享 `CostLedger`，所有预算阈值默认 0 = 不限/可回退；
+- `$/resolved-task` 与 72 任务 benchmark 契约保持可计算、兼容。
+
+**Non-Goals**
+
+- 不做 `Message.source`、Thread、Router、Trigger、Watchdog（S2/S3）；
+- 不做跨进程分布式锁 / ledger seq allocator / 文件轮转；
+- 不改 `WorkflowBudget` 默认值、四维语义、stop_new/drain 语义；
+- 不引入外部计费/配额服务，不修改 benchmark 报告 schema。
+
+## Decisions
+
+### Decision 1: `ts` 为 UTC ISO-8601，日 rollup 固定按 UTC 日
+
+`CostLedger.record` 写 `ts = datetime.now(timezone.utc).isoformat()`（默认），并接受可选 `ts=` 与构造参数 `now_fn` 用于确定性测试。`daily_cost_usd(day)` 将 `ts` 解析后转 UTC 取日期，默认 `day=None` 用当前 UTC 日；成本口径使用 `cost_cached`/`compute_cost_cached`（cache 四档、未知模型按价表均值估算，不静默记 0）。旧 JSONL 条目缺 `ts` 可 load、可参与 legacy `total()/bill()`，但不计入按日 rollup。
+
+理由：UTC 日界避免本机时区/夏令时漂移；cache-aware 口径与 benchmark 成本计算一致。备选「按本地时区日界」会在跨时区运行/测试中不确定，否决。
+
+### Decision 2: 日预算与预扣状态放在共享 `CostLedger`
+
+在 `CostLedger` 上增加 `daily_usd_limit`（默认 0 = 不限）、`reserve_usd_per_call`（默认 0）、`_reservations: dict[str, BudgetReservation]` 与同步方法 `reserve_daily_usd(amount, label=...)` / `release_daily_reservation(token)` / `check_daily_budget()` / `available_usd()` / `reserved_usd()` / `daily_budget_snapshot()`。预扣判定：`remaining = limit - used - reserved`；`remaining <= 1e-12` 或 `requested > remaining + 1e-12` 时抛 `DailyBudgetExceeded`；恰好等于上限允许。`limit == 0` 返回 non-enforced 凭证，不记录预扣、不改变行为。所有对 `_entries`/`_reservations` 的状态变更同步完成（asyncio 协作调度下原子）。
+
+理由：`CostLedger` 已经是 root loop / SubAgentManager / workflow / benchmark 的共享对象，挂在这里无需引入第二套全局单例或改造所有调用链；Web `SessionManager` 创建一个实例即可跨 session/run/workflow 共享。备选「新建全局 BudgetManager」需要每个构造点额外传参且容易漏接，否决。
+
+### Decision 3: `unattributed` 桶作为 `bill()` 的新顶层键
+
+`bill()` 保留既有 `by_session`/`by_phase`/`by_tool` 与 `by_workflow`/`by_node`/`by_depth`/`by_edge` 语义（无归因键记录仍不进四维桶）；新增 `unattributed = {tokens, cost, estimated}`，累计 `workflow_id is None and node_id is None` 的 entry（根 loop/Web/CLI 等）。`daily_unattributed(day)` 与 `daily_budget_snapshot(day)["unattributed"]` 提供按日视图。
+
+理由：兼容铁律测试锁定 `by_node == {}`（无键记录）且 JSONL 历史依赖三维账单字节稳定；新增独立桶既满足「无 node/run 归属也要能记账」又不破坏既有聚合。
+
+### Decision 4: 预算 preflight 前移到 `_call_llm` 之前，入口任务准入同步检查
+
+- `AgentLoop.run` 入口调用 `_preflight_run_budget()`：日预算已无余额时在写任何消息/调 provider 前抛 `DailyBudgetExceeded`。
+- `AgentLoop._run` 每轮在 `await self._call_llm(...)` 之前调用 `_preflight_budget_before_llm(contextualized, tools)`：
+  1. 通过 `SubAgentManager.check_workflow_budget_before_llm()` 委派当前 workflow 调度器的 `preflight_llm_call_budget()`（`_raise_if_budget_exceeded`），超限在调用前抛 `WorkflowBudgetExceeded`；
+  2. 若日预算启用，估算 prompt tokens（`MemoryManager.count_tokens(messages)` + tools schema 字符数/4）用 `compute_cost_cached(model, prompt_tokens, 0, 0, 0).cost + reserve_usd_per_call` 作为预扣额，调用 `reserve_daily_usd(...)`；不足在调用前抛 `DailyBudgetExceeded`；
+  3. 预扣凭证在包含 `_call_llm`/`after_llm_call`/`_record_llm_cost` 的 `try/finally` 中释放，保证成功/异常/取消均不泄漏。
+- 入口准入：`SubAgentManager._check_admission` 在创建 run record 前 `check_daily_budget`；`WorkflowScheduler._dispatch` 在 `state.status=started` 前检查日预算，失败时 `_mark_budget_stop("daily_usd")`、记录 `_budget_detail` 与 `diagnostics.daily_budget`、返回 False（envelope `status=budget_exceeded`，`budget.reason` 可读）；foreach 子项经 manager 准入；Web `run_session` 的 `run_agent` 在 append 用户消息前检查，失败走既有 error/done(error) 事件路径并带 `code=daily_usd_budget_exceeded` 与结构化 `reason`。
+
+理由：只在记账后检查无法阻止已经发出的下一次 provider 调用，也无法阻止并发任务同时通过检查；在调用/派发前预扣把超卖窗口收窄到单进程同步段。入口检查让「新任务」在产生副作用（写用户消息/创建 run record）前就被拒绝。
+
+### Decision 5: 配置与回退
+
+新增顶层配置段 `cost_budget`，字段 `daily_usd` 与 `reserve_usd_per_call` 默认均为 `0`；解析走 `_require_section` + `_parse_non_negative_float`，显式 null/负数/bool/字符串拒绝（与 workflow budget 的 `0 = 不限、null 拒绝` 一致）。`daily_usd = 0` 即完全回退到既有行为；示例见 `asterwynd.example.yaml`，说明见 `docs/architecture.md`。
+
+理由：沿用 issue #196 / workflow-budget 的「默认无上限、显式才设限」口径与严格解析；提供零成本回退开关。
+
+### Decision 6: Web 全局共享 ledger 与显式拒绝原因
+
+`SessionManager.__init__` 创建 `self.cost_ledger = CostLedger(daily_usd_limit=config.cost_budget.daily_usd, reserve_usd_per_call=...)`（支持显式注入 `cost_ledger=` 便于测试），并在 `_create_session` 中传给 `SubAgentManager` 与 `AgentLoop`；`TeamService` 从 `manager.cost_ledger` 继承并注入记忆 review。Web 新 run 被拒时 `error_data` 格式保持既有 `message`（`DailyBudgetExceeded: ...`），附加 `code="daily_usd_budget_exceeded"` 与 `reason=exc.to_dict()`；`done` 仍为 `stop_reason="error"`，`resume_snapshot` 未消费、用户消息未写入。CLI `agent/main.py` 构造 ledger 时读取 `cost_budget`，并在 `_run_agent_with_cli_streaming` 捕获 `DailyBudgetExceeded` 输出 `【预算拒绝】...` 返回 `RunResult(StopReason.ERROR, error=...)`。
+
+理由：Web 是 Supervisor 运行面；共享 ledger 使所有会话/子任务/群聊 review 在同一日预算内记账；`code/reason` 让前端/调试与测试能识别具体拒绝原因，不改变既有错误事件基本形状。
+
+### Decision 7: 保持 benchmark `$/resolved-task` 与旧条目兼容
+
+不修改 `TaskResult`/报告/统计口径；`CostLedger` 新增字段全部 additive，默认 `daily_usd=0` 时 benchmark `CostLedger()` 行为不变（仅 entry 多 `ts`）。新增兼容回归验证 `cost_per_resolved` / `cost_per_resolved_summary` 数值不变，并验证 ledger 按日成本与同组 token 的 cache-aware 总额一致。
+
+## Interfaces & Data
+
+- `CostLedger(..., daily_usd_limit=0.0, reserve_usd_per_call=0.0, now_fn=None)`
+  - `record(..., ts: str | None = None)` → entry 新增 `"ts"`
+  - `daily_cost_usd(day=None) -> float` / `daily_spend_usd(day=None) -> float`
+  - `daily_unattributed(day=None) -> dict`
+  - `daily_budget_snapshot(day=None) -> dict`
+  - `reserve_daily_usd(amount_usd=0.0, *, label=None, day=None) -> BudgetReservation`
+  - `release_daily_reservation(reservation) -> None`
+  - `check_daily_budget(*, day=None, label=None) -> None`
+  - `reserved_usd(day=None)` / `available_usd(day=None)`
+- `DailyBudgetExceeded(RuntimeError)`: `.code == "daily_usd_budget_exceeded"`, `.day`, `.used_usd`, `.reserved_usd`, `.requested_usd`, `.limit_usd`, `.label`, `.to_dict()`；`str(exc)` 含 `daily USD budget exceeded for <UTC date> UTC` 与四项金额。
+- `AsterwyndConfig.cost_budget: CostBudgetConfig{daily_usd, reserve_usd_per_call}`。
+- Web error event: `{"type":"error","data":{"message":"DailyBudgetExceeded: ...","code":"daily_usd_budget_exceeded","reason":{...}}}`。
+- Workflow envelope: `status="budget_exceeded"`, `budget.exceeded_dimension="daily_usd"`, `budget.reason`；root node reason 同样携带可读原因；`diagnostics.daily_budget` 为 `exc.to_dict()`。
+
+## Error Handling & Failure Isolation
+
+- `reserve_daily_usd` 被拒不修改 `_reservations`；`release_daily_reservation` 幂等（不存在 id 不报错）。
+- `AgentLoop` 预扣释放位于 `try/finally`；`_call_llm` 抛异常、`after_llm_call` 抛异常、任务取消均释放；预算 preflight 抛异常发生在 `_call_llm` 前，不产生半截请求。
+- Web 预算拒绝走既有 `except Exception` 错误路径，写 error trace、发 error+done(error)，不写用户消息，`agent_run_started=False` 保留 resume snapshot。
+- Workflow 分派被拒不抛未捕获异常，映射为既有 `budget_exceeded` envelope；后续节点在 stop_new 下收敛，不新建 run。
+- `CostLedger.load` 遇到旧条目缺 `ts` 不改写历史（`_flushed_count` 语义不变）；`daily_cost_usd` 忽略无 `ts`/非法 `ts` 条目。
+- 预算拒绝不会把成本记成假 0：成功调用仍由 `_record_llm_cost` 按实际 usage 四档记账；未知模型按 `compute_cost_cached` 均值估算并保留 `estimated`。
+
+## Testing Strategy
+
+- 单元：`tests/agent/test_supervisor_s1_cost_gate.py` 覆盖 `ts` 写入/JSONL 往返/旧条目兼容、UTC 日界 rollup、reserve/release/精确到上限/被拒无泄漏/次日重置/不限模式、`unattributed` 桶与四维兼容、loop 入口与调用前拦截（含第二次迭代）、异常释放、workflow 预算 preflight、subagent/workflow 投递前拒绝。
+- Web：`tests/web_tests/test_supervisor_s1_cost_gate.py` 覆盖 SessionManager 共享 ledger、`ts`/unattributed/daily_cost、flush 路径、配置注入 `daily_usd`、新 run 拒绝事件字段与消息不落库、run 内第二次调用被拒。
+- 配置：`tests/agent/test_config.py` 覆盖默认值、覆盖、负值/bool/字符串/null/非映射拒绝。
+- Benchmark 兼容：`tests/benchmark/test_supervisor_s1_cost_compat.py` 覆盖 `$/resolved-task` 与 ledger 日 rollup 同口径、自托管 0 成本仍可计算。
+- 回归：相关既有测试集 `tests/agent/subagent`、`tests/agent/test_loop.py`、`tests/agent/test_cost_ledger.py`、`tests/agent/test_config.py`、`tests/web_tests`、`tests/benchmark`；CI 最小检查 `openspec validate --all --strict`、瘦项目规则 checker、witnessloop check；benchmark smoke（`benchmark-gate ... --skip-p95`）。
+
+## Risks / Trade-offs
+
+- [Risk] prompt token 估算（chars/4 或 tiktoken）与实际 usage 有偏差，可能过早拒绝或低估预扣。Mitigation：预扣只在 `daily_usd_limit > 0` 时生效；实际成本仍以 usage 记账（cache-aware）；可配置 `reserve_usd_per_call` 覆盖输出余量；限制边界以 `daily_usd > 0` 显式启用。
+- [Risk] 日预算按 UTC 日划分，与用户本地午夜不一致。Mitigation：固定 UTC 并写入文档/测试；需要按本地日可未来扩展配置。
+- [Risk] 共享 `CostLedger` 在单进程内无锁异步安全，跨进程同时写 ledger 仍可能竞争。Mitigation：S1 仅承诺单进程共享（Web SessionManager/CLI 单进程）；跨进程锁/seq allocator 单列后续改造，`flush` 既有 cursor 逻辑不变。
+- [Risk] 旧 `ledger.jsonl` 条目无 `ts`，日 rollup 不计入历史成本。Mitigation：兼容加载并保留 legacy 账单；从本 change 起所有新 entry 均带 `ts`；文档明确边界。
+- [Risk] 在 workflow 节点 loop 内新增 preflight 抛 `WorkflowBudgetExceeded` 会改变多轮迭代节点超限后的收尾状态（从跑完变 `budget_exceeded`）。Mitigation：已有单节点单调用测试不触发；调度器仍通过 `budget_exceeded` envelope 收敛，新增回归验证不会发出下一次 LLM 调用。
+- [Risk] `unattributed` 桶与既有四维桶口径容易被误读。Mitigation：仅新增顶层键，不改四维键；spec/架构文档明确其定义（无 workflow_id 且无 node_id）。
+
+## Open Questions
+
+- 无未决问题；设计阶段待定的「预算是否按本地日」「reserve 金额口径」「拒绝错误形状」已在决策 1/2/4 定稿并在 `reviews/grill-design.md` 记录确认结果。

@@ -68,6 +68,7 @@ from agent.subagent.workflow import (
 )
 from agent.subagent.workflow_budget import WorkflowBudget, WorkflowBudgetExceeded
 from agent.subagent.workflow_store import WorkflowStore
+from agent.cost_tracker import DailyBudgetExceeded
 from agent.trace_recorder import count_failures
 
 if TYPE_CHECKING:
@@ -825,6 +826,7 @@ class WorkflowScheduler:
         self._budget_stop = False
         self._budget_dimension = None
         self._budget_projected_runs = None
+        self._budget_detail = None
         self._consumed_run_ids = set()
         self._consumed_edges = set()
         self._queue_full_runs = 0
@@ -1097,6 +1099,31 @@ class WorkflowScheduler:
         # runs 维度是**预扣**：用预扣后的累计值判定（复用 ``self._runs``，Q4）。
         self._enforce_c4_runs(self._runs + cost)
 
+    def preflight_llm_call_budget(self) -> None:
+        """loop 调用 LLM 前的预算 preflight（change supervisor-s1-cost-gates）。
+
+        四维预算的 tokens/cost/wall_time 由已完成调用累加，因此在真正发起下一次
+        provider 调用前复检：已超限就置 stop_new 并抛 ``WorkflowBudgetExceeded``，
+        保证不会再多花一次钱；异常在 ``SubAgentManager._run_loop`` 映射为 run 的
+        ``budget_exceeded``，最终由调度器收敛为 envelope（不逃出 ``run()``）。
+        """
+        self._raise_if_budget_exceeded(now=time.time())
+
+    def _check_daily_budget_before_dispatch(self, state: NodeState) -> bool:
+        """分派前检查全局 USD 日预算；不足时置 stop_new 并返回 False。"""
+        ledger = getattr(self.manager, "cost_ledger", None)
+        checker = getattr(ledger, "check_daily_budget", None)
+        if not callable(checker):
+            return True
+        try:
+            checker(label=f"workflow:{self.workflow_id}:{state.node.id}")
+        except DailyBudgetExceeded as exc:
+            self._budget_detail = str(exc)
+            self._diagnostics["daily_budget"] = exc.to_dict()
+            self._mark_budget_stop("daily_usd")
+            return False
+        return True
+
     def _enforce_c4_runs(self, projected: int) -> None:
         """C4 ``max_total_runs`` 的**唯一**预扣落点（Q4）。
 
@@ -1185,12 +1212,16 @@ class WorkflowScheduler:
         """
         if state.node.id in self._expired_root_ids():
             state.status = "budget_exceeded"
-            state.reason = f"budget exceeded ({self._budget_dimension or 'unknown'})"
+            state.reason = (
+                self._budget_detail
+                or f"budget exceeded ({self._budget_dimension or 'unknown'})"
+            )
         else:
             state.status = "blocked"
             state.reason = (
                 state.reason
                 or reason
+                or self._budget_detail
                 or "workflow ended before the node became ready"
             )
 
@@ -1361,11 +1392,14 @@ class WorkflowScheduler:
         runs_used = self._runs
         if self._budget_dimension == "runs" and self._budget_projected_runs is not None:
             runs_used = max(runs_used, self._budget_projected_runs)
-        return {
+        summary = {
             "dimensions": budget.dimensions(runs=runs_used),
             "exceeded": self._budget_stop,
             "exceeded_dimension": self._budget_dimension,
         }
+        if self._budget_detail:
+            summary["reason"] = self._budget_detail
+        return summary
 
     # -- 就绪与派发 ---------------------------------------------------------
 
@@ -1669,6 +1703,8 @@ class WorkflowScheduler:
             try:
                 self._check_budget_before_dispatch(state, cost)
             except WorkflowBudgetExceeded:
+                return False
+            if not self._check_daily_budget_before_dispatch(state):
                 return False
         if self._runs + cost > self._eff_limit("max_runs"):
             raise GraphRecursionError(

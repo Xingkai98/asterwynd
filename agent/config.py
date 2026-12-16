@@ -372,6 +372,22 @@ class WorkflowBudgetConfig:
 
 
 @dataclass(frozen=True)
+class CostBudgetConfig:
+    """全局 USD 日预算（change ``supervisor-s1-cost-gates``）。
+
+    - ``daily_usd``：跨 run / workflow 的全局日上限（按 ledger entry ``ts`` 的 UTC
+      日期归集）；默认 ``0 = 不限``（issue #196 口径，显式配置才设闸；置 0 也即
+      回退开关，恢复既有行为）。
+    - ``reserve_usd_per_call``：每次 LLM 调用在按 prompt 估算的成本之外额外预扣的
+      USD 金额；默认 ``0``（只按 prompt 估算预扣并检查剩余额度）。
+
+    两项都走既有的非负解析：显式 ``null`` / 负数 / bool / 非数字被拒绝。
+    """
+    daily_usd: float = 0.0
+    reserve_usd_per_call: float = 0.0
+
+
+@dataclass(frozen=True)
 class WorkflowLimitsConfig:
     """Workflow DSL 的三闸默认值（change ``workflow-dsl-scheduler``，D6/Q5）。
 
@@ -561,6 +577,7 @@ class AsterwyndConfig:
     subagents: SubagentsConfig = field(default_factory=SubagentsConfig)
     web: WebConfig = field(default_factory=WebConfig)
     team: TeamConfig = field(default_factory=TeamConfig)
+    cost_budget: CostBudgetConfig = field(default_factory=CostBudgetConfig)
 
     def __post_init__(self) -> None:
         if not self.modes:
@@ -698,6 +715,9 @@ def _load_yaml_config(
         ),
         web=_parse_web_config(raw.get("web", {}), path),
         team=_parse_team_config(raw.get("team", {}), path),
+        cost_budget=_parse_cost_budget_config(
+            _require_section(raw, "cost_budget", path, "cost_budget"), path
+        ),
     )
 
 
@@ -1608,6 +1628,23 @@ def _parse_timeout_seconds(raw: Any, field_name: str, *, path: Path) -> int:
     if isinstance(raw, bool):
         raise ConfigError(f"{path}: {field_name} must be a positive integer")
     return _validate_positive_int(raw, field_name, path=path)
+
+
+def _parse_cost_budget_config(raw: Any, path: Path) -> CostBudgetConfig:
+    """Parse ``cost_budget`` (0 = unlimited; strict non-negative numbers)."""
+    mapping = _expect_mapping(raw, path, "cost_budget")
+    return CostBudgetConfig(
+        daily_usd=_parse_non_negative_float(
+            mapping.get("daily_usd", 0.0),
+            "cost_budget.daily_usd",
+            path=path,
+        ),
+        reserve_usd_per_call=_parse_non_negative_float(
+            mapping.get("reserve_usd_per_call", 0.0),
+            "cost_budget.reserve_usd_per_call",
+            path=path,
+        ),
+    )
 
 
 def _parse_benchmark_config(raw: Any, path: Path) -> BenchmarkConfig:

@@ -1,0 +1,202 @@
+"""Web 侧 S1 补闸回归：CostLedger 接线、ts、unattributed、日预算拒绝原因。"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from agent.config import AsterwyndConfig, CostBudgetConfig
+from agent.cost_tracker import CostLedger
+from agent.llm import LLMResponse, Usage
+from tests.support.llm_harness import ScriptedLLM
+from web.session import SessionManager
+
+
+def _isolate_home(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOMEDRIVE", tmp_path.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(tmp_path)[len(tmp_path.drive):] or "\\")
+
+
+@pytest.mark.asyncio
+async def test_web_session_wires_shared_cost_ledger_and_records_ts_unattributed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    manager = SessionManager(workspace_root=tmp_path)
+    assert manager.cost_ledger is not None
+    assert manager.cost_ledger.daily_usd_limit == 0.0
+
+    llm1 = ScriptedLLM(
+        [LLMResponse(content="hello", usage=Usage(input_tokens=100, output_tokens=50))],
+        model="gpt-4o-mini",
+    )
+    session1 = manager.create_session(llm1)
+    assert session1.agent.cost_ledger is manager.cost_ledger
+    assert session1.agent.subagent_manager.cost_ledger is manager.cost_ledger
+
+    events1: list[dict] = []
+
+    async def collect1(event):
+        events1.append(event)
+
+    await manager.run_session(session1, "hi", ws_send=collect1)
+
+    entries = manager.cost_ledger._entries
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == session1.session_id
+    assert entry["model"] == "gpt-4o-mini"
+    assert "ts" in entry and entry["ts"].endswith("+00:00")
+    bill = manager.cost_ledger.bill()
+    assert bill["by_session"][session1.session_id]["tokens"] == 150
+    assert bill["unattributed"]["tokens"] == 150
+    assert bill["unattributed"]["cost"] > 0
+    assert manager.cost_ledger.daily_cost_usd() > 0
+
+    # 第二个 session 与第一个共享同一全局 ledger（跨 run / session 归集）
+    llm2 = ScriptedLLM(
+        [LLMResponse(content="second", usage=Usage(input_tokens=200, output_tokens=100))],
+        model="gpt-4o-mini",
+    )
+    session2 = manager.create_session(llm2)
+    assert session2.agent.cost_ledger is manager.cost_ledger
+
+    events2: list[dict] = []
+
+    async def collect2(event):
+        events2.append(event)
+
+    await manager.run_session(session2, "again", ws_send=collect2)
+    assert len(manager.cost_ledger._entries) == 2
+    assert manager.cost_ledger.bill()["unattributed"]["tokens"] == 450
+    assert any(e["type"] == "done" and e["data"].get("stop_reason") == "end_turn" for e in events2)
+
+    # AgentLoop run 结束按既有路径 flush 到 ~/.asterwynd/ledger.jsonl（HOME 已隔离）
+    ledger_file = tmp_path / ".asterwynd" / "ledger.jsonl"
+    assert ledger_file.is_file()
+    lines = ledger_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert '"ts"' in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_web_session_rejects_new_run_with_explicit_reason_when_daily_budget_exhausted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.5))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    assert manager.cost_ledger.daily_usd_limit == 0.5
+    ledger = manager.cost_ledger
+    ledger._now_fn = clock
+    ledger.record("gpt-4o", 1_000_000, 0, session_id="seed", phase="building")  # $2.50
+
+    llm = ScriptedLLM([LLMResponse(content="must not run")], model="gpt-4o-mini")
+    session = manager.create_session(llm)
+    events: list[dict] = []
+
+    async def collect(event):
+        events.append(event)
+
+    await manager.run_session(session, "hi", ws_send=collect)
+
+    error = next(e for e in events if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert error["data"]["reason"]["reason"] == "daily_usd_budget_exceeded"
+    assert "daily USD budget exceeded" in error["data"]["message"]
+    assert llm.call_count == 0
+    assert session.messages == []
+    assert events[-1]["type"] == "done"
+    assert events[-1]["data"]["stop_reason"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_web_session_blocks_second_llm_call_when_budget_crossed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.01))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    manager.cost_ledger._now_fn = clock
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="part",
+                stop_reason="max_tokens",
+                usage=Usage(input_tokens=1000, output_tokens=100_000),
+            ),
+            LLMResponse(content="should not run"),
+        ],
+        model="gpt-4o-mini",
+    )
+    session = manager.create_session(llm)
+    events: list[dict] = []
+
+    async def collect(event):
+        events.append(event)
+
+    await manager.run_session(session, "hi", ws_send=collect)
+
+    error = next(e for e in events if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert "daily USD budget exceeded" in error["data"]["message"]
+    assert llm.call_count == 1
+    assert manager.cost_ledger.reserved_usd() == 0.0
+
+
+class _Clock:
+    def __init__(self, dt: datetime) -> None:
+        self.dt = dt
+
+    def __call__(self) -> float:
+        return self.dt.timestamp()
+
+
+@pytest.mark.asyncio
+async def test_web_daily_budget_is_global_across_runs(tmp_path: Path, monkeypatch) -> None:
+    """第一个 run 超限后，后续新 run（不同 session 同样共享）被拒。"""
+    _isolate_home(monkeypatch, tmp_path)
+    clock = _Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.01))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    manager.cost_ledger._now_fn = clock
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="first done",
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=1000, output_tokens=100_000),
+            ),
+            LLMResponse(content="must not run"),
+        ],
+        model="gpt-4o-mini",
+    )
+    session1 = manager.create_session(llm)
+    events1: list[dict] = []
+
+    async def collect1(event):
+        events1.append(event)
+
+    await manager.run_session(session1, "hi", ws_send=collect1)
+    assert events1[-1]["type"] == "done"
+    assert events1[-1]["data"]["stop_reason"] == "end_turn"
+    assert manager.cost_ledger.daily_cost_usd() > 0.01
+    assert manager.cost_ledger.reserved_usd() == 0.0
+
+    session2 = manager.create_session(llm)
+    events2: list[dict] = []
+
+    async def collect2(event):
+        events2.append(event)
+
+    await manager.run_session(session2, "again", ws_send=collect2)
+    error = next(e for e in events2 if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert "daily USD budget exceeded" in error["data"]["message"]
+    assert llm.call_count == 1
+    assert session2.messages == []

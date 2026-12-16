@@ -40,7 +40,7 @@ messages -> LLM -> tool_calls -> execute tools -> append results -> repeat
 | WorkflowStore | `agent/subagent/workflow_store.py` | 节点完整结果落盘（`result_ref`），内存只持 bounded summary |
 | OrchestrationPatterns | `agent/subagent/patterns.py` | 4 个内置编排模式（orchestrator-worker / peer-review / hierarchical / bidding），编译为 DSL 模板 |
 | TraceRecorder | `agent/trace_recorder.py` | 运行轨迹记录 |
-| CostLedger | `agent/cost_tracker.py` | 成本账本：`by_session`/`by_phase`/`by_tool` + workflow 四维归因 `by_workflow`/`by_node`/`by_depth`/`by_edge` |
+| CostLedger | `agent/cost_tracker.py` | 成本账本：`by_session`/`by_phase`/`by_tool` + workflow 四维归因 `by_workflow`/`by_node`/`by_depth`/`by_edge` + 每条记录 UTC `ts` / 按日 rollup / 无 node-run 归因的 `unattributed` 桶 / 全局 USD 日预算与分派前预扣 |
 | ErrorClassifier | `agent/observability.py` | 结构化错误分类（4 类业务 + `unknown` 兜底） |
 | SlashCommandRegistry | `agent/commands/` | 斜杠命令注册、分发和 `/init` 生成 ASTER.md |
 | BrowserService | `agent/browser/` | 受控只读浏览器：导航、截图、内容提取、标签页管理，含安全策略约束 |
@@ -66,6 +66,8 @@ messages -> LLM -> tool_calls -> execute tools -> append results -> repeat
 **父 agent 永远 bounded**：父只接收 bounded envelope（`workflow_id`/`status`/`completed`/`failed`/`pending`/`root_result_ref`），不默认展开子级详细结果；子级完整结果/transcript 落盘 workflow store，通过 `GetWorkflow` 的 detail 参数或 `InspectSubagentTranscript` 按需读取。
 
 **成本归因**：`CostLedger` 在既有 `by_session`/`by_phase`/`by_tool` 三维之外，增 workflow 四维归因 `by_workflow`/`by_node`/`by_depth`/`by_edge`——每个 LLM 调用携带其 workflow_id / node_id / depth / edge 归因键，可回答「哪个节点最贵、哪层重复 token 最多、动态 vs 固定 pattern 差多少」。
+
+**全局成本闸（Super-agent S1，#339/#352）**：每条 ledger entry 带 UTC `ts`，`daily_cost_usd(day)` 按 UTC 日以 cache-aware 成本 rollup；没有 node/run 归因键的调用（根 loop / Web / CLI 等）除既有三维外还汇总进 `bill()["unattributed"]`（`by_node` 等四维归因桶不变）。配置 `cost_budget.daily_usd`（默认 `0 = 不限`，也作为回退开关）施加跨 run / workflow 的全局 USD 日上限，`cost_budget.reserve_usd_per_call` 可设置每次调用额外预扣；`AgentLoop` 在真正 `_call_llm` 之前做 workflow 四维预算 preflight 与日预算 `reserve`（按 prompt 估算 + 固定预留额），用量不足时抛 `DailyBudgetExceeded`（带 day/used/reserved/requested/limit 结构化原因），并在 run 入口、web session run 入口、subagent 准入与 workflow 节点派发前做预算检查；超限调用不会到达 provider。Web `SessionManager` 构造共享 `CostLedger` 并注入所有 `AgentLoop` / `SubAgentManager` / 群聊记忆 review，Web 新 run 被拒时返回 `error` 事件 `code=daily_usd_budget_exceeded` 且不写入用户消息。`CostLedger` 的 `flush`/`load` 保留既有 JSONL 语义（旧条目缺 `ts` 兼容读取，但不计入按日 rollup）。
 
 ### 运行态可视化
 
