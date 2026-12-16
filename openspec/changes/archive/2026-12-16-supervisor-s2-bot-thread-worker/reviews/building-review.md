@@ -1,9 +1,9 @@
 # Building Review: supervisor-s2-bot-thread-worker
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，task `task_4a9e89bbe1d9`，dispatch `ctx_eefae1d4d2ed`）。
-> **说明**：独立审阅由主控的零记忆 reviewer 执行；本报告逐项自审与回归结果如实记录，**不伪造独立审阅 PASS**。三份 witnessloop manifest 当前为 `review_status=pending-independent-review`、`reviewer_run_id=pending-independent-review`、author 为真实实现 worker；待主控独立审阅完成后由审阅证据绑定环节替换真实 reviewer/结论。
-> **审阅对象**：working tree（基线 `cbb65de7` 之上的 S2 实现、规格、测试与文档）。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+> **审阅对象**：head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含内容修复提交 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；Final 独立复审结论 **PASS**，可作 S3 基线。
+> 下文各轮自审/修复记录为设计与实现过程历史（非独立审阅结论）；现已由上述真实独立审阅复核通过，并按真实审阅者信息绑定三份 manifest（`reviewer_run_id=structworker_d394a660-e580-46bc-9bff-89d411ab7308`，`author_run_id=worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，`review_status=PASS`）。
 
 ## 逐任务验证（self-review）
 
@@ -80,13 +80,26 @@
 - S1 回归：`uv run pytest -q tests/agent/test_supervisor_s1_cost_gate.py tests/agent/test_supervisor_s1_loop_external_budget.py tests/benchmark/test_supervisor_s1_cost_compat.py` → **39 passed**。
 - 全量 pytest：`uv run pytest -q` → **4704 passed, 10 skipped, 3 failed**（401.97s）。3 个失败均为既有环境问题、与本次改动无关：`tests/agent/memory/test_persistent.py::TestFindScopeRoot::{test_returns_none_for_non_git_dir,test_malformed_git_file_falls_back_to_scan}`（本机 `/tmp/.git` 存在）与 `tests/agent/test_background.py::test_task_output_truncated`（`python3` 子进程输出时序）。
 
+## Final 独立审阅（PASS）
+
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+- **审阅对象**：head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；结论 **PASS**，可作 S3 基线。
+- **审阅范围与结论**：确认上一轮 2 项 MEDIUM（SteerWorker/CancelRun 归属独立校验与绑定一致、workflow 归属未知 fail-closed）与 NIT（自有 Worker tool-spill/Bot session ref 归属修正、240 字固定摘要与 `summary_chars` 边界）均已真实修复；实跑 S2 定向 58、核心+S1 1276、Web 141、OpenSpec strict validate 30、witnessloop check 通过；无新 medium+。
+- **非阻塞 low/nit 登记（不在本次改动代码，转 S2 已知遗留/后续 issue）**：
+  1. `supervisor.summary_chars` 配置未校验 `<=100`（当前仅校验正整数；大于 100 时 Worker 结果摘要可超过设计默认上限 100）。
+  2. 真实 workflow 节点创建的 subagent 未绑定 Thread，`workflow_access_error` 归属推断取不到 owner 证据时对所有 Bot（含自有）fail-closed，自有真实 workflow artifact 会被拒绝；需后续持久化 workflow→bot 归属索引或绑定来源。
+  3. 部分越权错误体（如 `thread_not_owned`）返回了他 Bot 的 `thread_id` 字段，存在轻微信息暴露；后续可统一脱敏错误载荷。
+- **证据绑定**：三份 witnessloop manifest 绑定 `reviewer_run_id=structworker_d394a660-e580-46bc-9bff-89d411ab7308`、`author_run_id=worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`、`review_status=PASS`、`head_sha=078c9e4d49b4fa6c1e4c5141292d912e899ef672`，`building-review.md` 的 `## 闭环出口` 为 `PASS`。
+
 ## 遗留 / 未做项（如实登记）
 
-- 独立零记忆审阅尚未执行：三份 manifest 为 pending-independent-review，等待主控 zero-memory reviewer 复核后绑定真实 reviewer/结论。
+- Final 独立零记忆审阅已完成并 PASS（reviewer `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`）对 head `078c9e4d`（含 `6b518f11`），三份 manifest 已绑定真实审阅证据；3 项非阻塞 low/nit 已在上方「Final 独立审阅」登记为后续 follow-up（`summary_chars` 未校验 <=100；真实 workflow 节点 subagent 非 Thread 绑定导致自有 workflow 恒 fail-closed；错误体携带他 Bot thread_id）。
 - 非目标未做：S3 Trigger bus/cron/fs/CI、S4 Watchdog、S5 写事件/审批/WorkflowSpec 编译、常驻 daemon/云端/BYOM/IM；跨进程 Bot 会话/Thread metadata 锁与跨进程 reservation 仍不在本阶段范围（沿用 S1 边界）。
 - `worker_inbox_enabled` 默认 False：非 Supervisor 路径保留旧 `RuntimeError` 行为（opt-in 兼容策略，已在 design/spec 记录）；如需全局默认开启需另立变更并更新既有 `test_same_subagent_rejects_concurrent_runs`。
 - 真实 LLM 自由文本 Slow Path 质量未做线上调优；Demo 用确定性脚本 LLM 测试化。
 
 ## 闭环出口
 
-待独立审阅（self-review only，非 PASS；等待主控 zero-memory reviewer 复核并绑定真实证据）
+PASS
+
+Final 独立零记忆审阅（reviewer terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`）对 head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）判定 PASS，可作 S3 基线；三份 manifest 已绑定真实审阅证据（review_status=PASS）。

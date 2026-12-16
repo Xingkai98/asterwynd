@@ -1,9 +1,9 @@
 # Grill Adversarial Review: supervisor-s2-bot-thread-worker
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，task `task_4a9e89bbe1d9`，dispatch `ctx_eefae1d4d2ed`）。独立零记忆审阅由主控执行；本文件如实记录设计自审的对抗检查与修复，不伪造独立审阅结论。
-> **审阅对象**：`design.md` / `specs/` / `tasks.md` 与基线 `cbb65de7` 源码核对。
-> **执行方式**：worker 在设计定稿后按对抗清单自审 1 批（medium+ 项全部修复并补测试/设计记录）。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+> **审阅对象**：`design.md` / `specs/` / `tasks.md` 与 head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；Final 独立审阅结论 **PASS**，可作 S3 基线。
+> **执行方式**：worker 先按对抗清单完成设计自审与多轮独立审阅修复；Final 独立零记忆审阅复核通过（详见末节）。
 
 ## 第 1 批（设计级自审）
 
@@ -18,6 +18,13 @@
 - **A9 [low] 派发被日预算/异常拒绝时遗留空 Worker session**：`_dispatch_to_thread` 先 `create_subagent` 再 `run_subagent`，若准入/预算拒绝会留下空 session 与 Thread worker ref。**修正**：记录 `created_new_worker`，在 DailyBudgetExceeded/异常/queue_full 且新 session 无 run 时调 `_discard_empty_subagent` 回滚并清空 Thread worker 引用；e2e 断言被拒后 `_sessions == {}` 且 thread.worker.subagent_id 为空。证据：`agent/supervisor/service.py::_dispatch_to_thread`；`tests/supervisor/test_s2_e2e.py::test_worker_dispatch_respects_daily_budget_gate`。
 - **A10 [low] 初始 Worker 任务丢失请求来源**：只修忙时 inbox 的 source 会让新 run 首条任务仍为 `user`（trigger/watchdog 来源无法区分）。**修正**：`run_subagent(source=...) → _enqueue_run(source=...)` 将请求 source 写入首条 `Message`，忙时 inbox 仍恒为 `inbox`；e2e trigger 路径断言 Worker 首条消息 `source=="trigger"`。证据：`agent/subagent/manager.py::_enqueue_run`；`tests/supervisor/test_s2_e2e.py::test_dedupe_actor_suppression_and_restart_persistence`。
 
-## 结论（自审，非独立审阅）
+## 结论（自审批次，历史）
 
-本批 medium+ 全部修复并补回归测试/设计记录；无 deferred。**仍需主控独立零记忆审阅**复核本设计与实现；本文件不作为 PASS 证据。
+本批 medium+ 全部修复并补回归测试/设计记录；无 deferred。后续两轮独立审阅（CHANGES_REQUESTED）的 findings 亦已修复并由 Final 独立审阅复核通过。
+
+## Final 独立审阅（PASS）
+
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+- **审阅对象**：head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；结论 **PASS**，可作 S3 基线。
+- **复核记录**：此前 2 MEDIUM（归属独立校验/绑定一致、workflow 归属未知 fail-closed）与 NIT（自有 spill ref、240 字固定常量口径）均确认真实修复；实跑 S2 定向 58、核心+S1 1276、Web 141、OpenSpec strict validate 30、witnessloop check 通过；无新 medium+。
+- **证据绑定**：三份 manifest 绑定 `reviewer_run_id=structworker_d394a660-e580-46bc-9bff-89d411ab7308`、`author_run_id=worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`、`review_status=PASS`。

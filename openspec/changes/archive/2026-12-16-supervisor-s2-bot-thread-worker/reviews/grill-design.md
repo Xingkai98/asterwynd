@@ -1,8 +1,8 @@
 # Grill Design Review: supervisor-s2-bot-thread-worker
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，task `task_4a9e89bbe1d9`，dispatch `ctx_eefae1d4d2ed`）。独立零记忆审阅由主控执行；在独立审阅完成前，本文件与三份 manifest 如实标注 `pending-independent-review`，不伪造独立审阅结论。
-> **审阅对象**：`openspec/changes/supervisor-s2-bot-thread-worker/`（`proposal.md`、`design.md`、`specs/`、`tasks.md`）
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+> **审阅对象**：`openspec/changes/supervisor-s2-bot-thread-worker/`（`proposal.md`、`design.md`、`specs/`、`tasks.md`）与 head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；Final 独立审阅结论 **PASS**，可作 S3 基线。
 > **基线**：`cbb65de7`（PR #351：S0 #340 / S1 #352 基线）
 
 ## Confirmed Decisions
@@ -23,7 +23,13 @@
 
 无（本 change 设计边界由主控任务书、issue #339/#353 与上列 Confirmed Decisions 明确；无需用户额外停轮裁决的 Open Question。）
 
-## 自审说明（非独立审阅）
+## Final 独立审阅（PASS）
 
-- 本记录是 worker 按 grilling 等价标准完成的 design 自审，**不是**独立零记忆审阅结论。
-- 仍需主控 zero-memory reviewer 逐项复核并在 `reviews/grill-design.md` / `grill-adversarial.md` / `building-review.md` 与三份 manifest 中绑定真实独立审阅证据（替换 `reviewer_run_id`/`author_run_id` 与 `review_status`）。
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`），与实现 worker（Orca session `orca_session_id:e36a5f9d-45cd-4868-8f74-4b3981bffa2c`，manifest author id `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`）不同。
+- **审阅对象**：head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f119eb8e2d2ff748db61dbf90d5c9e9e765`）；结论 **PASS**，可作 S3 基线。
+- **复核记录**：设计决策与实现一致；实跑 S2 定向 58、核心+S1 1276、Web 141、OpenSpec strict validate 30、witnessloop check 通过；无新 medium+。
+- **证据绑定**：三份 manifest 绑定 `reviewer_run_id=structworker_d394a660-e580-46bc-9bff-89d411ab7308`、`author_run_id=worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c`、`review_status=PASS`。
+
+## 自审说明（历史，非独立审阅）
+
+- 上述 `Confirmed Decisions` 为 worker 按 grilling 等价标准完成的 design 自审准备记录；现已由 Final 独立零记忆审阅复核通过并绑定真实独立审阅证据。

@@ -56,8 +56,15 @@
 
 ## 5. 审阅与收尾
 
-- [x] 5.1 worker 自审修复并记录 `reviews/building-review.md`（逐任务验证与自审）；独立零记忆审阅由主控执行，先如实标注 self-review / pending-independent-review，不伪造独立审阅结论。
+- [x] 5.1 worker 自审修复并记录 `reviews/building-review.md`（逐任务验证与自审）；Final 独立零记忆审阅（reviewer terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`，与实现 worker 不同）已对 head `078c9e4d`（含 `6b518f11`）判定 PASS，`## 闭环出口` 为 PASS，三份 manifest 已绑定真实独立审阅证据（`review_status=PASS`）。
 - [x] 5.2 同步 `openspec/specs/supervisor/spec.md` 与 modified specs（agent-runtime/configuration/subagents/cli/web-ui）并写入 `workflow-events.jsonl` 受保护路径事件。
 - [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s2-bot-thread-worker/`，确认 backlog 不引用已归档 change。
-- [x] 5.4 用归档目录名生成 grill / grill-adversarial / building 三份 witnessloop 形态 manifest，如实标注 `review_status=pending-independent-review` 与真实 self-review worker id。
+- [x] 5.4 用归档目录名生成 grill / grill-adversarial / building 三份 witnessloop 形态 manifest；Final 独立审阅 PASS 后绑定真实 reviewer id（`structworker_d394a660-e580-46bc-9bff-89d411ab7308`）、实现 worker author id 与 `review_status=PASS`、`head_sha=078c9e4d...`。
 - [ ] 5.5 (post-merge) PR 合入后为 issue #353 补完成说明 comment 并关闭，确认本地 master 快进、active change 目录不存在、backlog 干净。
+
+## 8. Final 独立审阅证据绑定（2026-12-16）
+
+- [x] 8.1 Final 独立零记忆 Orca worker（terminal `structworker_d394a660-e580-46bc-9bff-89d411ab7308`，dispatch `ctx_72fd904d4060`，task `task_cf65d4869517`，与实现 worker `worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c` 不同）对 head `078c9e4d49b4fa6c1e4c5141292d912e899ef672`（含 `6b518f11`）完成 Final 独立审阅并判定 **PASS**，可作 S3 基线。
+- [x] 8.2 三份 review 文档（`grill-design.md` / `grill-adversarial.md` / `building-review.md`）如实记录真实审阅者、审阅对象、复核范围与 PASS 结论；`building-review.md` 的 `## 闭环出口` 改为 `PASS`；三份 manifest 绑定真实 reviewer/author/`review_status=PASS`/`head_sha=078c9e4d...`（本次不改代码逻辑）。
+- [x] 8.3 如实登记 3 项非阻塞 low/nit 为 S2 已知遗留/后续 follow-up issue：`supervisor.summary_chars` 未校验 `<=100`；真实 workflow 节点 subagent 非 Thread 绑定导致自有 workflow 恒 fail-closed；越权错误体携带他 Bot `thread_id`。
+- [x] 8.4 运行 `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` 与 `witnessloop check --base origin/master --head HEAD` 均 exit 0。
