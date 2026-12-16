@@ -5,10 +5,10 @@
   "reviewer_run_id": "grill-reviewer-2026-12-15-supervisor-s0-seams-7ceaa11b0d88",
   "author_run_id": "grill-author-2026-12-15-supervisor-s0-seams-7ceaa11b0d88",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "051700c533b90f70c1336a7aab1211d0c97a5fba",
+  "head_sha": "e7ad3af21d00acfddbbcd69f5085805bf7af2082",
   "tasks_hash": "9c2d3656925879eb24799d917b9bb5d5d732f0c3fa2c92b44df855b8cf48d4a2",
   "spec_hash": "9359a262739dc8b2ff4095c4eae0f5c9d50ed4242a01b98452bc0637c5d99a47",
-  "diff_hash": "d7b825d4c43012e1a462d21cfe21a8db948218732b4f473afa671bd8be03ac19",
+  "diff_hash": "823536f7121ec190a5198426f4280a8c152af4abc30688342001e965764bdf39",
   "report_hash": "549ac52466607cd40c196fbf6a7716b5a605fc51cb17d8da8a7ce09e5a76322e",
   "report_path": "reviews/grill-design.md"
 }
