@@ -119,9 +119,9 @@ Web 端提供 workflow 运行态 DAG 实时图（`web/static/workflow_graph.js`�
 
 **Web 面**：`web/team.py` 的 `TeamService` 持有人设/房间 CRUD、级联删除、内部会话工厂与房间级事件总线（`RoomEventBus`）。HTTP 面在 `/api/team*`（总览 / 人设 / 房间 / 时间线 / 发消息 / 进入单聊）；房间级 WebSocket 是 `/ws/room/{room_id}`——现有 `/ws/{session_id}` 按 session 绑定，不适用于「多成员会话的聚合」。前端群聊 pane 在 `web/static/group.js`（Group 视图）：左侧人设/房间管理，右侧房间时间线（按**发言人**区分不同 agent，用户 / 成员 / 系统三类消息各有独立形态），输入框行首 `@名字` 点名；时间线左侧是 per-member 成员状态栏（移动端为顶部 56px 横向条，可横向滑动）。
 
-### Supervisor / Bot / Thread / Worker（Super-agent S2，#339/#353）
+### Supervisor / Bot / Thread / Worker（Personal Agent v1 S0–S3，#339/#353/#354）
 
-Personal Agent v1 的 S2 在群聊编排与 DAG 调度之外新增一条薄 Supervisor 形态（`agent/supervisor/`，`supervisor.enabled` 默认 `false` 回退开关，Web/CLI 懒导入）：
+Personal Agent v1 的 S0–S3 完整架构图、分阶段演进、端到端可复现演示与边界见 [docs/supervisor-v1.md](./supervisor-v1.md)（统一 demo：`uv run python docs/demo/supervisor_v1_demo.py`）。其中 S0 的 Web follow-up 队列与 run trace 落盘、S1 的成本账本/日预算在各自章节与规格中描述；本节记录 S2/S3 在群聊编排与 DAG 调度之外新增的一条薄 Supervisor 形态（`agent/supervisor/`，`supervisor.enabled` 默认 `false` 回退开关，Web/CLI 懒导入）：
 
 - **`Message.source`（不可逆点 #1）**：`Message` 新增 `source`（默认 `user`，含 `inbox`/`trigger`/`watchdog` 常量）；非默认来源随 `to_dict` 持久化进 session snapshot，`from_dict` 缺省回退 `user`，resume 保留来源。注入点纪律：worker inbox 只在 `AgentLoop._run` 每轮 iteration 顶部（与 background 完成任务注入同址）drain 成 `Message(role="user", source="inbox")`，禁止在 `on_event` 回调注入，保持 tool_call/tool_result 配对合法。
 - **Thread（复用 `RoomLog`，不新建第四套日志）**：`ThreadManager` 通过 `ThreadRoomStoreAdapter` 驱动既有 `RoomLog`（`RoomEntry` JSONL `{seq,speaker,kind,text,ts}`，经 `append_jsonl_with_seq` 文件锁分配 seq、per-member `seen` 游标存于 Thread metadata、首见 12 / 增量 24 / 往轮 8 三层有界注入、`render_lines`）。Thread 元数据仅含 `id/bot_id/goal/gate/budget.used`（展示缓存）`/dedupe_key/subscriber_mode/worker refs/seen/status`（<200 行）；日志只存有界摘要与 ref（固定常量 `THREAD_LOG_TEXT_LIMIT=240`，与 `supervisor.summary_chars` 无关；Worker 结果 ≤`summary_chars` 默认 100 字 + trace 链接 + `result_ref`/`trace_ref`），不复制完整 messages/金额/节点事件；Worker 忙时消息入 Thread 日志 + Worker inbox 并返回 `queued=true`（与 room round queued 同语义）。
