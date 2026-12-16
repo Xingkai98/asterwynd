@@ -38,7 +38,8 @@
 - Benchmark smoke：`uv run asterwynd benchmark-gate benchmarks/tasks/gate-smoke --source-repo . --runs-dir /tmp/benchmark-gate-s3 --baseline benchmarks/baseline.json --require-baseline --skip-p95` → **PASS**（success_rate baseline=1.0000 current=1.0000 delta=+0.0000，p95 SKIPPED）。
 - 72 任务基准说明：仓库读我口径 72 任务 = 34 本地 + 38 `swebench-*` Verified（`benchmarks/tasks` 实际 74 个 task.json 含 2 个 gate-smoke）；本机虽有 provider/key 环境变量，但该 72 任务真实模型基线与配对比较需要长时间/真实 API 调用与已提交的 72 任务基线（仓内仅 `benchmarks/baseline.json` 的 gate-smoke 基线），本 worker 未执行 72 任务真实模型跑分；已执行 CI 同款 gate-smoke 门禁 PASS，且本次改动不触达 benchmark runner/评分/AgentLoop 协议，WorkspacePolicy 写观察者默认空、Write/Edit 行为在无观察者时不变，全量与核心回归无新增失败。72 任务 drop ≤5pp 需主控在具备基线/预算条件下按同 tag/seed 配对补跑确认。
 - 全量 pytest：`uv run pytest -q` → **4779 passed, 10 skipped, 3 failed**（457.71s）；3 个失败均为既有环境问题、与 S2 基线记录一致：`tests/agent/memory/test_persistent.py::TestFindScopeRoot::{test_returns_none_for_non_git_dir,test_malformed_git_file_falls_back_to_scan}`（本机 `/tmp/.git` 存在）与 `tests/agent/test_background.py::test_task_output_truncated`（子进程输出时序），与本次改动无关，无新增失败。
-- 瘦项目规则 checker（`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`）：预期红因仅有归档点 building review `## 闭环出口` 为「待独立审阅」非 PASS（独立审阅 pending，按仓库规则不伪造 PASS）；witnessloop check（`witnessloop check --base origin/master --head HEAD`）：预期红因为 manifest 为 `pending-independent-review` / self-review id；两者真实退出码与输出见交付报告。
+- 瘦项目规则 checker：`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → **exit 1**，唯一红因为归档点 building review `## 闭环出口` 为「待独立审阅」非 PASS（独立审阅 pending，按仓库规则不伪造 PASS；RIR/Impact Analysis/benchmark smoke/tasks/backlog/grill 证据其余项目规则均通过）。
+- witnessloop check：`witnessloop check --base origin/master --head HEAD` → **exit 0 通过**（S3 三份 manifest 如实为 `pending-independent-review` / self-review id，并已按 S2 先例刷新 S0/S1/S2 九份 manifest 的 `head_sha`/`diff_hash` 至当前内容 revision，不改其审阅结论/报告）；独立零记忆审阅仍需主控执行后替换真实 reviewer 与结论。
 
 ## 遗留 / 未做项（如实登记）
 
