@@ -695,6 +695,13 @@ class SubAgentManager:
                 content = getattr(message, "content", "")
                 if isinstance(content, str):
                     existing_texts.append(content)
+        else:
+            # 预扣发生在 create_subagent 之前时还没有 session；其首条消息
+            # 固定是受限子 agent 的 system message，估算必须包含它，避免
+            # 预扣额略小于实际首轮 prompt 导致 run 启动后才被补扣拒绝。
+            existing_texts.append(
+                "你是一个受限的子 agent。按任务目标完成工作并汇报结果。"
+            )
         system_text = (
             _render_system_prompt(str(self.workspace_policy.workspace_root))
             if _render_system_prompt is not None
@@ -778,12 +785,42 @@ class SubAgentManager:
         reservation = self._run_budget_reservations.pop(run_id, None)
         if reservation is None:
             return
+        self._release_reservation_obj(reservation)
+
+    def _release_reservation_obj(self, reservation) -> None:
+        """Release one reservation token (idempotent)."""
+        if reservation is None:
+            return
         ledger = self.cost_ledger
         if ledger is None:
             return
         releaser = getattr(ledger, "release_daily_reservation", None)
         if callable(releaser):
             releaser(reservation)
+
+    def _discard_empty_subagent(self, subagent_id: str) -> bool:
+        """Rollback a just-created session that never got a run.
+
+        Used by workflow dispatch when pre-create reservation / admission fails
+        after ``create_subagent``; removes the orphan session and rolls back
+        the spawn-count charged at creation.  Sessions with any run record or
+        active run are left untouched.
+        """
+        session = self._sessions.get(subagent_id)
+        if session is None:
+            return False
+        if session.runs or session.active_run_id is not None:
+            return False
+        self._sessions.pop(subagent_id, None)
+        workflow_id = getattr(session, "workflow_id", None)
+        if workflow_id is None:
+            if self._spawn_count > 0:
+                self._spawn_count -= 1
+        else:
+            used = self._workflow_spawn_counts.get(workflow_id, 0)
+            if used > 0:
+                self._workflow_spawn_counts[workflow_id] = used - 1
+        return True
 
     def check_workflow_budget_before_llm(self) -> None:
         """loop 调用 LLM 前的 workflow 四维预算 preflight（无 workflow 身份时无操作）。
@@ -901,22 +938,25 @@ class SubAgentManager:
         max_tokens: int | None = None,
         max_time_s: float | None = None,
         edge: str | None = None,
+        budget_reservation: object | None = None,
     ) -> dict:
-        session = self._require_session(subagent_id)
-        # 准入层（仍 fail-fast）：同 session 已有 active run → 拒绝并等待或取消
-        # 当前 run；不进入跨 session 队列（spec delta MODIFIED requirement）。
-        if session.active_run_id is not None:
-            raise RuntimeError(f"subagent {subagent_id} already has an active run")
-        self._check_admission()
-        reservation = self.reserve_dispatch_budget(
-            task,
-            session=session,
-            mode=session.mode,
-            label=f"subagent:{subagent_id}",
-        )
-
-        budget_defaults = getattr(self.config, "subagents", None) if self.config else None
+        reservation = budget_reservation
         try:
+            session = self._require_session(subagent_id)
+            # 准入层（仍 fail-fast）：同 session 已有 active run → 拒绝并等待或取消
+            # 当前 run；不进入跨 session 队列（spec delta MODIFIED requirement）。
+            if session.active_run_id is not None:
+                raise RuntimeError(f"subagent {subagent_id} already has an active run")
+            self._check_admission(check_daily_budget=reservation is None)
+            if reservation is None:
+                reservation = self.reserve_dispatch_budget(
+                    task,
+                    session=session,
+                    mode=session.mode,
+                    label=f"subagent:{subagent_id}",
+                )
+
+            budget_defaults = getattr(self.config, "subagents", None) if self.config else None
             run = self._new_run(
                 session,
                 task,
@@ -934,13 +974,14 @@ class SubAgentManager:
                 budget_reservation=reservation,
             )
         except Exception:
-            if reservation is not None and self.cost_ledger is not None:
-                releaser = getattr(self.cost_ledger, "release_daily_reservation", None)
-                if callable(releaser):
-                    releaser(reservation)
+            self._release_reservation_obj(reservation)
             raise
         self._remember_run_reservation(run.run_id, reservation)
-        await self._enqueue_run(session, run, wait=wait, timeout_s=timeout_s)
+        try:
+            await self._enqueue_run(session, run, wait=wait, timeout_s=timeout_s)
+        except Exception:
+            self._release_run_budget(run.run_id)
+            raise
         return self._format_run_envelope(session.subagent_id, run)
 
     async def resume_subagent(
@@ -953,6 +994,7 @@ class SubAgentManager:
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         max_time_s: float | None = None,
+        budget_reservation: object | None = None,
     ) -> dict:
         """Resume a previously interrupted run from its checkpoint.
 
@@ -961,23 +1003,25 @@ class SubAgentManager:
         tool call (if any) is retried by the model — resume is transcript-level,
         not stack-level (issue 79, decision D2).
         """
-        session = self._require_session(subagent_id)
-        if session.active_run_id is not None:
-            raise RuntimeError(f"subagent {subagent_id} already has an active run")
-        # 累计 spawn 预算最后检查（在快照检查之后，见 Q5 计数语义）。
-        snapshot = self._snapshot_store().load(run_id)
-        if snapshot is None:
-            raise KeyError(f"no checkpoint found for run {run_id}")
-        self._check_admission()
-        reservation = self.reserve_dispatch_budget(
-            task,
-            session=session,
-            mode=session.mode,
-            label=f"subagent-resume:{subagent_id}",
-        )
-
-        budget_defaults = getattr(self.config, "subagents", None) if self.config else None
+        reservation = budget_reservation
         try:
+            session = self._require_session(subagent_id)
+            if session.active_run_id is not None:
+                raise RuntimeError(f"subagent {subagent_id} already has an active run")
+            # 累计 spawn 预算最后检查（在快照检查之后，见 Q5 计数语义）。
+            snapshot = self._snapshot_store().load(run_id)
+            if snapshot is None:
+                raise KeyError(f"no checkpoint found for run {run_id}")
+            self._check_admission(check_daily_budget=reservation is None)
+            if reservation is None:
+                reservation = self.reserve_dispatch_budget(
+                    task,
+                    session=session,
+                    mode=session.mode,
+                    label=f"subagent-resume:{subagent_id}",
+                )
+
+            budget_defaults = getattr(self.config, "subagents", None) if self.config else None
             run = self._new_run(
                 session,
                 task,
@@ -994,10 +1038,7 @@ class SubAgentManager:
                 budget_reservation=reservation,
             )
         except Exception:
-            if reservation is not None and self.cost_ledger is not None:
-                releaser = getattr(self.cost_ledger, "release_daily_reservation", None)
-                if callable(releaser):
-                    releaser(reservation)
+            self._release_reservation_obj(reservation)
             raise
         self._remember_run_reservation(run.run_id, reservation)
         # Reset the session transcript to system + the continue prompt; the
@@ -1881,7 +1922,7 @@ class SubAgentManager:
         requested = declared if isinstance(declared, AgentMode) else parse_agent_mode(declared)
         return self._clamp_mode(requested)
 
-    def _check_admission(self) -> None:
+    def _check_admission(self, *, check_daily_budget: bool = True) -> None:
         """Fail-fast admission layer before any run record exists (decision D2).
 
         Instantaneous concurrency is *not* checked here — saturation queues
@@ -1897,7 +1938,10 @@ class SubAgentManager:
         """
         # 全局 USD 日预算准入（change supervisor-s1-cost-gates）：已耗尽/无可预扣
         # 余额时在创建 run record 之前拒绝，异常携带结构化原因（used/reserved/limit）。
-        self.check_daily_budget(label="subagent")
+        # 已持有调用方预扣时跳过此处的 0 金额检查，避免预扣本身把剩余额度压到 0
+        # 后被误判为「已耗尽」。
+        if check_daily_budget:
+            self.check_daily_budget(label="subagent")
         depth = current_spawn_depth() + 1
         if depth > self.max_depth:
             raise RuntimeError(

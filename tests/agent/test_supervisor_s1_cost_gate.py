@@ -574,3 +574,114 @@ async def test_loop_run_pre_dispatch_estimate_rejects_before_run_started() -> No
     assert llm.call_count == 0
     assert events == []
     assert ledger.reserved_usd() == 0.0
+
+
+def test_limit_zero_ledger_loads_startup_and_bill_total_refresh(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.jsonl"
+    seed = CostLedger(ledger_path=path)  # daily_usd_limit defaults to 0
+    seed.record("gpt-4o-mini", 1000, 0, session_id="s1", phase="building")
+
+    reader = CostLedger(ledger_path=path)
+    assert reader.daily_usd_limit == 0.0
+    assert reader.total() > 0
+    assert "s1" in reader.bill()["by_session"]
+
+    # Another instance appends later; bill()/total() must refresh from disk.
+    seed.record("gpt-4o-mini", 2000, 0, session_id="s2", phase="planning")
+    assert "s2" in reader.bill()["by_session"]
+    assert reader.bill()["by_session"]["s1"]["tokens"] == 1000
+    assert reader.bill()["by_session"]["s2"]["tokens"] == 2000
+    expected_total = seed.total()
+    assert reader.total() == pytest.approx(expected_total)
+
+
+def test_ledger_flush_retry_reallocates_seq_without_conflict(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pathlib import Path as _Path
+
+    path = tmp_path / "ledger.jsonl"
+    original_open = _Path.open
+    failed = {"once": False}
+
+    def flaky_open(self, *args, **kwargs):
+        if self == path and args and args[0] == "a" and not failed["once"]:
+            failed["once"] = True
+            raise OSError("simulated flush failure")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "open", flaky_open)
+    ledger = CostLedger(ledger_path=path)
+    ledger.record("gpt-4o-mini", 100, 0, session_id="first", phase="building")
+    assert failed["once"] is True
+    assert ledger.total() >= 0
+
+    # Another actor persists seq=1 while the first ledger's entry is still pending.
+    other = CostLedger(ledger_path=path)
+    other.record("gpt-4o-mini", 100, 0, session_id="other", phase="building")
+
+    # Retry flush of the first ledger (its second record auto-flushes both pending).
+    ledger.record("gpt-4o-mini", 100, 0, session_id="second", phase="building")
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [entry["seq"] for entry in lines] == [1, 2, 3]
+    assert len({entry["seq"] for entry in lines}) == 3
+    assert {entry["session_id"] for entry in lines} == {"other", "first", "second"}
+
+
+def test_legacy_tail_line_does_not_reset_seq_to_one(tmp_path: Path) -> None:
+    from agent.file_lock import last_jsonl_seq
+
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        json.dumps({"seq": 1, "type": "a"}) + "\n"
+        + json.dumps({"seq": 2, "type": "b"}) + "\n"
+        + json.dumps({"type": "legacy-without-seq"}) + "\n",
+        encoding="utf-8",
+    )
+    assert last_jsonl_seq(path) == 2
+
+    ledger = CostLedger(ledger_path=path)
+    ledger.record("gpt-4o-mini", 100, 0, session_id="after-legacy", phase="building")
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [line.get("seq") for line in lines] == [1, 2, None, 3]
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_ledger_never_flushes_to_home_ledger(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOMEDRIVE", home.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):] or "\\")
+
+    ephemeral = CostLedger()  # no ledger_path / benchmark / test style
+    llm = CountingLLM(
+        [LLMResponse(content="ok", stop_reason="end_turn", usage=Usage(100, 50))]
+    )
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ephemeral,
+    )
+    await loop.run([Message(role="user", content="hi")])
+    assert len(ephemeral._entries) == 1
+    assert not (home / ".asterwynd" / "ledger.jsonl").exists()
+
+    explicit_path = tmp_path / "explicit" / "ledger.jsonl"
+    explicit = CostLedger(ledger_path=explicit_path)
+    loop2 = AgentLoop(
+        llm=CountingLLM(
+            [LLMResponse(content="ok", stop_reason="end_turn", usage=Usage(100, 50))]
+        ),
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=explicit,
+    )
+    await loop2.run([Message(role="user", content="hi")])
+    assert explicit_path.is_file()
+    assert len(explicit_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert not (home / ".asterwynd" / "ledger.jsonl").exists()

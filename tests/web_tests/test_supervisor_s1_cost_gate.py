@@ -257,3 +257,75 @@ async def test_web_pre_dispatch_estimate_rejects_without_side_effects(
     assert session.messages == []
     assert not any(e["type"] == "run_started" for e in events)
     assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_web_resume_budget_reserve_uses_resume_snapshot_and_has_no_side_effects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """回归：Web resume 预扣必须按完整重建历史估算（传 resume_snapshot）。
+
+    剩余额度足够覆盖短输入但不够覆盖快照历史时，旧实现会在 append 用户消息并
+    清空 resume_snapshot 后才于首轮 LLM 前被拒；现在应在入口直接拒绝，且不留
+    任何半初始化副作用（不写 user 消息、不清快照、不发 run_started、不调 LLM）。
+    """
+    from agent.message import Message
+    from agent.run_config import AgentMode
+    from agent.session import CURRENT_SCHEMA_VERSION, SessionSnapshot, SessionStore
+
+    _isolate_home(monkeypatch, tmp_path)
+    history: list[Message] = [Message(role="system", content="system prompt")]
+    for i in range(10):
+        history.append(Message(role="user", content=f"old history {i} " + "x" * 10_000))
+        history.append(Message(role="assistant", content=f"old reply {i} " + "y" * 10_000))
+    snapshot = SessionSnapshot(
+        schema_version=CURRENT_SCHEMA_VERSION,
+        session_id="resume000001",
+        created_at="",
+        updated_at="",
+        messages=history,
+        mode=AgentMode.BUILD,
+        todos=[],
+        active_skills=[],
+        run_id="old-run",
+        iteration=1,
+    )
+    SessionStore(str(tmp_path / ".asterwynd" / "sessions")).save(snapshot)
+
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.01))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    ledger = manager.cost_ledger
+    # $0.0075 used -> $0.0025 remaining: enough for short "hi" estimate, not
+    # for short + rebuilt snapshot history.
+    ledger.record("gpt-4o-mini", 50_000, 0, session_id="seed", phase="building")
+    assert ledger.available_usd() == pytest.approx(0.0025)
+
+    llm = ScriptedLLM([LLMResponse(content="must not run")], model="gpt-4o-mini")
+    resumed = await manager.resume_session_async("resume000001", llm, tools=[])
+    assert resumed is not None
+    assert resumed.resume_snapshot is not None
+
+    # Precondition: the old (missing resume_snapshot) estimate would have passed.
+    short_res = await resumed.agent.reserve_run_budget(
+        [Message(role="user", content="hi")]
+    )
+    assert short_res is not None
+    ledger.release_daily_reservation(short_res)
+
+    events: list[dict] = []
+
+    async def collect(event):
+        events.append(event)
+
+    await manager.run_session(resumed, "hi", ws_send=collect)
+
+    error = next(e for e in events if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert "daily USD budget exceeded" in error["data"]["message"]
+    assert llm.call_count == 0
+    assert resumed.messages == []
+    assert resumed.resume_snapshot is not None
+    assert len(resumed.resume_snapshot.messages) == len(history)
+    assert any("old history 0" in str(m.content) for m in resumed.resume_snapshot.messages)
+    assert not any(e["type"] == "run_started" for e in events)
+    assert ledger.reserved_usd() == 0.0

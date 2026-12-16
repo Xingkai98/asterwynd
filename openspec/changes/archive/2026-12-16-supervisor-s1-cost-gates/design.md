@@ -23,7 +23,8 @@
 **Non-Goals**
 
 - 不做 `Message.source`、Thread、Router、Trigger、Watchdog（S2/S3）；
-- 不做跨进程分布式锁 / ledger seq allocator / 文件轮转；
+- **不做跨进程持久化 reservation（预扣）账本**：`_reservations` 为单进程内存态，只保证共享同一 `CostLedger` 实例的调用/任务之间同步原子一致；`flush`/日 rollup 已用文件锁与 seq allocator 保证已落盘成本跨进程汇总，但 CLI 与 Web 同时并发发起的新调用仍可能各自看到同一剩余额度并分别预扣，超卖窗口最多为各进程在途未释放预扣额之和（当前不实现跨进程原子占额/租约超时回收，列为后续评估项）；
+- 不做 ledger 文件轮转/压缩；
 - 不改 `WorkflowBudget` 默认值、四维语义、stop_new/drain 语义；
 - 不引入外部计费/配额服务，不修改 benchmark 报告 schema。
 
@@ -128,3 +129,16 @@
 - **M4 分派前估算+预扣**：`AgentLoop.run` / Web `run_session` / `SubAgentManager` 准入 / `WorkflowScheduler._dispatch` 在产生 run_started、用户消息、run record 或节点启动前估算并 `reserve_daily_usd`；不足直接 `DailyBudgetExceeded` 且无半初始化副作用；run 预扣经派发→首轮调用复用/补扣→异常或终态释放，队列取消释放。
 - **M5 loop 外调用统一预算+记账**：新增 `agent/llm_budget.py::call_chat_with_budget`；`LLMSummarizer`、`MemoryDedupJudge`、`LLMMemoryReviewer`、`WorkflowAggregator`/scheduler summarizer、`PublishBusMessage` 摘要、`SaveMemory` judge、`MemoryManager` 压缩全部接入共享 ledger 的 reserve/record/release；超预算在 provider 调用前拒绝，limit=0 时仍记账。
 - **N6/N7**：YAML 非有限数值测试与上述路径测试补齐（`tests/agent/test_supervisor_s1_cost_gate.py`、`tests/web_tests/test_supervisor_s1_cost_gate.py`、`tests/agent/subagent/test_supervisor_s1_workflow_budget.py`、`tests/agent/test_supervisor_s1_loop_external_budget.py`、`tests/agent/test_config.py`）。
+
+
+## Review Fix Round 2（2026-12-16，第二轮独立复审 findings 修复）
+
+- **[HIGH] Web resume 预算预扣按完整重建历史估算**：`web/session.py::run_agent` 调 `reserve_run_budget` 时传 `resume_snapshot=session.resume_snapshot`（`AgentLoop.reserve_run_budget` 合并快照消息后再估算 prompt/tools）；快照历史导致预算不足时在 append 用户消息 / 清空快照 / 发 `run_started` 之前直接拒绝，无半初始化副作用。回归见 `tests/web_tests/test_supervisor_s1_cost_gate.py`。
+- **[MEDIUM] 跨进程并发 reserve 明确边界（非目标）**：保留单进程内存态预扣 + 文件锁下跨进程日 rollup（已落盘成本）。本版本 SHALL 只承诺共享同一 `CostLedger` 实例的调用/任务预扣一致；跨进程并发 reserve 不做原子占额/租约回收，风险（CLI+Web 同时启动时可能超卖，窗口最多为在途预扣之和）写入本 design、`openspec/specs/cost-governance/spec.md`、`docs/architecture.md` 与 README。需要严格跨进程上限时由部署层串行化入口或后续版本接入外部配额服务。
+- **[MEDIUM] Ephemeral CostLedger 不写默认 home ledger**：`AgentLoop.run` 仅在 `cost_ledger.ledger_path` 显式配置（CLI/Web 默认注入 `~/.asterwynd/ledger.jsonl`）时 flush；benchmark / 测试 / 临时无路径 `CostLedger()` 不再回落写真实 home ledger。`CostLedger` 无论 `daily_usd_limit` 是否为 0 都在构造时加载持久化历史，`total()`/`bill()` 返回前增量刷新磁盘新增条目。
+- **[MEDIUM/LOW] Workflow 预扣前移到 `create_subagent` 之前 + 失败清理 + foreach 状态**：`WorkflowScheduler._launch_run` 先经 `SubAgentManager.reserve_dispatch_budget` 估算并预扣（失败不创建 session），再把预扣凭证移交给 `run_subagent(budget_reservation=...)` 复用；`create_subagent` 后任何失败经 `_discard_empty_subagent` 回滚孤儿 session 与 spawn 计数并幂等释放预扣。foreach 仅把真实派发成功的项计入 `state.runs` / `subagent_ids` / `run_ids`，不再写空 `subagent_id`/`run_id` 或按 `len(items)` 计数；单节点/聚合 llm 同样不把预派发拒绝计成 run。
+- **[NIT]**
+  - `MemoryReviewService.record_usage` 恢复默认 ledger 记账（自定义/注入 reviewer/judge 的 `on_usage` 不再漏账）；内置 `LLMMemoryReviewer`/`MemoryDedupJudge` 经 `_record_budgeted_usage` 回调避免与 `call_chat_with_budget` 重复记账。
+  - `AgentLoop` 默认构造的 `SubAgentManager` 继承 `cost_ledger`（显式注入的 manager 自带账本不覆盖）。
+  - `agent/file_lock.py` 尾读跳过尾部无 `seq` legacy 行并返回最近正向 seq；`CostLedger.flush` 在副本上分配 seq，写失败重试在锁内按最新尾号重新分配，避免与其他进程冲突。
+  - 补回归：`WorkflowStore` 多进程并发 seq、多 item foreach 部分拒绝状态、Web resume 预扣、limit=0 启动加载/bill/total refresh、flush retry、legacy tail、ephemeral 不落 home ledger、默认 manager 继承 ledger、自定义 memory review usage 落账。

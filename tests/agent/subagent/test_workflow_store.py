@@ -253,3 +253,40 @@ def test_for_workspace_isolates_workflow_ids(tmp_path):
     ref_one = one.save_result("run_a", "one")
     assert two.load(ref_one.replace("wf_one", "wf_two")) is None
     assert one.load(ref_one) == "one"
+
+
+def test_event_log_seq_unique_across_processes(tmp_path):
+    import os
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script = (
+        "import sys\n"
+        "from agent.subagent.workflow_store import WorkflowStore\n"
+        "root, worker = sys.argv[1], sys.argv[2]\n"
+        "store = WorkflowStore.for_workspace(root, 'wf_mp')\n"
+        "for i in range(15):\n"
+        "    store.append_event({'type': 'node_terminal', 'worker': worker, 'i': i})\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(tmp_path), worker],
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        for worker in ("a", "b")
+    ]
+    outputs = [proc.communicate(timeout=60) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0], outputs
+    store = WorkflowStore.for_workspace(tmp_path, "wf_mp")
+    events = store.read_events()
+    assert [event["seq"] for event in events] == list(range(1, 31))
+    assert len({event["worker"] for event in events}) == 2

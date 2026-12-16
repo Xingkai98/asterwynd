@@ -101,7 +101,7 @@
 
 ### Requirement: CostLedger 持久化启动加载与跨进程 seq 单一 allocator
 
-CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` 路径（默认 `~/.asterwynd/ledger.jsonl`）；预算启用时 SHALL 在启动阶段加载既有条目，且日预算相关操作（`daily_cost_usd` / `reserve_daily_usd` / `check_daily_budget` 等）SHALL 在文件锁下增量读取其他进程追加的新条目，使跨调用/跨进程日 rollup 不因进程重启重置。`CostLedger.record` SHALL 在配置持久化路径时自动落盘；`flush` SHALL 在独占文件锁（flock/msvcrt）下通过尾读分配全局单调唯一的 `seq` 并追加条目；WORKFLOW `WorkflowStore.append_event` SHALL 同样经单一文件锁 + 尾读签发 `seq`，多 actor/多进程并发追加不得产生重复或乱序序号。日预算阈值 SHALL 校验为有限非负数值，`.nan`/`.inf` 等非有限配置 SHALL 报 `ConfigError`。
+CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` 路径（默认 `~/.asterwynd/ledger.jsonl`）；无论 `daily_usd_limit` 是否为 `0`，构造时 SHALL 加载既有条目，`total()`/`bill()` SHALL 在返回前增量刷新其他进程新追加的已落盘条目；日预算相关操作（`daily_cost_usd` / `reserve_daily_usd` / `check_daily_budget` 等）SHALL 在文件锁下增量读取其他进程追加的新条目，使跨调用/跨进程日 rollup 不因进程重启重置。`CostLedger.record` SHALL 在配置持久化路径时自动落盘；未显式提供 `ledger_path` 的 ephemeral `CostLedger`（benchmark / 测试 / 临时实例）SHALL NOT 由 `AgentLoop.run` 自动 flush 到默认 home ledger。`flush` SHALL 在独占文件锁（flock/msvcrt）下通过尾读分配全局单调唯一的 `seq` 并追加条目，尾读 SHALL 跳过尾部无 `seq` 的 legacy 行并取最近正向 `seq`；写失败重试 SHALL 在锁内按文件最新尾号重新分配 `seq`，不得复用未成功落盘的旧序号。WORKFLOW `WorkflowStore.append_event` SHALL 同样经单一文件锁 + 尾读签发 `seq`，多 actor/多进程并发追加不得产生重复或乱序序号。日预算阈值 SHALL 校验为有限非负数值，`.nan`/`.inf` 等非有限配置 SHALL 报 `ConfigError`。
 
 #### Scenario: 重启后日预算不重置
 
@@ -116,6 +116,24 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 - **WHEN** 所有追加完成
 - **THEN** 记录中的 `seq` SHALL 从 1 开始连续、唯一且按文件顺序单调递增
 
+#### Scenario: limit=0 也加载并刷新历史
+
+- **GIVEN** 一份已有记录的持久化 `ledger.jsonl` 与 `CostLedger(daily_usd_limit=0, ledger_path=path)`
+- **WHEN** 构造实例、调用 `total()`/`bill()`，以及另一实例随后追加一条记录
+- **THEN** 构造实例的 `bill()`/`total()` SHALL 包含既有记录与随后追加的新记录
+
+#### Scenario: Ephemeral ledger 不污染 home ledger
+
+- **GIVEN** HOME 已隔离且一个没有 `ledger_path` 的 `CostLedger` 被 `AgentLoop.run` 使用
+- **WHEN** run 结束（产生 usage）
+- **THEN** `~/.asterwynd/ledger.jsonl` SHALL NOT 被创建或追加
+
+#### Scenario: legacy 尾行与 flush 重试 seq
+
+- **GIVEN** JSONL 已有序号 1、2 且尾部有一条无 `seq` 的 legacy 行，或一次 flush 写失败后其他进程已追加
+- **WHEN** 分配下一条 `seq` / 重试 flush
+- **THEN** 新记录 SHALL 从最近正向 `seq` 续号，不得复用失败前分配的旧序号造成重复
+
 #### Scenario: 非有限预算配置被拒
 
 - **GIVEN** 配置中 `cost_budget.daily_usd` 或 workflow 预算字段为 `.nan` / `.inf`
@@ -124,7 +142,7 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 
 ### Requirement: 分派前预算估算与预扣（不产生半初始化副作用）
 
-`AgentLoop.run`、Web `run_session`/新任务、`SubAgentManager.run_subagent`/`resume_subagent` 与 `WorkflowScheduler._dispatch` SHALL 在产生 run 事件、写入用户消息、创建 run record 或启动节点之前，基于 prompt/task + system prompt + tool schema 估算首次调用所需 USD 并执行 `reserve_daily_usd`（或等价可用额度检查）；额度为正但不足时 SHALL 直接以 `DailyBudgetExceeded` 拒绝，SHALL NOT 产生 `run_started`、写入用户消息、创建 run record 或调用 provider。已持有预扣在目标 run 首轮调用复用（不足补扣）并在异常/取消/终止时释放；队列中取消/丢弃的 run 预扣 SHALL 释放，不得泄漏。`WorkflowScheduler` foreach 展开项与运行中节点触发 `DailyBudgetExceeded`（含 run 返回 `budget_exceeded` daily reason）SHALL 收敛为 `status="budget_exceeded"` envelope（`budget.exceeded=true`、`exceeded_dimension="daily_usd"`、可读 `budget.reason`），SHALL NOT 折叠为 `status=failed` 或 `all foreach items failed`。
+`AgentLoop.run`、Web `run_session`/新任务、`SubAgentManager.run_subagent`/`resume_subagent` 与 `WorkflowScheduler._dispatch`/`_launch_run` SHALL 在产生 run 事件、写入用户消息、创建 run record、创建 subagent session 或启动节点之前，基于 prompt/task + system prompt + tool schema 估算首次调用所需 USD 并执行 `reserve_daily_usd`（或等价可用额度检查）；额度为正但不足时 SHALL 直接以 `DailyBudgetExceeded` 拒绝，SHALL NOT 产生 `run_started`、写入用户消息、创建 run record、创建 subagent session 或调用 provider。Web resume 预扣估算 SHALL 合并 `resume_snapshot.messages` 与本次输入，按完整重建历史估算；被拒 SHALL 保留 `resume_snapshot` 且不写入用户消息。`WorkflowScheduler._launch_run` SHALL 在 `create_subagent` 之前完成预扣，并把预扣凭证交 `run_subagent(budget_reservation=...)` 复用；`create_subagent` 后任何失败 SHALL 回滚孤儿 session、释放预扣且不得留下空 session。`WorkflowScheduler` foreach 的 `state.runs`/`subagent_ids`/`run_ids` SHALL 只统计实际派发成功的 run，SHALL NOT 按 `len(items)` 计数或写入空字符串占位。已持有预扣在目标 run 首轮调用复用（不足补扣）并在异常/取消/终止时释放；队列中取消/丢弃的 run 预扣 SHALL 释放，不得泄漏。`WorkflowScheduler` foreach 展开项与运行中节点触发 `DailyBudgetExceeded`（含 run 返回 `budget_exceeded` daily reason）SHALL 收敛为 `status="budget_exceeded"` envelope（`budget.exceeded=true`、`exceeded_dimension="daily_usd"`、可读 `budget.reason`），SHALL NOT 折叠为 `status=failed` 或 `all foreach items failed`。
 
 #### Scenario: Web 剩余额度为正但不足估算
 
@@ -133,12 +151,34 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 - **THEN** SHALL 返回 `daily_usd_budget_exceeded` 错误事件
 - **AND** SHALL NOT 写入用户消息、发出 `run_started` 或调用 LLM
 
+#### Scenario: Web resume 按完整重建历史预扣且拒绝无副作用
+
+- **GIVEN** 恢复会话持有包含大量历史的 `resume_snapshot`，剩余额度足够覆盖短输入估算但不足以覆盖快照历史 + 输入
+- **WHEN** Web 发起新 run
+- **THEN** 预扣估算 SHALL 包含 `resume_snapshot.messages`
+- **AND** 拒绝时 SHALL 不写入用户消息、不清空 `resume_snapshot`、不发出 `run_started`、不调用 LLM
+
 #### Scenario: foreach 项被日预算拒绝
 
 - **GIVEN** 一个 foreach workflow 的项在准入或运行中触发 `DailyBudgetExceeded`
 - **WHEN** workflow 收敛
 - **THEN** envelope `status` SHALL 为 `budget_exceeded`、`budget.exceeded` SHALL 为 `true`、`exceeded_dimension` SHALL 为 `daily_usd`
 - **AND** 不得报 `failed` / `all foreach items failed`
+
+#### Scenario: foreach 部分项预扣被拒时的状态记账
+
+- **GIVEN** 一个多 item foreach workflow，日预算只允许其中部分项完成派发预扣
+- **WHEN** workflow 收敛
+- **THEN** `state.runs` SHALL 等于实际派发成功的项数
+- **AND** `subagent_ids`/`run_ids` SHALL 只包含真实 run 的非空 id，不得写入空字符串占位
+- **AND** 被拒项 SHALL NOT 创建孤儿 subagent session
+
+#### Scenario: workflow 预扣失败不留孤儿 session
+
+- **GIVEN** 一个 workflow 节点在 `create_subagent` 前预扣被拒，或 `create_subagent` 后准入失败
+- **WHEN** 节点收尾
+- **THEN** 被拒时 SHALL NOT 创建 subagent session
+- **AND** `create_subagent` 后失败 SHALL 回滚该空 session 并释放全部预扣
 
 ### Requirement: Loop 外 LLM 调用统一预算检查/预扣/记账
 
@@ -156,3 +196,21 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 - **WHEN** 发生上下文压缩或 collect 汇聚摘要调用
 - **THEN** 调用 SHALL 经预算 helper 预扣/释放
 - **AND** 实际 usage SHALL 写入 ledger 且带 `context_compaction` / `workflow_aggregation` phase 与对应 tool_name
+
+
+### Requirement: 跨进程并发预扣为非目标（单进程内一致）
+
+`CostLedger` 的预扣凭证/预扣额状态 SHALL 为单进程内存态（非持久化、无跨进程协调）。系统 SHALL 只保证共享同一 `CostLedger` 实例的调用/任务之间预扣判断同步一致，以及已成功落盘到 `ledger.jsonl` 的成本条目在文件锁下跨进程增量汇总；跨进程持久化 reservation（原子占额、超时回收、跨进程 release 落盘）SHALL 明确列为非目标。文档（design / README / architecture）SHALL 说明当前保证与风险：CLI 与 Web 等不同进程同时并发发起新调用时可能各自看到同一剩余额度并分别预扣，超卖窗口最多为各进程在途未释放预扣额之和；需要严格跨进程全局上限时 SHALL 由部署层串行化入口或在后续版本接入外部配额服务。
+
+#### Scenario: 单进程共享 ledger 内预扣一致
+
+- **GIVEN** 同一进程内多个 run / subagent / workflow 共享一个 `CostLedger` 实例
+- **WHEN** 它们并发调用 `reserve_daily_usd`
+- **THEN** 预扣判定 SHALL 同步原子生效，合计 `used + reserved` SHALL NOT 超过上限
+- **AND** 任一预扣被拒 SHALL NOT 改变既有预扣集合
+
+#### Scenario: 跨进程并发预扣的已知边界
+
+- **GIVEN** 两个独立进程各自构造指向同一 `ledger.jsonl` 的 `CostLedger`，拥有同一剩余日额度
+- **WHEN** 两进程在各自未落盘成本之前并发预扣
+- **THEN** 本版本 SHALL NOT 承诺跨进程原子占额（明确非目标），风险 SHALL 在文档中如实声明；已落盘成本仍 SHALL 经文件锁增量汇总

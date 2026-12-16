@@ -181,6 +181,13 @@ class AgentLoop:
         self._planning = planning_manager or PlanningManager()
         self.subagent_manager = subagent_manager or SubAgentManager()
         self.subagent_manager.configure_runtime(llm=llm)
+        # 默认 SubAgentManager 与 root loop 共享同一个成本账本（显式注入的
+        # manager 若自带账本则尊重其配置，不覆盖）。
+        if (
+            cost_ledger is not None
+            and getattr(self.subagent_manager, "cost_ledger", None) is None
+        ):
+            self.subagent_manager.cost_ledger = cost_ledger
         self.max_iterations = max_iterations
         self.run_config = run_config or AgentRunConfig()
         policy_state = getattr(self.tool_registry.mode_policy, "runtime_state", None)
@@ -721,14 +728,16 @@ class AgentLoop:
                 # would clobber a later run's bound, so skip.
                 pass
             if self.cost_ledger is not None:
-                try:
-                    ledger_path = (
-                        getattr(self.cost_ledger, "ledger_path", None)
-                        or _default_ledger_path()
-                    )
-                    self.cost_ledger.flush(ledger_path)
-                except Exception:
-                    logger.warning("Failed to flush cost ledger", exc_info=True)
+                # 只写显式配置了 ledger_path 的账本（CLI/Web 默认注入
+                # ~/.asterwynd/ledger.jsonl）。ephemeral / benchmark / 测试用的
+                # ``CostLedger()`` 没有路径，绝不能经此处回落到真实 home ledger
+                # 污染用户日预算。
+                ledger_path = getattr(self.cost_ledger, "ledger_path", None)
+                if ledger_path:
+                    try:
+                        self.cost_ledger.flush(ledger_path)
+                    except Exception:
+                        logger.warning("Failed to flush cost ledger", exc_info=True)
 
     async def _run(
         self,

@@ -2508,10 +2508,27 @@ class SessionManager:
                 reservation = None
                 reserve_fn = getattr(session.agent, "reserve_run_budget", None)
                 if callable(reserve_fn):
-                    reservation = await reserve_fn(
-                        probe_messages,
-                        label=f"web_session:{session.session_id}",
-                    )
+                    reserve_kwargs: dict = {
+                        "label": f"web_session:{session.session_id}",
+                    }
+                    # Resume 重建时真正送进模型的是快照历史 + 本轮输入；预扣
+                    # 估算必须覆盖完整重建历史，否则剩余额度只够短输入时会先
+                    # 通过预扣，随后在 AgentLoop._run 重建历史后于首轮 LLM 前
+                    # 被拒，留下被拒绝的 user 消息并消费掉 resume_snapshot。
+                    try:
+                        reserve_params = inspect.signature(
+                            reserve_fn
+                        ).parameters
+                        accepts_var_kw = any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD
+                            for p in reserve_params.values()
+                        )
+                    except (TypeError, ValueError):
+                        reserve_params = {}
+                        accepts_var_kw = True
+                    if accepts_var_kw or "resume_snapshot" in reserve_params:
+                        reserve_kwargs["resume_snapshot"] = session.resume_snapshot
+                    reservation = await reserve_fn(probe_messages, **reserve_kwargs)
                 else:
                     ledger = getattr(session.agent, "cost_ledger", None)
                     budget_checker = getattr(ledger, "check_daily_budget", None)

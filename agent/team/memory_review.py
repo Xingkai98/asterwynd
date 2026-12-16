@@ -155,7 +155,7 @@ class MemoryReviewService:
         if self._reviewer is None:
             self._reviewer = LLMMemoryReviewer(
                 llm, model=model or self._config.review_model,
-                on_usage=self.record_usage,
+                on_usage=self._record_budgeted_usage,
                 cost_ledger=self._cost_ledger,
             )
         if self._judge is None:
@@ -164,16 +164,37 @@ class MemoryReviewService:
             self._judge = MemoryDedupJudge(
                 llm=llm,
                 recall_threshold=self._config.dedup_recall_threshold,
-                on_usage=self.record_usage,
+                on_usage=self._record_budgeted_usage,
                 cost_ledger=self._cost_ledger,
                 tool_name="MemoryDedupJudge",
             )
 
-    def record_usage(self, model, usage) -> None:
-        """记录一次 loop 之外的模型调用计数（成本由预算 helper 统一落账）。"""
+    def _record_budgeted_usage(self, model, usage) -> None:
+        """内置预算 helper 已把 usage 记入 ledger；回调只补计数/on_cost。"""
+        self.record_usage(model, usage, record_ledger=False)
+
+    def record_usage(self, model, usage, *, record_ledger: bool = True) -> None:
+        """记录一次 loop 之外的模型调用计数（默认同时补记 ledger）。
+
+        内置 reviewer/judge 经 ``call_chat_with_budget`` 已由 helper 落账，故用
+        ``_record_budgeted_usage`` 避免重复；自定义/注入的 reviewer 或 judge
+        通过 ``on_usage`` 报用量时仍需落账（兼容回归）。
+        """
         self.cost_counter["llm_calls"] += 1
         if self._on_cost is not None:
             self._on_cost(model, usage)
+        if not record_ledger or self._cost_ledger is None:
+            return
+        self._cost_ledger.record(
+            model=str(model or "unknown"),
+            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+            session_id="memory-review",
+            phase="memory_review",
+            tool_name="MemoryReview",
+            cache_read_tokens=int(getattr(usage, "cache_read_input_tokens", 0) or 0),
+            cache_write_tokens=int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
+        )
 
     # ------------------------------------------------------------------
     # scope 生命周期

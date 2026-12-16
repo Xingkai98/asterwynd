@@ -252,3 +252,71 @@ def test_agent_loop_propagates_ledger_to_memory_summarizer() -> None:
     summarizer = loop.memory._get_summarizer()
     assert isinstance(summarizer, LLMSummarizer)
     assert summarizer._cost_ledger is ledger
+
+
+def test_agent_loop_default_subagent_manager_inherits_cost_ledger() -> None:
+    from agent.hooks.manager import HookManager
+    from agent.loop import AgentLoop
+    from agent.tools.registry import ToolRegistry
+
+    ledger = CostLedger()
+    loop = AgentLoop(
+        llm=FakeLLM(),
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    assert loop.subagent_manager.cost_ledger is ledger
+
+
+@pytest.mark.asyncio
+async def test_memory_review_injected_reviewer_usage_records_ledger(tmp_path: Path) -> None:
+    from agent.team.memory_review import make_scope
+
+    ledger = CostLedger()
+    seen: list[tuple] = []
+    service = MemoryReviewService(
+        store=object(),  # type: ignore[arg-type]
+        project_root=tmp_path,
+        cost_ledger=ledger,
+        on_cost=lambda model, usage: seen.append((model, usage)),
+    )
+
+    class InjectedReviewer:
+        async def review(self, *, scope_label, new_content, existing):
+            # Custom/injected reviewer reports usage through the service callback
+            # rather than call_chat_with_budget — it must still hit the ledger.
+            service.record_usage("gpt-4o-mini", Usage(input_tokens=100, output_tokens=50))
+            return []
+
+    service._reviewer = InjectedReviewer()
+    scope = make_scope(tmp_path, "pA")
+    service.append_chat_message(scope, "remember this")
+    assert await service.run_once(scope) == "applied"
+    assert seen and seen[0][0] == "gpt-4o-mini"
+    assert len(ledger._entries) == 1
+    entry = ledger._entries[0]
+    assert entry["tool_name"] == "MemoryReview"
+    assert entry["phase"] == "memory_review"
+    assert entry["input_tokens"] == 100
+    assert entry["output_tokens"] == 50
+
+
+@pytest.mark.asyncio
+async def test_memory_review_builtin_usage_not_double_recorded(tmp_path: Path) -> None:
+    from agent.team.memory_review import make_scope
+
+    ledger = CostLedger()
+    service = MemoryReviewService(
+        store=object(),  # type: ignore[arg-type]
+        project_root=tmp_path,
+        cost_ledger=ledger,
+    )
+    service.build_llm_parts(FakeLLM("[]"))
+    scope = make_scope(tmp_path, "pA")
+    service.append_chat_message(scope, "remember this")
+    assert await service.run_once(scope) == "applied"
+    # Budget-aware helper records exactly one entry; the usage callback must not
+    # record a duplicate entry.
+    assert len(ledger._entries) == 1
+    assert ledger._entries[0]["tool_name"] == "MemoryReview"

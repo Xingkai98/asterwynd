@@ -32,6 +32,19 @@
 - 瘦项目规则 checker：因 S1 review 文档按真实情况标注「待独立审阅」且 `## 闭环出口` 不再伪造 PASS，归档点检查会按预期报 building review 出口非 PASS；这是等待主控独立零记忆审阅的诚实状态，不是代码/测试失败。
 - witnessloop：`witnessloop check --base origin/master --head HEAD` 预期因 S1 manifest `reviewer_run_id == author_run_id`（self-review）报错；这是等待主控绑定真实独立审阅证据的诚实状态；代码测试与 S0 证据不受影响。
 
+## 第二轮独立复审 findings 修复（worker 自检记录，仍待独立审阅）
+
+> 以下为第二轮独立复审 findings 的 worker 修复与自检记录，**不是**独立审阅结论；`## 闭环出口` 保持「待独立审阅」直到主控 zero-memory reviewer 复审通过并绑定真实证据。
+
+| Finding | 结论 | 修复证据 |
+|---------|------|----------|
+| HIGH Web resume 预扣漏 `resume_snapshot` | 已修复 | `web/session.py::run_agent` 把 `resume_snapshot=session.resume_snapshot` 传入 `reserve_run_budget`；`AgentLoop.reserve_run_budget` 合并快照消息估算；被拒发生在 append 用户消息/清空快照/`run_started` 之前。测试：`tests/web_tests/test_supervisor_s1_cost_gate.py::test_web_resume_budget_reserve_uses_resume_snapshot_and_has_no_side_effects`。 |
+| MEDIUM 跨进程并发 reserve | 已明确为非目标并写入文档 | 单进程内存态预扣 + 文件锁下跨进程已落盘成本日 rollup；design Non-Goals/Review Fix Round 2、`docs/architecture.md`、README.md/README_EN.md、`openspec/specs/cost-governance/spec.md` 写清单进程内一致保证与跨进程并发预扣超卖风险窗口；不做跨进程原子占额/租约回收。 |
+| MEDIUM Ephemeral CostLedger flush 污染 home ledger | 已修复 | `agent/loop.py::run` 仅在 `cost_ledger.ledger_path` 显式存在时 flush；benchmark/测试 `CostLedger()` 不再写 `~/.asterwynd/ledger.jsonl`；CLI/Web 仍注入默认路径。测试：`test_ephemeral_ledger_never_flushes_to_home_ledger`（HOME 隔离，含显式路径对照）。 |
+| MEDIUM/LOW Workflow 只 check 不 reserve / 孤儿 session / foreach 状态 | 已修复 | `WorkflowScheduler._launch_run` 先 `reserve_dispatch_budget` 再 `create_subagent`，凭证交 `run_subagent(budget_reservation=...)`；失败 `_discard_empty_subagent` 回滚空 session/spawn 计数并幂等释放预扣；foreach `state.runs`/`subagent_ids`/`run_ids` 只取真实 run，不写空串；单节点/聚合 llm 预派发拒绝不计 run。测试：`tests/agent/subagent/test_supervisor_s1_workflow_budget.py`（reserve 顺序、回滚、foreach 部分拒绝）。 |
+| NIT 自定义 memory review usage 不落账 / 默认 SubAgentManager 无 ledger / legacy 尾行与 flush 重试 seq / limit=0 不加载与 bill/total 不刷新 / 测试补齐 | 已修复 | `MemoryReviewService.record_usage` 默认落账 + 内置 `_record_budgeted_usage` 防重复；`AgentLoop` 默认 manager 继承 ledger；`file_lock.py` 跳过 legacy 尾行，`flush` 副本分配 seq 重试安全；`CostLedger` 无条件启动加载且 `total()`/`bill()` refresh；新增 `WorkflowStore` 多进程 seq、多 item foreach、Web resume、ledger refresh/retry/legacy、ephemeral、custom review 等回归测试。 |
+
+
 ## 遗留 / 未做项（如实登记）
 
 - 独立零记忆审阅（设计 grill / 对抗 / 实现后 building review）尚未由主控执行；本轮只修正真实性与 code findings，不冒充独立审阅。

@@ -52,3 +52,13 @@
 - [x] 6.6 [N6] `_parse_non_negative_float` / `_parse_positive_float` 与 `CostLedger` 拒绝 `.nan`/`.inf` 非有限预算配置并加测试。
 - [x] 6.7 [N7] 补齐上述路径测试（`tests/agent/test_supervisor_s1_cost_gate.py`、`tests/web_tests/test_supervisor_s1_cost_gate.py`、`tests/agent/subagent/test_supervisor_s1_workflow_budget.py`、`tests/agent/test_supervisor_s1_loop_external_budget.py`、`tests/agent/test_config.py`）。
 - [x] 6.8 重跑相关测试、全量 pytest、OpenSpec strict validate、瘦 checker 与 witnessloop check 并如实记录结果（含 pending independent review 导致的预期证据门禁状态）。
+
+
+## 7. 第二轮独立复审 findings 修复（2026-12-16）
+
+- [x] 7.1 [HIGH] Web resume 调 `reserve_run_budget` 传 `resume_snapshot=session.resume_snapshot`，按快照历史 + 本轮输入完整估算；被拒时不写用户消息、不清空 `resume_snapshot`、不发 `run_started`、不调 LLM；回归测试 `test_web_resume_budget_reserve_uses_resume_snapshot_and_has_no_side_effects`。
+- [x] 7.2 [MEDIUM] 跨进程并发 reserve 明确列为非目标：design/`docs/architecture.md`/README + EN/`openspec/specs/cost-governance/spec.md` 写清当前单进程内一致保证、跨进程日 rollup 范围与超卖风险窗口；不做持久化 reservation/租约回收。
+- [x] 7.3 [MEDIUM] Ephemeral/benchmark/test `CostLedger()`（无 `ledger_path`）不再经 `AgentLoop.run` flush 到 `~/.asterwynd/ledger.jsonl`；仅显式 `ledger_path` 或 CLI/Web 默认注入落盘；回归测试隔离 HOME 验证。
+- [x] 7.4 [MEDIUM/LOW] `WorkflowScheduler._launch_run` 将估算+预扣前移到 `create_subagent` 之前并把预扣凭证交 `run_subagent(budget_reservation=...)` 复用；`create_subagent` 后失败经 `_discard_empty_subagent` 回滚孤儿 session/spawn 计数并释放预扣；foreach `state.runs`/`subagent_ids`/`run_ids` 只记真实派发成功的 run，单节点/聚合 llm 不把预派发拒绝计成 run；回归测试覆盖预扣顺序、回滚、部分 foreach 拒绝。
+- [x] 7.5 [NIT] `MemoryReviewService.record_usage` 默认恢复 ledger 记账（自定义/注入 reviewer/judge 的 `on_usage` 落账），内置预算 helper 路径经 `_record_budgeted_usage` 避免重复记账；`AgentLoop` 默认 `SubAgentManager` 继承 `cost_ledger`；`file_lock.py` 尾读跳过无 seq legacy 行，`CostLedger.flush` 写失败重试在锁内重分配 seq；`CostLedger` limit=0 也启动加载且 `total()`/`bill()` 前刷新磁盘；补 `WorkflowStore` 多进程 seq、多 item foreach、Web resume 等测试。
+- [x] 7.6 重跑相关测试、全量 pytest 与仓库检查并如实记录结果；S1 独立审阅证据继续保持 pending 状态，不伪造 PASS（待主控独立复审通过后绑定）。

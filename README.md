@@ -125,6 +125,7 @@
 
 - **TraceRecorder**：全链路 step 流（`run_started` → `user_message` → `llm_iteration` → `tool_call` → `approval` → `sandbox` → `compaction` → `completion`）；Web 每次 run 原子落盘 `.asterwynd/traces/<run_id>.json`（错误/取消有终态、`done` 前写完、写失败不反噬 run）。
 - **CostLedger 成本归因**：在既有 `by_session` / `by_phase` / `by_tool` 三维之外，增 workflow 四维归因 `by_workflow` / `by_node` / `by_depth` / `by_edge`——能回答「哪个节点最贵、哪层重复 token 最多、动态 vs 固定 pattern 差多少」。
+- **全局 USD 日预算与边界**：每条 ledger 记录带 UTC `ts` 并按日 rollup（无可归因键的调用进 `unattributed` 桶）；`cost_budget.daily_usd` 启用全局日上限，CLI/Web 入口共享的 `CostLedger` 在调用/派发前按估算预扣、超限返回明确拒绝原因，已落盘成本通过文件锁 + 单调 `seq` 跨进程增量汇总。**非目标与风险**：预扣（reservation）状态是单进程内存态，只保证共享同一 `CostLedger` 实例的调用间一致；CLI 与 Web 等独立进程同时并发发起新调用时可能各自按同一剩余额度预扣，超卖窗口最多为各进程在途预扣额之和。需要严格跨进程上限时应串行化入口或接入外部配额服务。
 - **ErrorClassifier**：结构化错误分类（4 类业务错误 + `unknown` 兜底，审批拒绝归到 `permission_denied`）。
 - **运行态图可视化**：Web 端实时 DAG（节点八档状态、边六档状态，route 控制边单列，桌面/手机双布局）。
 - **Benchmark 闭环**：**72 个任务**（34 本地 + 38 SWE-bench Verified）在 git worktree / Docker 隔离执行，隐藏评测文件防作弊，产出 pass@k / pass^k / cost@pass / bootstrap 95% CI / `fault_owner` 归因；CI 回归门禁对比 baseline（成功率 drop > 5pp 或 p95 超基线 → FAIL）。

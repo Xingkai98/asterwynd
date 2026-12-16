@@ -218,3 +218,99 @@ async def test_queued_subagent_reservation_released_on_cancel(tmp_path) -> None:
     release.set()
     await asyncio.sleep(0.05)
     assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_workflow_reserves_before_create_and_rolls_back_on_admission_failure(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    ledger = CostLedger(daily_usd_limit=10.0, now_fn=_clock)
+    manager = _manager(tmp_path, CountingLLM(), ledger)
+    manager.max_depth = 0  # create succeeds; run_subagent admission rejects depth
+
+    calls: list[str] = []
+    original_reserve = manager.reserve_dispatch_budget
+
+    def spy_reserve(*args, **kwargs):
+        calls.append("reserve")
+        return original_reserve(*args, **kwargs)
+
+    original_create = manager.create_subagent
+
+    def spy_create(*args, **kwargs):
+        calls.append("create")
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "reserve_dispatch_budget", spy_reserve)
+    monkeypatch.setattr(manager, "create_subagent", spy_create)
+
+    result = await WorkflowScheduler(manager).run(
+        parse_workflow_spec(_one_node_spec())
+    )
+    assert calls == ["reserve", "create"]
+    assert result["status"] == "failed"
+    assert manager._sessions == {}
+    assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_workflow_reserve_rejection_creates_no_subagent_session(
+    tmp_path, monkeypatch
+) -> None:
+    ledger = CostLedger(daily_usd_limit=0.01, now_fn=_clock)
+    ledger.record("gpt-4o-mini", 66_000, 0, session_id="seed", phase="building")
+    assert ledger.available_usd() == pytest.approx(0.0001, abs=1e-9)
+    manager = _manager(tmp_path, CountingLLM(), ledger)
+
+    calls: list[str] = []
+    original_create = manager.create_subagent
+
+    def spy_create(*args, **kwargs):
+        calls.append("create")
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "create_subagent", spy_create)
+    scheduler = WorkflowScheduler(manager)
+    # Bypass the earlier pre-check so the reserve path inside _launch_run is exercised.
+    monkeypatch.setattr(scheduler, "_check_daily_budget_before_dispatch", lambda state: True)
+    result = await scheduler.run(parse_workflow_spec(_one_node_spec()))
+    assert result["status"] == "budget_exceeded"
+    assert result["budget"]["exceeded_dimension"] == "daily_usd"
+    assert calls == []
+    assert manager._sessions == {}
+    assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_foreach_partial_budget_rejection_counts_only_real_runs(tmp_path) -> None:
+    import asyncio
+
+    class SlowLLM:
+        model = "gpt-4o-mini"
+
+        async def chat(self, messages, tools=None, model="gpt-4o"):
+            await asyncio.sleep(0.05)
+            return LLMResponse(
+                content="ok",
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=10, output_tokens=10),
+            )
+
+    ledger = CostLedger(daily_usd_limit=1.0, now_fn=_clock)
+    manager = _manager(tmp_path, SlowLLM(), ledger)
+    one_item = manager.estimate_dispatch_reserve_usd("do a", mode=AgentMode.BUILD)
+    assert one_item > 0
+    ledger.daily_usd_limit = one_item * 1.5
+
+    result = await WorkflowScheduler(manager).run(
+        parse_workflow_spec(_foreach_spec(["a", "b"]))
+    )
+    assert result["status"] == "budget_exceeded"
+    fan = next(node for node in result["nodes"] if node["id"] == "fan")
+    assert fan["runs"] == 1
+    assert len(fan.get("subagent_ids", [])) == 1
+    assert all(fan.get("subagent_ids", []))
+    assert len(manager._sessions) == 1
+    assert ledger.reserved_usd() == 0.0

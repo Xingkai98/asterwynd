@@ -55,7 +55,13 @@ def exclusive_file_lock(lock_path: str | Path) -> Iterator[None]:
 
 
 def _seq_from_line(line: bytes, *, field: str) -> int | None:
-    """Return ``int`` seq from one JSON line, ``0`` if valid JSON lacks seq, None if unparsable."""
+    """Return a positive ``int`` seq from one JSON line.
+
+    Missing/non-positive/legacy seq is reported as ``None`` so the tail scanner
+    keeps walking backwards over legacy lines instead of treating the last
+    legacy line as seq 0 and restarting numbering at 1 (which would collide
+    with earlier sequenced records).
+    """
     stripped = line.strip()
     if not stripped:
         return None
@@ -66,19 +72,20 @@ def _seq_from_line(line: bytes, *, field: str) -> int | None:
     if not isinstance(doc, dict):
         return None
     value = doc.get(field)
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return value
-    return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0:
+        return None
+    return value
 
 
 def last_jsonl_seq(path: str | Path, *, field: str = "seq") -> int:
     """Read the last complete JSONL record's ``seq`` (tail read, call under lock).
 
-    A missing/empty file returns 0.  Legacy lines without ``seq`` also yield 0
-    (the allocator starts new numbering at 1; new appends always carry ``seq``
-    so subsequent reads find the newest seq from the tail).
+    A missing/empty file (or a file with only legacy lines without ``seq``)
+    returns 0.  Trailing legacy lines without ``seq`` are skipped while scanning
+    backwards so the last positively sequenced record still governs the next
+    allocation; new appends always carry ``seq``.
     """
     p = Path(path)
     try:

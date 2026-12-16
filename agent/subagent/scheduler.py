@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -1925,13 +1926,16 @@ class WorkflowScheduler:
             mode=node.mode,
             reuse_state=state,
         )
-        state.subagent_id = envelope["subagent_id"]
-        state.run_id = envelope["run_id"]
+        state.subagent_id = envelope.get("subagent_id") or None
+        state.run_id = envelope.get("run_id") or None
         state.summary = envelope.get("summary", "") or ""
         state.reason = envelope.get("reason")
         self._release(1)
         self._apply_run_status(
-            state, envelope["status"], reason=envelope.get("reason")
+            state,
+            envelope["status"],
+            reason=envelope.get("reason"),
+            count_run=bool(state.run_id) and envelope.get("status") != "queue_full",
         )
 
     async def _execute_aggregate(self, state: NodeState) -> None:
@@ -1950,15 +1954,18 @@ class WorkflowScheduler:
                 mode=node.mode,
                 reuse_state=state,
             )
-            state.subagent_id = envelope["subagent_id"]
-            state.run_id = envelope["run_id"]
+            state.subagent_id = envelope.get("subagent_id") or None
+            state.run_id = envelope.get("run_id") or None
             state.summary = envelope.get("summary", "") or ""
             state.reason = envelope.get("reason")
             for slot in node.outputs:
                 state.slots[slot] = state.summary or merged
             self._release(1)
             self._apply_run_status(
-                state, envelope["status"], reason=envelope.get("reason")
+                state,
+                envelope["status"],
+                reason=envelope.get("reason"),
+                count_run=bool(state.run_id) and envelope.get("status") != "queue_full",
             )
             return
         # collect：纯逻辑聚合，不产生 run（completed 只数真实 run）。没有下游 LLM run
@@ -2070,8 +2077,6 @@ class WorkflowScheduler:
                 summaries.append("")
                 failures += 1
                 continue
-            state.subagent_ids.append(envelope["subagent_id"])
-            state.run_ids.append(envelope.get("run_id") or "")
             summaries.append(envelope.get("summary", "") or "")
             reason = envelope.get("reason")
             if envelope.get("status") == "budget_exceeded" and self._is_daily_budget_reason(reason):
@@ -2079,7 +2084,17 @@ class WorkflowScheduler:
                 daily_budget_reason = reason or self._budget_detail
             if envelope["status"] != "completed":
                 failures += 1
-        state.runs = len(items)
+        # 只把**真实派发成功**的项计入 runs / subagent_ids / run_ids：
+        # 预算预扣失败、异常或 queue_full 的项没有 run 身份，不得计成 run，
+        # 也不得写入空字符串占位（否则 envelope 会显示 runs=len(items) 且
+        # subagent_ids 含空项）。
+        state.subagent_ids = []
+        state.run_ids = []
+        for slot in state.item_runs:
+            if slot is not None and slot.subagent_id and slot.run_id:
+                state.subagent_ids.append(slot.subagent_id)
+                state.run_ids.append(slot.run_id)
+        state.runs = len(state.run_ids)
         state.summary = "\n".join(summaries)
         if (
             daily_budget_reason is not None
@@ -2338,6 +2353,73 @@ class WorkflowScheduler:
 
     # -- run 派发（身份 contextvar 的唯一 set 点） ---------------------------
 
+    @staticmethod
+    def _callable_accepts_keyword(fn, name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return True
+        return name in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _reserve_launch_budget(
+        self,
+        task: str,
+        *,
+        session: Any = None,
+        mode: str | None = None,
+        label: str | None = None,
+    ):
+        """Estimate + atomically reserve before creating a subagent session.
+
+        Falls back to the legacy affordability check / ledger check only for
+        manager doubles that do not expose ``reserve_dispatch_budget``.
+        """
+        manager = self.manager
+        reserver = getattr(manager, "reserve_dispatch_budget", None)
+        if callable(reserver):
+            return reserver(task, session=session, mode=mode, label=label)
+        checker_affordable = getattr(manager, "check_dispatch_affordable", None)
+        if callable(checker_affordable):
+            checker_affordable(task, session=session, mode=mode, label=label)
+            return None
+        ledger = getattr(manager, "cost_ledger", None)
+        checker = getattr(ledger, "check_daily_budget", None)
+        if callable(checker):
+            checker(label=label)
+        return None
+
+    def _release_launch_reservation(self, reservation) -> None:
+        if reservation is None:
+            return
+        ledger = getattr(self.manager, "cost_ledger", None)
+        releaser = getattr(ledger, "release_daily_reservation", None)
+        if callable(releaser):
+            releaser(reservation)
+
+    def _rollback_launch_session(
+        self,
+        subagent_id: str | None,
+        reuse_state: NodeState | _ItemRunSlot | None,
+        created_session: bool,
+    ) -> None:
+        if not created_session or not subagent_id:
+            return
+        discard = getattr(self.manager, "_discard_empty_subagent", None)
+        if callable(discard):
+            try:
+                discard(subagent_id)
+            except Exception:  # noqa: BLE001 - rollback 尽力而为
+                logger.warning("Failed to roll back orphan subagent session", exc_info=True)
+        if (
+            reuse_state is not None
+            and getattr(reuse_state, "subagent_id", None) == subagent_id
+        ):
+            reuse_state.subagent_id = None
+            if hasattr(reuse_state, "run_id"):
+                reuse_state.run_id = None
+
     async def _launch_run(
         self,
         *,
@@ -2375,25 +2457,30 @@ class WorkflowScheduler:
         effective_mode = manager.effective_mode(node.mode)
         token_ceiling = set_mode_ceiling(effective_mode)
         subagent_id: str | None = None
+        reservation = None
+        created_session = False
         try:
-            checker_affordable = getattr(manager, "check_dispatch_affordable", None)
-            if callable(checker_affordable):
-                try:
-                    checker_affordable(
-                        task,
-                        mode=effective_mode,
-                        label=f"workflow:{self.workflow_id}:{node.id}",
-                    )
-                except DailyBudgetExceeded as exc:
-                    self._note_daily_budget(exc)
-                    return {
-                        "subagent_id": "",
-                        "run_id": "",
-                        "status": "budget_exceeded",
-                        "summary": "",
-                        "reason": str(exc),
-                    }
-            subagent_id = reuse_state.subagent_id if reuse_state and reuse_state.subagent_id else None
+            existing_subagent_id = (
+                reuse_state.subagent_id
+                if reuse_state and getattr(reuse_state, "subagent_id", None)
+                else None
+            )
+            # 估算 + 预扣必须在 create_subagent 之前完成：否则预扣失败会留下
+            # 孤儿 subagent session（旧实现只 check 不 reserve，真正 reserve 在
+            # run_subagent 内，create 已经发生）。若本次复用已有 session，则按
+            # 已有会话消息历史估算。
+            existing_session = None
+            if existing_subagent_id:
+                sessions = getattr(manager, "_sessions", None)
+                if hasattr(sessions, "get"):
+                    existing_session = sessions.get(existing_subagent_id)
+            reservation = self._reserve_launch_budget(
+                task,
+                session=existing_session,
+                mode=effective_mode,
+                label=f"workflow:{self.workflow_id}:{node.id}",
+            )
+            subagent_id = existing_subagent_id
             if subagent_id is None:
                 created = manager.create_subagent(
                     name=session_name or node.name or node.id,
@@ -2401,29 +2488,68 @@ class WorkflowScheduler:
                     mode=mode,
                 )
                 subagent_id = created["subagent_id"]
+                created_session = True
                 if reuse_state is not None:
                     reuse_state.subagent_id = subagent_id
+            run_kwargs: dict[str, Any] = dict(
+                subagent_id=subagent_id,
+                task=task,
+                wait=False,
+                max_tokens=node.max_tokens,
+                max_time_s=node.max_time_s,
+                # edge 在**调度器派发点**算出（决策 6：``_new_run`` 没有「上游节点」
+                # contextvar，推不出来）；foreach 展开项复用容器节点的数据入边。
+                edge=self._edge_for(node.id),
+            )
+            if reservation is not None:
+                if self._callable_accepts_keyword(
+                    manager.run_subagent, "budget_reservation"
+                ):
+                    # 预扣所有权移交给 run_subagent（成功/失败由它记录或释放；
+                    # 失败路径调度器仍做一次幂等释放兜底）。
+                    run_kwargs["budget_reservation"] = reservation
+                else:
+                    # 外部/桩 manager 不接受预扣凭证：释放后走它自己的准入。
+                    self._release_launch_reservation(reservation)
+                    reservation = None
             try:
-                launched = await manager.run_subagent(
-                    subagent_id=subagent_id,
-                    task=task,
-                    wait=False,
-                    max_tokens=node.max_tokens,
-                    max_time_s=node.max_time_s,
-                    # edge 在**调度器派发点**算出（决策 6：``_new_run`` 没有「上游节点」
-                    # contextvar，推不出来）；foreach 展开项复用容器节点的数据入边。
-                    edge=self._edge_for(node.id),
-                )
+                launched = await manager.run_subagent(**run_kwargs)
             except DailyBudgetExceeded as exc:
+                self._rollback_launch_session(
+                    subagent_id, reuse_state, created_session
+                )
+                self._release_launch_reservation(reservation)
+                reservation = None
                 self._note_daily_budget(exc)
                 return {
-                    "subagent_id": subagent_id or "",
+                    "subagent_id": "",
                     "run_id": "",
                     "status": "budget_exceeded",
                     "summary": "",
                     "reason": str(exc),
                 }
+            except Exception:
+                self._rollback_launch_session(
+                    subagent_id, reuse_state, created_session
+                )
+                self._release_launch_reservation(reservation)
+                reservation = None
+                raise
+            # 成功入队（含 queue_full 已由 manager 释放）后所有权归 run；
+            # 调度器不得在 finally 中释放一个仍在途 run 持有的预扣。
+            reservation = None
+        except DailyBudgetExceeded as exc:
+            self._note_daily_budget(exc)
+            return {
+                "subagent_id": "",
+                "run_id": "",
+                "status": "budget_exceeded",
+                "summary": "",
+                "reason": str(exc),
+            }
         finally:
+            if reservation is not None:
+                self._release_launch_reservation(reservation)
             reset_mode_ceiling(token_ceiling)
             reset_bus(token_bus)
             reset_graph_distance(token_distance)
@@ -2501,9 +2627,15 @@ class WorkflowScheduler:
             reuse_state.failure_count = count
 
     def _apply_run_status(
-        self, state: NodeState, status: str, *, reason: str | None = None
+        self,
+        state: NodeState,
+        status: str,
+        *,
+        reason: str | None = None,
+        count_run: bool = True,
     ) -> None:
-        state.runs += 1
+        if count_run:
+            state.runs += 1
         if status == "completed":
             state.status = "completed"
         elif status == "cancelled":

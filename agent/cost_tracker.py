@@ -6,6 +6,7 @@ import math
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from itertools import count
 from pathlib import Path
 from typing import Callable
@@ -227,6 +228,52 @@ BUCKET_ROUND = 9
 _DEPTH_OVERFLOW_KEY = "3+"
 
 
+
+
+@lru_cache(maxsize=8)
+def _load_ledger_snapshot(
+    path_str: str, mtime_ns: int, size: int
+) -> tuple[tuple[dict, ...], float, frozenset[int], int]:
+    """Parse a full ledger file once per (path, mtime, size) snapshot.
+
+    Web/CLI tests and long-lived processes may construct many ``CostLedger``
+    instances over the same large home ledger; caching the immutable snapshot
+    keeps startup loading (even with ``daily_usd_limit == 0``) fast while each
+    instance still gets its own entry list / pending cursor.  ``mtime_ns`` and
+    ``size`` in the key invalidate the cache on any append/rewrite.
+    """
+    p = Path(path_str)
+    lock = p.with_name(p.name + ".lock")
+    with exclusive_file_lock(lock):
+        try:
+            data = p.read_bytes()
+        except OSError:
+            data = b""
+    entries: list[dict] = []
+    total = 0.0
+    known: set[int] = set()
+    for raw_line in data.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            entry = json.loads(raw_line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        seq = entry.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            if seq in known:
+                continue
+            known.add(seq)
+        entries.append(entry)
+        cost = entry.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            total += cost
+    return tuple(entries), total, frozenset(known), len(data)
+
+
 def _depth_key(depth: Any) -> str:
     """图距 -> ``by_depth`` 桶名（0/1/2/3+）。非整数一律折进 leaf 桶。"""
     if isinstance(depth, bool) or not isinstance(depth, int):
@@ -288,8 +335,9 @@ class CostLedger:
         )
         self._disk_offset = 0
         self._known_seqs: set[int] = set()
-        # 启动即加载（仅预算启用时；limit=0 的既有调用保持零 I/O 兼容）。
-        if self.ledger_path is not None and self.daily_usd_limit > 0:
+        # 启动即加载持久化历史（无论日预算是否启用：limit=0 时 bill()/total()
+        # 也必须看到既有 ledger 记录，便于跨进程历史统计/审计）。
+        if self.ledger_path is not None:
             self._refresh_from_disk()
 
     def record(
@@ -345,6 +393,7 @@ class CostLedger:
                 _logger.warning("Failed to persist ledger entry", exc_info=True)
 
     def total(self) -> float:
+        self._refresh_from_disk()
         return self._total_cost
 
     # -- 时间戳 / 日 rollup / 预扣（change supervisor-s1-cost-gates） ----------
@@ -415,6 +464,23 @@ class CostLedger:
         p = Path(path)
         if not p.exists():
             return
+        # Fresh full load (constructor / empty ledger): reuse the shared
+        # snapshot cache so repeated instances don't reparse a multi-MB file.
+        if self._disk_offset == 0 and not self._entries and not self._pending_entries:
+            try:
+                st = p.stat()
+                resolved = str(p.resolve())
+            except OSError:
+                return
+            entries, total, known, offset = _load_ledger_snapshot(
+                resolved, st.st_mtime_ns, st.st_size
+            )
+            self._entries.extend(entries)
+            self._total_cost += total
+            self._known_seqs.update(known)
+            self._disk_offset = offset
+            self._flushed_count = len(self._entries)
+            return
         lock = p.with_name(p.name + ".lock")
         with exclusive_file_lock(lock):
             if not p.exists():
@@ -447,7 +513,7 @@ class CostLedger:
                 cost = entry.get("cost")
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool):
                     self._total_cost += cost
-                self._flushed_count = len(self._entries)
+                self._flushed_count = len(self._entries) - len(self._pending_entries)
 
     def entries_for_day(self, day: date | datetime | str | None = None) -> list[dict]:
         self._refresh_from_disk()
@@ -624,6 +690,7 @@ class CostLedger:
         的桶键（node id / edge 串）在不同 workflow 间会重名——不过滤就会把别的
         workflow 的成本串进本 workflow 的 attribution 快照（D7/Q15）。
         """
+        self._refresh_from_disk()
         by_session: dict[str, dict] = {}
         by_phase: dict[str, dict] = {}
         by_tool: dict[str, dict] = {}
@@ -707,24 +774,29 @@ class CostLedger:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
         lock = target.with_name(target.name + ".lock")
+        allocated: list[tuple[dict, int]] = []
+        payloads: list[dict] = []
         with exclusive_file_lock(lock):
             next_seq = last_jsonl_seq(target)
             for entry in pending:
-                existing = entry.get("seq")
-                if isinstance(existing, int) and not isinstance(existing, bool):
-                    next_seq = max(next_seq, existing)
-                    self._known_seqs.add(existing)
-                else:
-                    next_seq += 1
-                    entry["seq"] = next_seq
-                    self._known_seqs.add(next_seq)
+                next_seq += 1
+                # 在副本上分配 seq：写失败时 pending entry 不保留旧 seq，
+                # 重试会在锁内按文件最新尾号重新分配，避免其他进程在两次
+                # 尝试之间追加后发生 seq 重复（重试冲突回归）。
+                payload = dict(entry)
+                payload["seq"] = next_seq
+                payloads.append(payload)
+                allocated.append((entry, next_seq))
             with target.open("a", encoding="utf-8") as handle:
-                for entry in pending:
-                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                for payload in payloads:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 handle.flush()
-        # Successfully persisted: drop only the flushed snapshot (new records
-        # that raced in during the sync block are impossible under asyncio, but
-        # slicing keeps the invariant explicit for threaded callers).
+        # Write succeeded: publish seqs on the in-memory entries and drop the
+        # flushed snapshot. New records that raced in during the sync block are
+        # impossible under asyncio, but slicing keeps the invariant explicit.
+        for entry, seq in allocated:
+            entry["seq"] = seq
+            self._known_seqs.add(seq)
         flushed_ids = {id(entry) for entry in pending}
         self._pending_entries = [
             entry for entry in self._pending_entries if id(entry) not in flushed_ids
@@ -740,6 +812,16 @@ class CostLedger:
         p = Path(path)
         if not p.exists():
             return
+        # If this ledger already tracks the same persistent file (constructor
+        # loaded it at startup), reuse the incremental refresh path rather than
+        # re-reading and potentially duplicating legacy seq-less entries.
+        if self.ledger_path is not None:
+            try:
+                if p.resolve() == Path(self.ledger_path).resolve():
+                    self._refresh_from_disk()
+                    return
+            except OSError:
+                pass
         for line in p.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
