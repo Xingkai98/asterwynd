@@ -1390,6 +1390,196 @@ def benchmark_gate(
 session_app = typer.Typer(help="会话管理")
 app.add_typer(session_app, name="session")
 
+supervisor_app = typer.Typer(help="Supervisor / Bot / Thread（Personal Agent v1）")
+app.add_typer(supervisor_app, name="supervisor")
+
+
+def _build_supervisor_service(
+    *,
+    config_path: Optional[Path],
+    workspace: Optional[str],
+    provider: str,
+    model: Optional[str],
+    need_llm: bool,
+):
+    """Construct a SupervisorService for CLI commands (lazy import)."""
+    import json as _json
+
+    from agent.supervisor.service import SupervisorService
+
+    config = _load_cli_config(config_path)
+    if not config.supervisor.enabled:
+        typer.echo(
+            "Error: supervisor is disabled; set supervisor.enabled: true in config",
+            err=True,
+        )
+        raise SystemExit(1)
+    workspace_root = _resolve_workspace(workspace) if workspace else Path.cwd().resolve()
+    llm = build_llm(provider, model, config=config) if need_llm else None
+    cost_ledger = CostLedger(
+        daily_usd_limit=config.cost_budget.daily_usd,
+        reserve_usd_per_call=config.cost_budget.reserve_usd_per_call,
+        ledger_path=default_ledger_path(),
+    )
+    return SupervisorService(
+        workspace_root=workspace_root,
+        llm=llm,
+        config=config,
+        cost_ledger=cost_ledger,
+    )
+
+
+@supervisor_app.command("create-bot")
+def supervisor_create_bot(
+    name: str = typer.Option(..., "--name", help="Bot 显示名"),
+    persona: str = typer.Option("", "--persona", help="Bot persona"),
+    system_prompt: str = typer.Option("", "--system-prompt", help="Bot 系统提示"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+):
+    """创建持久 Bot 身份（id/name/persona/system prompt/home 记忆目录）。"""
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider="openai",
+        model=None,
+        need_llm=False,
+    )
+    bot = service.create_bot(name=name, persona=persona, system_prompt=system_prompt)
+    typer.echo(_json.dumps({"bot": bot.to_dict(), "session_id": f"bot-{bot.id}"}, ensure_ascii=False))
+
+
+@supervisor_app.command("bots")
+def supervisor_bots(
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+):
+    """列出工作区内持久 Bot 身份。"""
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider="openai",
+        model=None,
+        need_llm=False,
+    )
+    typer.echo(_json.dumps({"bots": [b.to_dict() for b in service.list_bots()]}, ensure_ascii=False))
+
+
+@supervisor_app.command("bot-chat")
+def supervisor_bot_chat(
+    bot_id: str = typer.Argument(..., help="Bot id"),
+    message: str = typer.Argument(..., help="消息内容"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+    provider: str = typer.Option(
+        os.environ.get("ASTERWYND_PROVIDER", "openai"), "--provider", help="LLM 提供商"
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="模型"),
+):
+    """对 Bot 级持久会话发一轮消息（复用 SessionStore / 记忆 / ContextBuilder）。"""
+    import asyncio as _asyncio
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider=provider,
+        model=model,
+        need_llm=True,
+    )
+    result = _asyncio.run(service.bot_chat(bot_id, message))
+    typer.echo(_json.dumps(result, ensure_ascii=False))
+
+
+@supervisor_app.command("send")
+def supervisor_send(
+    bot_id: str = typer.Argument(..., help="Bot id"),
+    message: str = typer.Argument(..., help="任务内容"),
+    thread_id: Optional[str] = typer.Option(None, "--thread", help="指定已有 Thread id（走 Fast Path）"),
+    dedupe_key: Optional[str] = typer.Option(None, "--dedupe-key", help="(source, dedupe_key) 去重键"),
+    source: str = typer.Option("user", "--source", help="消息来源 user/inbox/trigger/watchdog"),
+    actor_run_id: Optional[str] = typer.Option(None, "--actor-run-id", help="自激抑制 run id"),
+    wait: bool = typer.Option(True, "--wait/--no-wait", help="等待 Worker 完成并回读 Thread"),
+    timeout_s: Optional[float] = typer.Option(None, "--timeout", help="等待超时秒数"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+    provider: str = typer.Option(
+        os.environ.get("ASTERWYND_PROVIDER", "openai"), "--provider", help="LLM 提供商"
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="模型"),
+):
+    """向 Bot 提交一条消息：Fast Path 或 Supervisor Router 建/复用 Thread 并派单 Worker。"""
+    import asyncio as _asyncio
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider=provider,
+        model=model,
+        need_llm=True,
+    )
+    result = _asyncio.run(
+        service.send_message(
+            bot_id,
+            message,
+            source=source,
+            thread_id=thread_id,
+            dedupe_key=dedupe_key,
+            actor_run_id=actor_run_id,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+    )
+    typer.echo(_json.dumps(result, ensure_ascii=False))
+
+
+@supervisor_app.command("threads")
+def supervisor_threads(
+    bot_id: Optional[str] = typer.Option(None, "--bot", help="按 Bot 过滤"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+):
+    """列出持久化 Thread 元数据。"""
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider="openai",
+        model=None,
+        need_llm=False,
+    )
+    typer.echo(_json.dumps(service.list_threads_payload(bot_id=bot_id), ensure_ascii=False))
+
+
+@supervisor_app.command("thread-show")
+def supervisor_thread_show(
+    thread_id: str = typer.Argument(..., help="Thread id"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+):
+    """查看 Thread 元数据 + 有界日志（摘要/ref/trace 链接）。"""
+    import json as _json
+
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider="openai",
+        model=None,
+        need_llm=False,
+    )
+    try:
+        payload = service.read_thread_payload(thread_id)
+    except KeyError:
+        typer.echo(f"Error: unknown thread: {thread_id}", err=True)
+        raise SystemExit(1)
+    typer.echo(_json.dumps(payload, ensure_ascii=False))
+
 
 def _get_session_store(config: AsterwyndConfig | None = None,
                       workspace_root: Path | None = None) -> SessionStore:

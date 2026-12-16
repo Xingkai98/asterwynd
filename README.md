@@ -43,6 +43,7 @@
 - **父 agent 永远 bounded**：父只收 bounded envelope（`workflow_id`/`status`/`completed`/`failed`/`pending`/`root_result_ref`），子级结果落盘 `result_ref`，按需显式 inspect，不默认展开。
 - **零成本试错**：`DryRunWorkflow` 不真跑，就能看到图会怎么走、文本会怎么流——模型不必写一次性真 workflow 探路。
 - **会话级 follow-up 队列（Super-agent S0）**：同一 Web session 运行中到达的后续用户消息进入有界 FIFO 队列（turn 边界 later 语义），当前 run 结束后按序启动独立 run；容量硬上界、`queue_full` 显式拒绝、`message_queued` 回执、`reset` 清空，配置可关闭回退旧行为。
+- **Personal Agent v1（Super-agent S2）**：持久 Bot 身份/会话/home 记忆 + 复用 `RoomLog` 的 Thread 元数据（goal/gate/budget.used/dedupe/subscriber_mode，只存摘要与 ref）+ 每请求构造的 `read_only` Supervisor Router（恰好 9 工具白名单、`supervisor.router_model`、不落 `router_state.json`）+ 复用 `SubAgentManager` 的单 Worker（忙时写有界 inbox、iteration 顶部 drain、`Message.source` 区分注入来源）+ Worker 结果 ≤100 字摘要 + trace 链接回写 Thread（详情走 `result_ref`）；Fast Path 覆盖 thread 命中/规则路由/去重/自激抑制/排队，CLI `asterwynd supervisor` 与 `/api/supervisor/*` 可用，默认 `supervisor.enabled=false` 回退。
 
 <p align="center">
   <img src="./docs/assets/readme/workflow-orchestration.svg" alt="Workflow 编排：声明 → 调度 → 预算/账本/可见" width="1000" />

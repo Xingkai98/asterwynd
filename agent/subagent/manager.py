@@ -165,6 +165,24 @@ TERMINAL_RUN_STATUSES = frozenset(
 
 
 @dataclass
+class WorkerInboxItem:
+    """A follow-up message delivered to a busy Worker at its next iteration top.
+
+    Supervisor S2: when ``worker_inbox_enabled`` is on, ``run_subagent`` on a
+    session that already has an active run no longer raises; it appends the
+    task here and the running AgentLoop drains it at the top of the next
+    iteration as a ``role=user`` ``Message(source="inbox")``.
+    """
+    item_id: str
+    content: str
+    source: str = "inbox"
+    thread_id: str | None = None
+    actor_run_id: str | None = None
+    dedupe_key: str | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
 class SubagentArtifact:
     path: str
     kind: str = "file"
@@ -221,6 +239,8 @@ class SubagentRunRecord:
     # Internal: daily-budget reservation held from dispatch until the run's
     # first LLM call (or terminal cleanup). Not serialized in envelopes.
     budget_reservation: object | None = field(default=None, repr=False)
+    # Internal: terminal run listeners are notified at most once.
+    _terminal_notified: bool = field(default=False, repr=False)
 
     def to_result_dict(self) -> dict:
         """Parent/public run envelope（D7 的第三种表示，Q6）。
@@ -460,6 +480,8 @@ class SubAgentManager:
         max_queued_runs: int | None = None,
         max_spawns: int | None = None,
         max_depth: int | None = None,
+        worker_inbox_enabled: bool = False,
+        worker_inbox_max_size: int | None = None,
     ):
         self.llm = llm
         self.config = config
@@ -538,6 +560,18 @@ class SubAgentManager:
         #: cleanup (queued/cancelled runs release them via ``_release_run_budget``).
         self._run_budget_reservations: dict[str, object] = {}
         self._dispatch_tool_tokens_cache: dict[AgentMode, int] = {}
+        # Supervisor S2: busy-worker inbox (opt-in rollback switch; default off
+        # preserves the historical "already has an active run" RuntimeError).
+        self.worker_inbox_enabled = bool(worker_inbox_enabled)
+        self.worker_inbox_max_size = (
+            worker_inbox_max_size
+            if worker_inbox_max_size is not None
+            else self.max_queued_runs
+        )
+        self._inboxes: dict[str, deque[WorkerInboxItem]] = {}
+        self._inbox_counter = 0
+        self._drained_inbox: list[dict] = []
+        self._run_listeners: list[Callable[[SubagentSessionRecord, SubagentRunRecord], None]] = []
 
     @property
     def max_concurrent_runs(self) -> int:
@@ -969,6 +1003,102 @@ class SubAgentManager:
         """Per-workflow rejection counts, keyed by kind (``depth_capped`` etc.)."""
         return dict(self._workflow_rejection_counts.get(workflow_id, {}))
 
+    # ------------------------------------------------------------------
+    # Worker inbox (Supervisor S2)
+    # ------------------------------------------------------------------
+
+    def add_run_listener(
+        self, listener: Callable[[SubagentSessionRecord, SubagentRunRecord], None]
+    ) -> None:
+        """Register a synchronous terminal-run listener (called at most once/run)."""
+        self._run_listeners.append(listener)
+
+    def remove_run_listener(self, listener) -> None:
+        if listener in self._run_listeners:
+            self._run_listeners.remove(listener)
+
+    def _notify_run_terminal(
+        self, session: SubagentSessionRecord, run: SubagentRunRecord
+    ) -> None:
+        if run._terminal_notified:
+            return
+        run._terminal_notified = True
+        for listener in list(self._run_listeners):
+            try:
+                listener(session, run)
+            except Exception:  # noqa: BLE001 - observability must not break run lifecycle
+                logger.warning(
+                    "Subagent run listener failed run_id=%s", run.run_id, exc_info=True
+                )
+
+    def enqueue_worker_inbox(
+        self,
+        subagent_id: str,
+        content: str,
+        *,
+        source: str = "inbox",
+        thread_id: str | None = None,
+        actor_run_id: str | None = None,
+        dedupe_key: str | None = None,
+    ) -> WorkerInboxItem | None:
+        """Append a follow-up to a worker's bounded inbox; None when full."""
+        self._require_session(subagent_id)
+        if not content:
+            return None
+        inbox = self._inboxes.setdefault(subagent_id, deque())
+        if len(inbox) >= self.worker_inbox_max_size:
+            return None
+        self._inbox_counter += 1
+        item = WorkerInboxItem(
+            item_id=f"inbox-{self._inbox_counter}",
+            content=content,
+            source=source or "inbox",
+            thread_id=thread_id,
+            actor_run_id=actor_run_id,
+            dedupe_key=dedupe_key,
+        )
+        inbox.append(item)
+        return item
+
+    def inbox_items(self, subagent_id: str) -> list[WorkerInboxItem]:
+        return list(self._inboxes.get(subagent_id, ()))
+
+    def inbox_size(self, subagent_id: str) -> int:
+        return len(self._inboxes.get(subagent_id, ()))
+
+    def drain_worker_inbox(self, subagent_id: str) -> list[WorkerInboxItem]:
+        """Pop all pending inbox items for ``subagent_id`` (drain at iteration top)."""
+        inbox = self._inboxes.get(subagent_id)
+        if not inbox:
+            return []
+        items = list(inbox)
+        inbox.clear()
+        for item in items:
+            self._drained_inbox.append(
+                {
+                    "subagent_id": subagent_id,
+                    "item_id": item.item_id,
+                    "source": item.source,
+                    "thread_id": item.thread_id,
+                    "content_preview": item.content[:200],
+                }
+            )
+        if len(self._drained_inbox) > 200:
+            del self._drained_inbox[:-200]
+        return items
+
+    def drain_worker_inbox_for_run(self, run_id: str) -> list[WorkerInboxItem]:
+        for subagent_id, session in self._sessions.items():
+            if session.active_run_id == run_id:
+                return self.drain_worker_inbox(subagent_id)
+            for run in session.runs:
+                if run.run_id == run_id and run.status == "running":
+                    return self.drain_worker_inbox(subagent_id)
+        return []
+
+    def drained_inbox_history(self) -> list[dict]:
+        return list(self._drained_inbox)
+
     async def run_subagent(
         self,
         *,
@@ -980,14 +1110,57 @@ class SubAgentManager:
         max_time_s: float | None = None,
         edge: str | None = None,
         budget_reservation: object | None = None,
+        source: str = "user",
+        thread_id: str | None = None,
+        actor_run_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict:
         reservation = budget_reservation
         try:
             session = self._require_session(subagent_id)
-            # 准入层（仍 fail-fast）：同 session 已有 active run → 拒绝并等待或取消
-            # 当前 run；不进入跨 session 队列（spec delta MODIFIED requirement）。
+            # 准入层（仍 fail-fast）：同 session 已有 active run 时：
+            # - 默认（worker_inbox_enabled=False）保持既有行为：抛 RuntimeError；
+            # - Supervisor S2 开启后：忙时写入 Worker inbox，由运行中 AgentLoop
+            #   下一轮 iteration 顶部 drain（不再 raise）。
             if session.active_run_id is not None:
-                raise RuntimeError(f"subagent {subagent_id} already has an active run")
+                if not self.worker_inbox_enabled:
+                    raise RuntimeError(f"subagent {subagent_id} already has an active run")
+                active = self.active_run(subagent_id)
+                item = self.enqueue_worker_inbox(
+                    subagent_id,
+                    task,
+                    # Busy-worker delivery happens through the Worker inbox:
+                    # provenance is always ``inbox`` (never confused with a
+                    # real user message after persistence/resume).
+                    source="inbox",
+                    thread_id=thread_id,
+                    actor_run_id=actor_run_id,
+                    dedupe_key=dedupe_key,
+                )
+                if item is None:
+                    return {
+                        "subagent_id": subagent_id,
+                        "run_id": active.run_id if active is not None else None,
+                        "status": "queue_full",
+                        "reason": (
+                            f"worker inbox is full ({self.worker_inbox_max_size}/"
+                            f"{self.worker_inbox_max_size}); wait for the active run "
+                            "to drain it before sending more"
+                        ),
+                        "queued": False,
+                    }
+                position = self.inbox_size(subagent_id)
+                return {
+                    "subagent_id": subagent_id,
+                    "run_id": active.run_id if active is not None else None,
+                    "active_run_id": active.run_id if active is not None else None,
+                    "status": "inbox_queued",
+                    "queued": True,
+                    "inbox_item_id": item.item_id,
+                    "inbox_position": position,
+                    "source": item.source,
+                    "thread_id": item.thread_id,
+                }
             self._check_admission(check_daily_budget=reservation is None)
             if reservation is None:
                 reservation = self.reserve_dispatch_budget(
@@ -1019,7 +1192,9 @@ class SubAgentManager:
             raise
         self._remember_run_reservation(run.run_id, reservation)
         try:
-            await self._enqueue_run(session, run, wait=wait, timeout_s=timeout_s)
+            await self._enqueue_run(
+                session, run, wait=wait, timeout_s=timeout_s, source=source
+            )
         except BaseException:
             self._handle_enqueue_failure(session, run)
             raise
@@ -1148,6 +1323,7 @@ class SubAgentManager:
         wait: bool = False,
         timeout_s: float | None = None,
         resume_snapshot: "SessionSnapshot | None" = None,
+        source: str = "user",
     ) -> None:
         """Queue a run for execution, optionally blocking until it terminates.
 
@@ -1161,7 +1337,9 @@ class SubAgentManager:
         """
         session.active_run_id = run.run_id
         session.status = "running"
-        session.messages.append(Message(role="user", content=run.task))
+        session.messages.append(
+            Message(role="user", content=run.task, source=source or "user")
+        )
         waiter = asyncio.Event()
         self._run_waiters[run.run_id] = waiter
 
@@ -1490,7 +1668,9 @@ class SubAgentManager:
         try:
             if self.llm is None:
                 raise RuntimeError("subagent manager LLM is not configured")
-            loop = self._build_subagent_loop(session.mode, budget=tracker, depth=run.depth)
+            loop = self._build_subagent_loop(
+                session.mode, budget=tracker, depth=run.depth, run_id=run.run_id
+            )
             result = await loop.run(
                 session.messages,
                 trace_recorder=trace,
@@ -1582,6 +1762,7 @@ class SubAgentManager:
         mode: AgentMode,
         budget: BudgetTracker | None = None,
         depth: int | None = None,
+        run_id: str | None = None,
     ) -> AgentLoop:
         from agent.loop import AgentLoop
 
@@ -1640,6 +1821,12 @@ class SubAgentManager:
             # session_id is the process-local subagent_id, which does not
             # survive resume).
             artifact_scope_is_run=True,
+            # Supervisor S2: worker inbox drains at iteration top only.
+            inbox_drainer=(
+                (lambda rid=run_id: self.drain_worker_inbox_for_run(rid))
+                if run_id is not None
+                else None
+            ),
         )
 
     def _complete_run(
@@ -1664,6 +1851,7 @@ class SubAgentManager:
         session.status = "idle"
         self._release_run_budget(run.run_id)
         self._write_result_artifacts(session, run)
+        self._notify_run_terminal(session, run)
 
     def _write_result_artifacts(
         self,
@@ -1740,6 +1928,7 @@ class SubAgentManager:
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
+        self._notify_run_terminal(session, run)
 
     def _mark_cancelled(
         self,
@@ -1756,6 +1945,7 @@ class SubAgentManager:
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
+        self._notify_run_terminal(session, run)
 
     def _mark_budget_exceeded(
         self,
@@ -1798,6 +1988,7 @@ class SubAgentManager:
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
+        self._notify_run_terminal(session, run)
 
     def _snapshot_store(self) -> SubagentSnapshotStore:
         if self._snapshot_store_impl is None:

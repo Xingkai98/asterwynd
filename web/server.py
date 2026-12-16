@@ -476,6 +476,183 @@ def create_app(
         """统一 workspace 校验：非法 → 抛 ValueError('workspace_not_allowed')。"""
         return session_manager.resolve_workspace(workspace)
 
+    # ------------------------------------------------------------------
+    # Supervisor / Bot / Thread (Super-agent S2 — lazy import only)
+    # ------------------------------------------------------------------
+    supervisor_services: dict[str, object] = {}
+    app.state.supervisor_services = supervisor_services
+
+    def _supervisor_enabled() -> bool:
+        settings = getattr(config, "supervisor", None)
+        return bool(settings and settings.enabled)
+
+    def _supervisor_service(ws_path: Path):
+        if not _supervisor_enabled():
+            raise ValueError("supervisor_disabled")
+        key = str(Path(ws_path).resolve())
+        service = supervisor_services.get(key)
+        if service is None:
+            from agent.supervisor.service import SupervisorService
+
+            service = SupervisorService(
+                workspace_root=Path(key),
+                llm=llm,
+                config=config,
+                cost_ledger=session_manager.cost_ledger,
+            )
+            supervisor_services[key] = service
+        return service
+
+    def _supervisor_disabled_response():
+        return JSONResponse(
+            {"error": "supervisor_disabled", "message": "set supervisor.enabled: true"},
+            status_code=403,
+        )
+
+    def _bot_payload(bot) -> dict:
+        return {
+            "id": bot.id,
+            "name": bot.name,
+            "persona": bot.persona,
+            "system_prompt": bot.system_prompt,
+            "created_at": bot.created_at,
+            "updated_at": bot.updated_at,
+            "session_id": f"bot-{bot.id}",
+        }
+
+    @app.get("/api/supervisor/bots")
+    async def api_supervisor_bots(workspace: str | None = None):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        return {"workspace": str(ws_path), "bots": [_bot_payload(b) for b in service.list_bots()]}
+
+    @app.post("/api/supervisor/bots")
+    async def api_supervisor_create_bot(payload: dict):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(payload.get("workspace"))
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        try:
+            bot = service.create_bot(
+                name=str(payload.get("name") or ""),
+                persona=str(payload.get("persona") or ""),
+                system_prompt=str(payload.get("system_prompt") or ""),
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return {"bot": _bot_payload(bot), "workspace": str(ws_path)}
+
+    @app.get("/api/supervisor/bots/{bot_id}")
+    async def api_supervisor_get_bot(bot_id: str, workspace: str | None = None):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        bot = service.get_bot(bot_id)
+        if bot is None:
+            return JSONResponse({"error": "unknown_bot", "bot_id": bot_id}, status_code=404)
+        return {"bot": _bot_payload(bot), "workspace": str(ws_path)}
+
+    @app.post("/api/supervisor/bots/{bot_id}/chat")
+    async def api_supervisor_bot_chat(bot_id: str, payload: dict):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(payload.get("workspace"))
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        text = str(payload.get("message") or payload.get("content") or "").strip()
+        if not text:
+            return JSONResponse({"error": "empty_message"}, status_code=400)
+        try:
+            result = await service.bot_chat(
+                bot_id, text, source=str(payload.get("source") or "user")
+            )
+        except KeyError:
+            return JSONResponse({"error": "unknown_bot", "bot_id": bot_id}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:  # noqa: BLE001
+            from agent.cost_tracker import DailyBudgetExceeded
+
+            if isinstance(exc, DailyBudgetExceeded):
+                return JSONResponse(
+                    {"error": exc.code, "reason": exc.to_dict(), "message": str(exc)},
+                    status_code=400,
+                )
+            logger.exception("Supervisor bot chat failed")
+            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+        return result
+
+    @app.post("/api/supervisor/bots/{bot_id}/messages")
+    async def api_supervisor_bot_message(bot_id: str, payload: dict):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(payload.get("workspace"))
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        text = str(payload.get("message") or payload.get("content") or "").strip()
+        if not text:
+            return JSONResponse({"error": "empty_message"}, status_code=400)
+        try:
+            result = await service.send_message(
+                bot_id,
+                text,
+                source=str(payload.get("source") or "user"),
+                thread_id=payload.get("thread_id") or None,
+                dedupe_key=payload.get("dedupe_key") or None,
+                actor_run_id=payload.get("actor_run_id") or None,
+                explicit_action=payload.get("explicit_action") or None,
+                wait=bool(payload.get("wait", False)),
+                timeout_s=payload.get("timeout_s"),
+            )
+        except KeyError:
+            return JSONResponse({"error": "unknown_bot", "bot_id": bot_id}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return result
+
+    @app.get("/api/supervisor/threads")
+    async def api_supervisor_threads(
+        bot_id: str | None = None, workspace: str | None = None, limit: int = 20
+    ):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        return service.list_threads_payload(bot_id=bot_id, limit=limit)
+
+    @app.get("/api/supervisor/threads/{thread_id}")
+    async def api_supervisor_thread(thread_id: str, workspace: str | None = None, limit: int = 24):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        try:
+            return service.read_thread_payload(thread_id, limit=limit)
+        except KeyError:
+            return JSONResponse({"error": "unknown_thread", "thread_id": thread_id}, status_code=404)
+
     def _persona_payload(persona) -> dict:
         return {
             "id": persona.id,

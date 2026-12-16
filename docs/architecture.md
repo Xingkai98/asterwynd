@@ -119,6 +119,19 @@ Web 端提供 workflow 运行态 DAG 实时图（`web/static/workflow_graph.js`�
 
 **Web 面**：`web/team.py` 的 `TeamService` 持有人设/房间 CRUD、级联删除、内部会话工厂与房间级事件总线（`RoomEventBus`）。HTTP 面在 `/api/team*`（总览 / 人设 / 房间 / 时间线 / 发消息 / 进入单聊）；房间级 WebSocket 是 `/ws/room/{room_id}`——现有 `/ws/{session_id}` 按 session 绑定，不适用于「多成员会话的聚合」。前端群聊 pane 在 `web/static/group.js`（Group 视图）：左侧人设/房间管理，右侧房间时间线（按**发言人**区分不同 agent，用户 / 成员 / 系统三类消息各有独立形态），输入框行首 `@名字` 点名；时间线左侧是 per-member 成员状态栏（移动端为顶部 56px 横向条，可横向滑动）。
 
+### Supervisor / Bot / Thread / Worker（Super-agent S2，#339/#353）
+
+Personal Agent v1 的 S2 在群聊编排与 DAG 调度之外新增一条薄 Supervisor 形态（`agent/supervisor/`，`supervisor.enabled` 默认 `false` 回退开关，Web/CLI 懒导入）：
+
+- **`Message.source`（不可逆点 #1）**：`Message` 新增 `source`（默认 `user`，含 `inbox`/`trigger`/`watchdog` 常量）；非默认来源随 `to_dict` 持久化进 session snapshot，`from_dict` 缺省回退 `user`，resume 保留来源。注入点纪律：worker inbox 只在 `AgentLoop._run` 每轮 iteration 顶部（与 background 完成任务注入同址）drain 成 `Message(role="user", source="inbox")`，禁止在 `on_event` 回调注入，保持 tool_call/tool_result 配对合法。
+- **Thread（复用 `RoomLog`，不新建第四套日志）**：`ThreadManager` 通过 `ThreadRoomStoreAdapter` 驱动既有 `RoomLog`（`RoomEntry` JSONL `{seq,speaker,kind,text,ts}`，经 `append_jsonl_with_seq` 文件锁分配 seq、per-member `seen` 游标存于 Thread metadata、首见 12 / 增量 24 / 往轮 8 三层有界注入、`render_lines`）。Thread 元数据仅含 `id/bot_id/goal/gate/budget.used`（展示缓存）`/dedupe_key/subscriber_mode/worker refs/seen/status`（<200 行）；日志只存摘要与 ref（Worker 结果 ≤100 字 + trace 链接 + `result_ref`/`trace_ref`），不复制 messages/金额/节点事件；Worker 忙时消息入 Thread 日志 + Worker inbox 并返回 `queued=true`（与 room round queued 同语义）。
+- **四真相源边界**：`SessionStore`（snapshot+messages，transcript 唯一权威）、`WorkflowStore.events.jsonl`（单图节点事件）、`ledger.jsonl`/`CostLedger`（金额唯一权威，UTC 日 rollup）、Thread（RoomLog 承载归属与摘要/ref，`budget.used` 仅展示缓存）。
+- **Bot 级持久身份/会话/home 记忆**：Bot 记录（id/name/persona/system prompt）落 `<workspace>/.asterwynd/supervisor/bots/<id>.json`；Bot 级会话 id `bot-<id>`（`SessionSnapshot.kind="bot_chat"`，内部前缀 `bot-` 从 hub 隐藏）经 `SessionStore` 落 Bot 专属 sessions 目录，与项目 run 会话/Worker run 分离；home 记忆落 `<workspace>/.asterwynd/supervisor/bots/<id>/memory/`，复用 `PersistentMemory(memory_dir, scope=<project>:bot:<id>, label=bot)`，经 `ContextBuilder`（`BotIdentitySource` + `MemoryIndexSource` + 有界 `ThreadDigestSource`）注入，Bot loop 仅挂记忆工具（Save/Recall/Search/Resolve，不配 Bash/Edit/Write）。入口：CLI `asterwynd supervisor create-bot|bots|bot-chat|send|threads|thread-show`；Web `/api/supervisor/bots*`、`/api/supervisor/threads*`（disabled 时 403）。
+- **Supervisor Router（Slow Path）**：每请求构造 `SupervisorRouter`，不落 `router_state.json`；`read_only` + `runtime_tool_defaults=False` + 专用只读 permission profile，`ToolRegistry` 恰好 9 个工具白名单：`ListThreads`/`ReadThread`/`DispatchWorker`/`SteerWorker`/`CancelRun`/`AskUser`/`UpdateThread`/`GetWorkflow`/`ReadArtifact`（无 Bash/Edit/Write）；`supervisor.router_model` 绑定轻量模型。Router 派发 Worker 时临时清 `mode_ceiling`，避免 Worker 继承 Router 的只读上限（Worker 以 manager 默认 mode 在项目执行）。
+- **Fast Path（程序化，常见情况不调 Router LLM）**：`thread_id` / `/thread <id>` / `@thread:<id>` / 明确动作命中直接派发或写忙 Worker inbox；`(source, dedupe_key)` 规范化为 `source:key` 持久在 Thread metadata 去重（命中返回 `duplicate`）；`actor_run_id` 匹配已派发 Worker run 时自激抑制（`suppressed`）；并发/排队/深度复用 `SubAgentManager` 许可证 max_active=5 / max_queued_runs=20 / max_depth=3；Slow Path 仅在缺 thread_id/自由文本/冲突时调用每请求 Router。
+- **Worker（复用 `SubAgentManager` + inbox）**：`worker_inbox_enabled` opt-in（默认 false 保持既有忙时 `RuntimeError`）；Supervisor 开启后忙时写有界 inbox（默认 20，满返回 `queue_full`）由子 agent loop iteration 顶部 drain。终态 listener 把完整结果落 `AgentArtifactStore`（`artifact://agent/worker-<run_id>/result`），trace 归一化（`run_started → user_message → … → completion`）原子落 `.asterwynd/traces/<run_id>.json`，Thread 仅回 ≤100 字摘要 + trace 链接；支持取消/超时（`timeout_s`）/失败；Router 与 Worker 共享 S1 `CostLedger`，日预算超限返回结构化 `budget_exceeded` 且不调 provider。
+- **不做**：S3 Trigger/常驻、S4 Watchdog、S5 写事件/审批/WorkflowSpec 编译、daemon/云端/BYOM/IM；不写 `router_state.json`。
+
 ## 工具系统
 
 内置工具位于 `agent/tools/builtin/`。

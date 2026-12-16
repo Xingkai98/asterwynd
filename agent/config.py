@@ -389,6 +389,25 @@ class CostBudgetConfig:
 
 
 @dataclass(frozen=True)
+class SupervisorConfig:
+    """Supervisor / Bot / Thread / Router / Worker configuration (S2, #339/#353).
+
+    ``enabled`` defaults to ``False`` (rollback switch): when off, the lazy
+    supervisor modules are not constructed and all existing paths behave as
+    before. ``router_model`` binds the Slow-Path Router to a lightweight model
+    (empty = reuse the base model); ``router_max_iterations`` bounds one-shot
+    Router loop turns; ``summary_chars`` caps the <=100-char Worker result
+    summary written back to Thread; ``max_inbox_items`` bounds a busy Worker's
+    inbox (default 20, aligned with ``subagents.max_queued_runs``).
+    """
+    enabled: bool = False
+    router_model: str = ""
+    router_max_iterations: int = 8
+    summary_chars: int = 100
+    max_inbox_items: int = 20
+
+
+@dataclass(frozen=True)
 class WorkflowLimitsConfig:
     """Workflow DSL 的三闸默认值（change ``workflow-dsl-scheduler``，D6/Q5）。
 
@@ -579,6 +598,7 @@ class AsterwyndConfig:
     web: WebConfig = field(default_factory=WebConfig)
     team: TeamConfig = field(default_factory=TeamConfig)
     cost_budget: CostBudgetConfig = field(default_factory=CostBudgetConfig)
+    supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
 
     def __post_init__(self) -> None:
         if not self.modes:
@@ -718,6 +738,9 @@ def _load_yaml_config(
         team=_parse_team_config(raw.get("team", {}), path),
         cost_budget=_parse_cost_budget_config(
             _require_section(raw, "cost_budget", path, "cost_budget"), path
+        ),
+        supervisor=_parse_supervisor_config(
+            _require_section(raw, "supervisor", path, "supervisor"), path
         ),
     )
 
@@ -1629,6 +1652,35 @@ def _parse_timeout_seconds(raw: Any, field_name: str, *, path: Path) -> int:
     if isinstance(raw, bool):
         raise ConfigError(f"{path}: {field_name} must be a positive integer")
     return _validate_positive_int(raw, field_name, path=path)
+
+
+def _parse_supervisor_config(raw: Any, path: Path) -> SupervisorConfig:
+    """Parse ``supervisor`` (S2 rollback switch + router/worker knobs)."""
+    mapping = _expect_mapping(raw, path, "supervisor")
+    router_model_raw = mapping.get("router_model", "")
+    if not isinstance(router_model_raw, str):
+        raise ConfigError(f"{path}: supervisor.router_model must be a string")
+    return SupervisorConfig(
+        enabled=_parse_bool(
+            mapping.get("enabled", False), path, "supervisor.enabled"
+        ),
+        router_model=router_model_raw.strip(),
+        router_max_iterations=_parse_positive_int_field(
+            mapping.get("router_max_iterations", 8),
+            "supervisor.router_max_iterations",
+            path=path,
+        ),
+        summary_chars=_parse_positive_int_field(
+            mapping.get("summary_chars", 100),
+            "supervisor.summary_chars",
+            path=path,
+        ),
+        max_inbox_items=_parse_positive_int_field(
+            mapping.get("max_inbox_items", 20),
+            "supervisor.max_inbox_items",
+            path=path,
+        ),
+    )
 
 
 def _parse_cost_budget_config(raw: Any, path: Path) -> CostBudgetConfig:

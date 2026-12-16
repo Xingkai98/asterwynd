@@ -168,6 +168,8 @@ class AgentLoop:
         artifact_scope_is_run: bool = False,
         expose_question_tool: bool = True,
         session_kind: str = "chat",
+        runtime_tool_defaults: bool = True,
+        inbox_drainer: Optional[Callable[[], list]] = None,
     ):
         self.llm = llm
         self.tool_registry = tool_registry
@@ -204,6 +206,13 @@ class AgentLoop:
         self.expose_question_tool = expose_question_tool
         # 会话种类，写进 ``SessionSnapshot.kind``（Decision 8）。
         self.session_kind = session_kind
+        # 是否自动注册运行时附加工具（TodoWrite/Plan/Subagent/Question 等）。
+        # Router（Supervisor S2）的 9 工具白名单必须保持精确，故传 False；
+        # 默认 True 保持所有既有构造点行为不变。
+        self.runtime_tool_defaults = runtime_tool_defaults
+        # Worker inbox 注入源（Supervisor S2）：仅允许在每轮 iteration 顶部调用，
+        # 返回带 source 的条目并追加为 role=user 消息；绝不从 on_event 回调注入。
+        self.inbox_drainer = inbox_drainer
         # D4 artifact scope identity: a subagent keys by run_id (its session_id is
         # the non-durable subagent_id); a root loop keys by session_id (stable
         # across resume). A construction-time fact — the loop cannot tell root
@@ -250,14 +259,15 @@ class AgentLoop:
         self._iteration = 0
         self._retry = RetryHook(max_retries=3, base_delay=1.0)
         self._user_system_prompt = ""
-        if self.runtime_state.current_mode is AgentMode.PLAN:
-            self._ensure_plan_tools_registered()
-        if expose_subagent_tools:
-            self._ensure_subagent_tools_registered(unregistered=unregistered_subagent_tools)
-        self._ensure_todo_tool_registered()
-        self._ensure_background_task_tools_registered()
-        if self.expose_question_tool:
-            self._ensure_question_tool_registered()
+        if self.runtime_tool_defaults:
+            if self.runtime_state.current_mode is AgentMode.PLAN:
+                self._ensure_plan_tools_registered()
+            if expose_subagent_tools:
+                self._ensure_subagent_tools_registered(unregistered=unregistered_subagent_tools)
+            self._ensure_todo_tool_registered()
+            self._ensure_background_task_tools_registered()
+            if self.expose_question_tool:
+                self._ensure_question_tool_registered()
         if self.skill_runtime is not None:
             self.tool_registry.register(ActivateSkillTool(self.skill_runtime))
 
@@ -849,6 +859,36 @@ class AgentLoop:
                     if task.get("output_truncated"):
                         observation += "\n[output truncated]"
                     messages.append(Message(role="user", content=observation))
+
+            # Worker inbox drain（Supervisor S2）：与 background 注入同址，只在
+            # iteration 顶部追加 role=user 的带 source 消息；此处上一轮 tool_calls
+            # 已全部配对，禁止在 on_event 回调里注入（会破坏 tool_call 配对）。
+            if self.inbox_drainer is not None:
+                injected_trace: list[dict] = []
+                for item in self.inbox_drainer() or ():
+                    if isinstance(item, Message):
+                        if item.role == "user":
+                            messages.append(item)
+                            injected_trace.append(
+                                {"content": extract_text(item.content)[:4000], "source": item.source}
+                            )
+                        continue
+                    if isinstance(item, dict):
+                        content = item.get("content", "")
+                        source = item.get("source") or "inbox"
+                    else:
+                        content = getattr(item, "content", "")
+                        source = getattr(item, "source", None) or "inbox"
+                    if not content:
+                        continue
+                    messages.append(
+                        Message(role="user", content=content, source=str(source))
+                    )
+                    injected_trace.append(
+                        {"content": str(content)[:4000], "source": str(source)}
+                    )
+                if injected_trace and trace_recorder is not None:
+                    trace_recorder.record("inbox_injection", items=injected_trace)
 
             tool_schemas = self._select_tool_schemas(messages)
 

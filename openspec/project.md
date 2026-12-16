@@ -39,6 +39,7 @@ Asterwynd 是一个面向大厂 Agent 相关开发岗位的 Coding Agent 系统�
 - `change-documentation`: OpenSpec change 的 proposal、spec、design、diagnosis 和 tasks 文档流程。
 - `dev-workflow-gate`: 开发流程门禁的承载边界——witnessloop `gate / check` 承载流程骨架，本仓瘦 checker 承载 6 条项目规则，Bash-only guard 提供本地写前拦截，`platform_gate.py` 保留 branch protection 配置即代码。
 - `cost-governance`: CostLedger 时间戳/日 rollup/unattributed 桶、全局 USD 日预算与分派前预扣、预算 preflight 与拒绝语义（change `supervisor-s1-cost-gates`）。
+- `supervisor`: Bot 持久身份/会话/home 记忆、Thread 元数据 + RoomLog 复用（真相源边界）、每请求 read_only Supervisor Router（9 工具白名单）、Fast/Slow 路由（去重/自激抑制/排队）、Worker inbox/结果摘要/trace/取消超时失败/预算与 CLI/Web 入口（change `supervisor-s2-bot-thread-worker`）。
 - `platform-gate`: branch protection 的目标状态声明（`scripts/platform-gate.json`）、幂等 `--apply` 与漂移检测 `--verify`。
 
 ## Change 文档约束
