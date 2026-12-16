@@ -2,13 +2,15 @@
   "schema": "witnessloop/review-manifest@v1",
   "change_id": "2026-12-16-supervisor-s1-cost-gates",
   "stage": "grill-adversarial",
-  "reviewer_run_id": "grill-adversarial-reviewer-2026-12-16-supervisor-s1-cost-gates-f6a24ce417fc",
-  "author_run_id": "grill-adversarial-author-2026-12-16-supervisor-s1-cost-gates-f6a24ce417fc",
+  "reviewer_run_id": "worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd",
+  "author_run_id": "worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "f6a24ce417fc593db31e6f0873c06742b0f3fadc",
-  "tasks_hash": "bc5e8a38bb32e51e06c568a6682b13ce3b68c7a89db62f460599708831b9e224",
-  "spec_hash": "ebee8d1f8dfa13fcc5c9cf265906a93dd7d8579ea2cf2fd136d3e6f0e6c73dec",
-  "diff_hash": "3b472070a55b5092ae8293963d3bb15e5eb1c51b2ee80957ddaad8872d1afbea",
-  "report_hash": "def28fb69cc4f0e777329966d32520550c0b46ba8a0e01fedc4a9a7b03b9f3d5",
-  "report_path": "reviews/grill-adversarial.md"
+  "head_sha": "beeb847a5861be3fc4d17b5f5531ef4ca923e2dd",
+  "tasks_hash": "b302ce1bf516b639315e9456eaa8b25fbb1b210b6930cf5716a9ba390ec31e8d",
+  "spec_hash": "f073c5975360dcbd6b75207ad8852f8c116447f0112463b17e2955bde175e736",
+  "diff_hash": "c98cd13743505567eb95a7edfe3c0f9cb2a94efeca49664d85939b2e5ea85f70",
+  "report_hash": "e640623303a8c20707afede40e53b0df82f5d3b9cbd5751391805faecbd858a8",
+  "report_path": "reviews/grill-adversarial.md",
+  "review_status": "pending-independent-review",
+  "review_note": "worker self-review only; independent zero-memory review by coordinator is pending and must replace reviewer_run_id/author_run_id with real reviewer evidence"
 }
