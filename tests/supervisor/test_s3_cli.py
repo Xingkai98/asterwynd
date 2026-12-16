@@ -159,3 +159,24 @@ def test_web_server_does_not_import_triggers_at_module_load():
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_cli_triggers_run_once_unknown_source_exits_nonzero(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = _write_config(tmp_path, supervisor_enabled=True, triggers_enabled=True)
+    result = runner.invoke(
+        app,
+        [
+            "supervisor",
+            "triggers",
+            "run-once",
+            "--source",
+            "does-not-exist",
+            "--workspace",
+            str(tmp_path),
+            "--config",
+            cfg,
+        ],
+    )
+    assert result.exit_code != 0
+    assert "unknown trigger source" in result.output

@@ -44,6 +44,14 @@ class TriggerSource(ABC):
         """Poll once at timestamp ``now`` and return zero or more events."""
         raise NotImplementedError
 
+    def ack(self, event: TriggerEvent) -> None:
+        """Mark ``event`` handled so a stateful source can commit it."""
+        return None
+
+    def release(self, event: TriggerEvent) -> None:
+        """Release an unhandled event for retry on a later poll (default no-op)."""
+        return None
+
     def render_text(self, context: dict, default_text: str) -> str:
         template = (self.config.prompt or "").strip()
         if not template:

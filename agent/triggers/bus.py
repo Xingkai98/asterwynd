@@ -242,6 +242,24 @@ class TriggerBus:
         payload["outcome"] = "rejected"
         return None, "rejected", payload
 
+    @staticmethod
+    def _source_ack(source, event: TriggerEvent) -> None:
+        ack = getattr(source, "ack", None)
+        if callable(ack):
+            try:
+                ack(event)
+            except Exception:  # noqa: BLE001 - source commit must not break collect
+                logger.warning("trigger source ack failed", exc_info=True)
+
+    @staticmethod
+    def _source_release(source, event: TriggerEvent) -> None:
+        release = getattr(source, "release", None)
+        if callable(release):
+            try:
+                release(event)
+            except Exception:  # noqa: BLE001
+                logger.warning("trigger source release failed", exc_info=True)
+
     def record_queue_full(self, planned: PlannedEvent, *, reason: str) -> dict:
         payload = self.record_evidence(
             planned.event,
@@ -303,8 +321,10 @@ class TriggerBus:
                 planned, outcome, payload = self.prepare_event(event, now=timestamp)
                 if outcome == "suppressed":
                     result.suppressed.append(payload or {})
+                    self._source_ack(source, event)
                 elif outcome == "rejected":
                     result.rejected.append(payload or {})
+                    self._source_ack(source, event)
                 elif planned is not None:
                     if len(self.pending) >= self.max_pending_events:
                         result.queue_full.append(
@@ -312,6 +332,8 @@ class TriggerBus:
                                 planned, reason="trigger queue is full"
                             )
                         )
+                        # Not queued: release the source event for retry.
+                        self._source_release(source, event)
                     else:
                         self.pending.append(planned)
                         result.queued += 1

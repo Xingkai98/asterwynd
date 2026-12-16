@@ -94,7 +94,11 @@ class TriggerRuntime:
         self.workspace_root = Path(service.workspace_root).resolve()
         self._clock = clock or time.time
         self.store = TriggerStateStore(self.workspace_root)
-        self.self_writes = SelfWriteRegistry(self.workspace_root)
+        service_registry_getter = getattr(service, "self_write_registry", None)
+        if callable(service_registry_getter):
+            self.self_writes = service_registry_getter()
+        else:
+            self.self_writes = SelfWriteRegistry(self.workspace_root)
         self.filter = TriggerFilter(self.config)
         self.bus = TriggerBus(
             self.config,
@@ -110,27 +114,21 @@ class TriggerRuntime:
             state_store=self.store,
             self_writes=self.self_writes,
         )
+        self._sources_by_id = {source.source_id: source for source in self.sources}
         for source in self.sources:
             self.bus.register_source(source)
 
     # -- self-write observer --------------------------------------------
 
-    def _on_workspace_write(self, path, info: dict) -> None:
-        from agent.subagent.context import current_run_id
-
-        actor_run_id = info.get("actor_run_id") or current_run_id()
-        self.self_writes.record(
-            path,
-            tool=str(info.get("tool") or ""),
-            actor_run_id=actor_run_id,
-            relative_path=info.get("relative_path"),
-        )
-
     def _attach_write_observer(self) -> None:
         policy = getattr(self.service, "workspace_policy", None)
         if policy is None or not hasattr(policy, "add_write_observer"):
             return
-        policy.add_write_observer(self._on_workspace_write)
+        observer = self.self_writes.observe
+        observers = getattr(policy, "_write_observers", [])
+        if observer in observers:
+            return
+        policy.add_write_observer(observer)
         self._observer_attached = True
 
     def detach(self) -> None:
@@ -138,7 +136,7 @@ class TriggerRuntime:
         if self._observer_attached and policy is not None and hasattr(
             policy, "remove_write_observer"
         ):
-            policy.remove_write_observer(self._on_workspace_write)
+            policy.remove_write_observer(self.self_writes.observe)
             self._observer_attached = False
 
     # -- introspection ---------------------------------------------------
@@ -149,6 +147,23 @@ class TriggerRuntime:
         return payload
 
     # -- dispatch --------------------------------------------------------
+
+    def _finish_source_event(self, event: TriggerEvent, *, retry: bool) -> None:
+        source = getattr(self, "_sources_by_id", {}).get(event.source_id)
+        if source is None:
+            return
+        method = getattr(source, "release" if retry else "ack", None)
+        if not callable(method):
+            return
+        try:
+            method(event)
+        except Exception:  # noqa: BLE001 - source state errors must not break dispatch
+            logger.warning(
+                "trigger source %s failed source_id=%s",
+                "release" if retry else "ack",
+                event.source_id,
+                exc_info=True,
+            )
 
     async def _dispatch_planned(
         self,
@@ -262,7 +277,7 @@ class TriggerRuntime:
                 "waited_status": waited_status,
             },
         )
-        return {
+        event_result = {
             "event_id": event.event_id,
             "source": event.source,
             "source_id": event.source_id,
@@ -285,6 +300,17 @@ class TriggerRuntime:
             "waited_status": waited_status,
             "evidence_seq": evidence_payload.get("seq"),
         }
+        status_lower = status.lower()
+        retry = status_lower in {
+            "queue_full",
+            "router_error",
+            "budget_exceeded",
+        } or (
+            status_lower == "error"
+            and error not in {"unknown_bot", "invalid_event"}
+        )
+        self._finish_source_event(event, retry=retry)
+        return event_result
 
     async def dispatch_event(
         self,

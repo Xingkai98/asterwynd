@@ -252,10 +252,10 @@ Worker 并发/排队/深度 SHALL 复用 `SubAgentManager` 许可证（默认 ma
 
 系统 SHALL 实现两个只读 Trigger 源：
 
-1. `cron` 源 SHALL 支持 5 字段 cron 表达式（`minute hour day-of-month month day-of-week`，UTC；支持 `*`、`*/n`、范围、步长与列表；dow 0/7 为周日）或正整数 `every_seconds` 二选一；按注入时钟 `now` 计算时间桶，同一时间桶 SHALL 只产生一次事件（重复 poll/重启幂等），事件含 source_id、触发时间桶与证据。
-2. `fs` 源 SHALL 监控配置的 workspace 相对路径（拒绝绝对路径、`..`、`~` 与越界路径），首轮建立文件指纹基线不派发事件；后续 poll 通过快照 diff 产生 `created`/`modified`/`deleted` 事件（按路径排序），默认忽略 `.git`/`.asterwynd`/`__pycache__`/`.venv`/`node_modules`/`*.pyc` 及配置的 ignore_patterns。事件 SHALL 记录来源/路径/操作/指纹证据。
+1. `cron` 源 SHALL 支持 5 字段 cron 表达式（`minute hour day-of-month month day-of-week`，UTC；支持 `*`、`*/n`、范围、步长与列表；dow 0/7 为周日）或正整数 `every_seconds` 二选一；按注入时钟 `now` 计算 UTC 时间桶；同一时间桶 SHALL 只产生一次事件，未 ack 的已产生事件在下一轮 poll/重启后 SHALL 重试而非静默丢弃（`ack` 后提交、`release` 后同桶重试）；相对上次 poll 错过的匹配分钟/区间桶 SHALL 补发（catch-up，单次有界 512 桶），事件含 source_id、触发时间桶与证据。派发失败（error/router_error/queue_full/budget_exceeded）或总线未入队时 SHALL 保持该桶 pending 不提交，保证下一轮可重试。
+2. `fs` 源 SHALL 监控配置的 workspace 相对路径（拒绝绝对路径、`..`、`~` 与越界路径），首轮建立文件指纹基线不派发事件；后续 poll 通过快照 diff 产生 `created`/`modified`/`deleted` 事件（按路径排序），默认忽略 `.git`/`.asterwynd`/`__pycache__`/`.venv`/`node_modules`/`*.pyc` 及配置的 ignore_patterns。事件 SHALL 记录来源/路径/操作/指纹证据；去重键 SHALL 包含持久化单调递增的变更序号（`seq<N>`），保证删除→重建→再删除及内容回退旧值仍产生不同事件（不被 S2 Thread 持久去重永久吞掉）。扫描文件/目录发生 OSError 时 SHALL 保留上次指纹并跳过该轮比较，SHALL NOT 误报 deleted/created；恢复后仅在内容确实变化时报告 modified。
 
-fs 源 SHALL 实施 self-write 抑制：Agent 通过 Write/Edit 工具成功写出的文件变更 SHALL NOT 再次触发自身。Write/Edit 成功写盘后 SHALL 记录持久化 self-write 指纹（路径 + sha256/size/mtime_ns + tool + actor_run_id）；fs poll 遇到与 self-write 指纹匹配的新增/修改 SHALL 不产生待派发事件、更新基线并写入 `self_write_suppressed` 证据（含路径/操作/指纹/actor_run_id）；匹配应跨进程重启有效，且匹配消费后同一路径后续外部变更 SHALL 仍能产生事件。self-write 观察与证据写失败 SHALL 不影响 Write/Edit 正常返回。
+fs 源 SHALL 实施 self-write 抑制：Agent 通过 Write/Edit 工具成功写出的文件变更 SHALL NOT 再次触发自身。Write/Edit 成功写盘后 SHALL 记录持久化 self-write 指纹（路径 + sha256/size/mtime_ns + tool + actor_run_id）；观察者 SHALL 由 SupervisorService 构造时挂载到 Worker 共享 WorkspacePolicy（独立于 TriggerRuntime 生命周期，Web/CLI supervisor send 与 Worker 写路径均覆盖），TriggerRuntime SHALL 复用该共享 registry。fs poll 遇到与 self-write 指纹匹配的新增/修改 SHALL 不产生待派发事件、更新基线并写入 `self_write_suppressed` 证据（含路径/操作/指纹/actor_run_id，证据顶层 `actor_run_id` 亦 SHALL 为该 actor）；匹配应跨进程重启有效，且匹配消费后同一路径后续外部变更 SHALL 仍能产生事件。self-write 观察与证据写失败 SHALL 不影响 Write/Edit 正常返回。
 
 #### Scenario: cron 按时间桶产生事件且重复 poll 不重复
 
@@ -280,6 +280,28 @@ fs 源 SHALL 实施 self-write 抑制：Agent 通过 Write/Edit 工具成功写�
 - **THEN** fs 源 SHALL 抑制该变更，不产生待派发事件、不触发新的 Router/Worker 调用
 - **AND** 事件证据 SHALL 记录 `self_write_suppressed`（含 path、op、指纹与 actor_run_id）
 - **AND** 同一路径后续外部写入不同内容 SHALL 正常产生事件
+
+#### Scenario: cron 错过分钟补发且派发失败可重试
+
+- **GIVEN** 一个 `*/5 * * * *` cron 源在 12:04 poll 后，下一次 poll 发生在 12:06
+- **WHEN** 12:06 poll
+- **THEN** 系统 SHALL 补发 12:05 时间桶事件并标记 `caught_up=true`
+- **AND** 若该事件派发返回 `error`/`router_error`/`queue_full`/`budget_exceeded`，该桶 SHALL 保持 pending，下一次同分钟 poll SHALL 重新返回并重试
+- **AND** 派发成功/重复/抑制后 ack 提交，同一分钟再次 poll SHALL NOT 重复产生事件
+
+#### Scenario: fs 去重序号与扫描错误不误报
+
+- **GIVEN** fs 源监控文件并建立基线
+- **WHEN** 文件经历删除→重建→再删除，或内容 v1→v2→v1 回退；并发生一次文件/目录扫描 OSError
+- **THEN** 每次独立变更 SHALL 产生不同 dedupe key（含持久化单调 `seq`），不得被 Thread 持久去重吞掉
+- **AND** 扫描 OSError 轮次 SHALL NOT 产生 deleted/created 事件，恢复后仍按真实变化报告一次 modified
+
+#### Scenario: Web/supervisor send Worker 写入被后续 fs poll 抑制
+
+- **GIVEN** 未构造 TriggerRuntime 的 SupervisorService（含 Web/CLI supervisor send）触发 Worker 通过 Write/Edit 写入被监控文件
+- **WHEN** 另一进程/后续 fs 源 poll 该 workspace
+- **THEN** Worker 写入指纹 SHALL 已由 SupervisorService 挂载的观察者持久化并携带 actor_run_id
+- **AND** fs poll SHALL 产生 `self_write_suppressed` 证据且不派发新 Worker/Thread 事件
 
 ### Requirement: Trigger 事件流转、Fast/Slow 路由与去重抑制
 
@@ -329,7 +351,7 @@ Trigger 事件 SHALL 统一经 `SupervisorService.send_message(..., source="trig
 
 ### Requirement: 非 daemon Trigger 入口与默认关闭回退
 
-系统 SHALL 提供非 daemon 的可测试/可手动运行入口：`TriggerRuntime.run_once(now=..., source=..., wait=..., timeout=...)`（服务内嵌/测试）与 CLI `asterwynd supervisor triggers list|run-once`。系统 SHALL NOT 启动常驻 daemon 或后台轮询循环；文档 SHALL 说明如何通过手动或外部调度反复调用 `run-once`。`triggers.enabled` SHALL 默认 `false` 作为回退开关：关闭时 `TriggerRuntime` 构造 SHALL 抛禁用错误（`TriggersDisabledError`）、CLI `run-once` SHALL 输出 `triggers is disabled` 并非零退出；开启时仍要求 `supervisor.enabled=true`。Trigger 源与 self-write 观察者 SHALL NOT 在未启用时被构造。
+系统 SHALL 提供非 daemon 的可测试/可手动运行入口：`TriggerRuntime.run_once(now=..., source=..., wait=..., timeout=...)`（服务内嵌/测试）与 CLI `asterwynd supervisor triggers list|run-once`。系统 SHALL NOT 启动常驻 daemon 或后台轮询循环；文档 SHALL 说明如何通过手动或外部调度反复调用 `run-once`。`triggers.enabled` SHALL 默认 `false` 作为回退开关：关闭时 `TriggerRuntime` 构造 SHALL 抛禁用错误（`TriggersDisabledError`）、CLI `run-once` SHALL 输出 `triggers is disabled` 并非零退出；开启时仍要求 `supervisor.enabled=true`。`triggers.enabled=false` 时 Trigger 源、`TriggerRuntime` 与事件轮询 SHALL NOT 被构造或运行（不构造源、不轮询、不派发事件）；SupervisorService 仍可在 Worker 写路径挂载轻量 self-write 指纹观察者（只记录 Worker Write/Edit 落盘指纹、不轮询不派发，用于其他启用的 fs 源/进程抑制自身写入）。
 
 #### Scenario: 默认关闭回退
 

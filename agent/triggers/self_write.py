@@ -1,9 +1,11 @@
 """Persistent self-write fingerprints for fs trigger suppression (S3).
 
-``Write``/``Edit`` notify ``WorkspacePolicy.record_write``; the TriggerRuntime
-observer records the resulting file fingerprint here (persisted across
-processes). The fs source consumes a matching fingerprint instead of emitting
-a trigger event, so the agent's own writes never re-trigger itself.
+``Write``/``Edit`` notify ``WorkspacePolicy.record_write``; the observer is
+mounted on the SupervisorService WorkspacePolicy (used by Web/CLI supervisor
+send and Worker runs independent of TriggerRuntime) and records the resulting
+file fingerprint here (persisted across processes). The fs source consumes a
+matching fingerprint instead of emitting a trigger event, so the agent's own
+writes never re-trigger itself.
 """
 from __future__ import annotations
 
@@ -58,6 +60,18 @@ class SelfWriteRegistry:
         except Exception:  # noqa: BLE001 - self-write evidence must not break tools
             logger.warning("self-write registry 写入失败", exc_info=True)
 
+    def observe(self, path, info: dict) -> dict | None:
+        """WorkspacePolicy write observer compatible with all worker paths."""
+        from agent.subagent.context import current_run_id
+
+        actor_run_id = info.get("actor_run_id") or current_run_id()
+        return self.record(
+            path,
+            tool=str(info.get("tool") or ""),
+            actor_run_id=actor_run_id,
+            relative_path=info.get("relative_path"),
+        )
+
     def record(
         self,
         path: str | Path,
@@ -66,6 +80,9 @@ class SelfWriteRegistry:
         actor_run_id: str | None = None,
         relative_path: str | None = None,
     ) -> dict | None:
+        # Refresh from disk so markers written by another process are not
+        # clobbered (atomic whole-file write, single-writer last-write-wins).
+        self._entries = self._load()
         target = Path(path)
         if not target.is_absolute():
             target = self.workspace_root / target
@@ -106,6 +123,7 @@ class SelfWriteRegistry:
     ) -> dict | None:
         if not fingerprint:
             return None
+        self._entries = self._load()
         match_index = None
         for index, entry in enumerate(self._entries):
             if entry.get("relative_path") != relative_path:

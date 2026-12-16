@@ -4,6 +4,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import os
+import stat
 from pathlib import Path
 
 from agent.triggers.fingerprint import file_fingerprint, fingerprint_changed
@@ -71,7 +72,7 @@ class FsTriggerSource(TriggerSource):
         self._patterns = tuple(DEFAULT_FS_IGNORE_PATTERNS) + tuple(
             self.config.ignore_patterns
         )
-        self._roots: list[tuple[Path, Path | None]] = []
+        self._roots: list[tuple[Path, Path]] = []
         for raw in self.config.paths:
             watch = (self.workspace_root / raw).resolve()
             try:
@@ -84,33 +85,66 @@ class FsTriggerSource(TriggerSource):
             original = self.workspace_root / raw
             self._roots.append((original, watch))
 
-    def _iter_files(self):
+    def _watch_rel(self, resolved: Path) -> str:
+        try:
+            return resolved.relative_to(self.workspace_root).as_posix()
+        except ValueError:
+            return "."
+
+    @staticmethod
+    def _is_under_watch_root(rel: str, errored_roots: set[str]) -> bool:
+        for root in errored_roots:
+            if root in ("", "."):
+                return True
+            normalized = root.rstrip("/")
+            if rel == normalized or rel.startswith(normalized + "/"):
+                return True
+        return False
+
+    def _iter_files(self, errored_files: set[str], errored_roots: set[str]):
         for original, resolved in self._roots:
             if original.is_symlink():
                 continue
-            if not resolved.exists():
+            watch_rel = self._watch_rel(resolved)
+            try:
+                root_stat = resolved.stat()
+            except FileNotFoundError:
                 continue
-            if resolved.is_file():
-                rel = resolved.relative_to(self.workspace_root).as_posix()
+            except OSError as exc:
+                logger.debug("fs root stat failed %s: %s", resolved, exc)
+                errored_roots.add(watch_rel)
+                continue
+            if stat.S_ISREG(root_stat.st_mode):
+                try:
+                    rel = resolved.relative_to(self.workspace_root).as_posix()
+                except ValueError:
+                    continue
                 if not _is_ignored(rel, resolved.name, self._patterns):
                     yield rel, resolved
                 continue
-            if not resolved.is_dir():
+            if not stat.S_ISDIR(root_stat.st_mode):
                 continue
+            walk_errors = False
+
+            def _on_walk_error(exc: OSError) -> None:
+                nonlocal walk_errors
+                walk_errors = True
+                logger.debug("fs walk error %s: %s", resolved, exc)
+
             for dirpath, dirnames, filenames in os.walk(
-                resolved, followlinks=False
+                resolved, onerror=_on_walk_error, followlinks=False
             ):
                 current = Path(dirpath)
                 kept_dirs: list[str] = []
                 for dirname in sorted(dirnames):
                     candidate = current / dirname
-                    if candidate.is_symlink():
-                        continue
                     try:
+                        if candidate.is_symlink():
+                            continue
                         rel_dir = candidate.relative_to(
                             self.workspace_root
                         ).as_posix()
-                    except ValueError:
+                    except (OSError, ValueError):
                         continue
                     if _is_ignored(rel_dir, dirname, self._patterns):
                         continue
@@ -118,26 +152,31 @@ class FsTriggerSource(TriggerSource):
                 dirnames[:] = kept_dirs
                 for filename in sorted(filenames):
                     candidate = current / filename
-                    if candidate.is_symlink():
-                        continue
                     try:
-                        if not candidate.is_file():
+                        if candidate.is_symlink():
                             continue
                         rel = candidate.relative_to(self.workspace_root).as_posix()
-                    except ValueError:
+                    except (OSError, ValueError):
                         continue
                     if _is_ignored(rel, filename, self._patterns):
                         continue
                     yield rel, candidate
+            if walk_errors:
+                errored_roots.add(watch_rel)
 
-    def _scan(self) -> dict[str, dict]:
+    def _scan(self) -> tuple[dict[str, dict], set[str], set[str]]:
         files: dict[str, dict] = {}
-        for rel, path in self._iter_files():
+        errored_files: set[str] = set()
+        errored_roots: set[str] = set()
+        for rel, path in self._iter_files(errored_files, errored_roots):
             try:
                 files[rel] = file_fingerprint(path)
             except OSError as exc:
+                # A transient stat/read error must not look like a delete; the
+                # poll loop preserves the previous fingerprint for these paths.
                 logger.debug("fs scan skipped %s: %s", rel, exc)
-        return dict(sorted(files.items()))
+                errored_files.add(rel)
+        return dict(sorted(files.items())), errored_files, errored_roots
 
     def _self_write_event(
         self,
@@ -147,26 +186,31 @@ class FsTriggerSource(TriggerSource):
         fingerprint: dict,
         matched: dict,
         now: float,
+        change_seq: int,
     ) -> TriggerEvent:
+        actor_run_id = matched.get("actor_run_id")
         return TriggerEvent(
             source="fs",
             source_id=self.source_id,
             event_type="fs_self_write",
             dedupe_key=(
-                f"self-write:{op}:{rel}:{str(fingerprint.get('sha256') or '')[:16]}"
+                f"self-write:{op}:{rel}:"
+                f"{str(fingerprint.get('sha256') or '')[:16]}:seq{change_seq}"
             ),
             text="",
             bot_id=self.bot_id,
             thread_id=self.thread_id,
+            actor_run_id=actor_run_id,
             evidence={
                 "read_only_source": True,
                 "source_id": self.source_id,
                 "op": op,
                 "path": rel,
+                "change_seq": change_seq,
                 "fingerprint": fingerprint,
                 "self_write": matched,
                 "tool": matched.get("tool", ""),
-                "actor_run_id": matched.get("actor_run_id"),
+                "actor_run_id": actor_run_id,
                 "recorded_at": matched.get("recorded_at"),
             },
             suppressed=True,
@@ -176,7 +220,7 @@ class FsTriggerSource(TriggerSource):
 
     def poll(self, now: float) -> list[TriggerEvent]:
         timestamp = float(now)
-        current = self._scan()
+        current, errored_files, errored_roots = self._scan()
         state = self.state_store.read_source_state(self.source_id)
         if not state.get("initialized"):
             # Baseline snapshot: drop any stale self-write markers matching
@@ -186,12 +230,22 @@ class FsTriggerSource(TriggerSource):
                 for rel, fingerprint in current.items():
                     self.self_writes.consume_if_match(rel, fingerprint)
             self.state_store.save_source_state(
-                self.source_id, {"initialized": True, "files": current}
+                self.source_id,
+                {"initialized": True, "files": current, "seq": 0},
             )
             return []
         previous = state.get("files")
         if not isinstance(previous, dict):
             previous = {}
+        # Preserve previous fingerprints for paths we could not scan/read this
+        # round so a transient OSError never masquerades as deleted+created.
+        for rel, old_fingerprint in previous.items():
+            if rel in errored_files or self._is_under_watch_root(
+                rel, errored_roots
+            ):
+                current[rel] = old_fingerprint
+        current = dict(sorted(current.items()))
+        change_seq = int(state.get("seq") or 0)
         events: list[TriggerEvent] = []
         changed = False
         for rel in sorted(set(previous) | set(current)):
@@ -206,6 +260,7 @@ class FsTriggerSource(TriggerSource):
             else:
                 continue
             changed = True
+            change_seq += 1
             if (
                 op in ("created", "modified")
                 and self.self_writes is not None
@@ -220,6 +275,7 @@ class FsTriggerSource(TriggerSource):
                             fingerprint=new,
                             matched=matched,
                             now=timestamp,
+                            change_seq=change_seq,
                         )
                     )
                     continue
@@ -244,7 +300,9 @@ class FsTriggerSource(TriggerSource):
                     source="fs",
                     source_id=self.source_id,
                     event_type="fs_change",
-                    dedupe_key=f"{op}:{rel}:{digest or 'deleted'}",
+                    dedupe_key=(
+                        f"{op}:{rel}:{digest or 'deleted'}:seq{change_seq}"
+                    ),
                     text=text,
                     bot_id=self.bot_id,
                     thread_id=self.thread_id,
@@ -253,6 +311,7 @@ class FsTriggerSource(TriggerSource):
                         "source_id": self.source_id,
                         "op": op,
                         "path": rel,
+                        "change_seq": change_seq,
                         "fingerprint": fingerprint,
                         "previous_fingerprint": old,
                         "watched_paths": list(self.config.paths),
@@ -262,6 +321,7 @@ class FsTriggerSource(TriggerSource):
             )
         if changed:
             self.state_store.save_source_state(
-                self.source_id, {"initialized": True, "files": current}
+                self.source_id,
+                {"initialized": True, "files": current, "seq": change_seq},
             )
         return events

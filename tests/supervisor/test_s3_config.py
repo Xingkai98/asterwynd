@@ -147,3 +147,17 @@ def test_triggers_config_rejects_invalid_values(tmp_path, body):
     path = _write(tmp_path, body)
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+def test_example_yaml_triggers_section_parses_once():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "asterwynd.example.yaml"
+    config = load_config(path)
+    assert config.triggers.enabled is False
+    assert config.triggers.sources == ()
+    assert config.triggers.rules == ()
+    text = path.read_text(encoding="utf-8")
+    triggers_block = text[text.index("triggers:") :]
+    assert triggers_block.count("\n  sources:") == 1
+    assert triggers_block.count("\n  rules:") == 1

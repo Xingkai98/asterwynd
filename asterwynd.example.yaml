@@ -151,6 +151,7 @@ supervisor:
   # 忙 Worker 的 inbox 上限（超限返回 queue_full），默认与 subagents.max_queued_runs 对齐。
   max_inbox_items: 20
 
+
 # 只读 Trigger（change supervisor-s3-readonly-triggers，S3 / issue #339/#354）。
 # enabled 默认 false 是回退开关：关闭时不构造 TriggerRuntime、不轮询任何源。
 # 不做常驻 daemon；由外部调度（如 shell 循环/systemd timer）或手工执行：
@@ -162,25 +163,25 @@ triggers:
   default_bot_id: ""
   # TriggerBus 待派发事件队列上限（超限记录 queue_full 证据并保留已有队列项）。
   max_pending_events: 100
-  sources:
-    # 定时源（5 字段 cron，UTC）：
-    # - id: daily-check
-    #   type: cron
-    #   enabled: true
-    #   bot_id: b0123456789ab
-    #   schedule: "*/5 * * * *"   # 也可写 every_seconds: 300（与 schedule 二选一）
-    #   prompt: "定时检查工作区状态并汇报"
-    #   thread_id: ""             # 可选：固定 Thread id 时走 Fast Path，不调 Router
-    # 文件变更源（轮询快照 diff；Agent 自己经 Write/Edit 写出的变更会被 self-write 抑制）：
-    # - id: docs-watch
-    #   type: fs
-    #   enabled: true
-    #   bot_id: b0123456789ab
-    #   paths: ["docs"]
-    #   ignore_patterns: []       # 叠加默认忽略 .git/.asterwynd/__pycache__ 等
-    #   prompt: "文件变化 {op}: {path}（来源 {source}/{source_id}），请检查并汇报"
-    #   thread_id: ""
-    # 保留接口（未实现，enabled 必须为 false 或省略）：type: benchmark | ci | im
+  # 源配置列表。示例：
+  #   sources:
+  #     - id: daily-check
+  #       type: cron
+  #       enabled: true
+  #       bot_id: b0123456789ab
+  #       schedule: "*/5 * * * *"   # 也可写 every_seconds: 300（与 schedule 二选一）
+  #       prompt: "定时检查工作区状态并汇报"
+  #       thread_id: ""             # 可选：固定 Thread id 时走 Fast Path，不调 Router
+  #     - id: docs-watch
+  #       type: fs
+  #       enabled: true
+  #       bot_id: b0123456789ab
+  #       paths: ["docs"]
+  #       ignore_patterns: []       # 叠加默认忽略 .git/.asterwynd/__pycache__ 等
+  #       prompt: "文件变化 {op}: {path}（来源 {source}/{source_id}），请检查并汇报"
+  #       thread_id: ""
+  # 保留接口 benchmark / ci / im 未实现，不可启用：若声明必须显式 enabled: false
+  # （默认 enabled=true 会被配置解析拒绝）。
   sources: []
   # Fast Path 规则映射：命中唯一目标且 thread_id 非空时直投该 Thread；多条冲突走 Slow Path。
   # rules:

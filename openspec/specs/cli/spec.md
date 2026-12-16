@@ -378,7 +378,7 @@ CLI SHALL 提供 `asterwynd supervisor` 子应用，至少包含命令：`create
 
 ### Requirement: CLI 提供 triggers 只读触发入口
 
-CLI SHALL 在 `asterwynd supervisor` 下提供 `triggers` 子应用，至少包含：`list`（输出 triggers 配置启用状态、源列表（含 `id`/`type`/`enabled`/`implemented`/`read_only`/`bot_id`/`thread_id`）与规则列表 JSON，不需要 LLM）与 `run-once`（执行一次 poll→filter→dispatch，不进入常驻循环；支持 `--now <epoch或ISO-8601>`、`--source <source_id>`、`--wait/--no-wait`（默认 wait）、`--timeout <seconds>`、`--workspace`、`--config`、`--provider`、`--model`）。命令 SHALL 仅按需懒导入 `agent.triggers.runtime`；`supervisor.enabled=false` 时沿用 `supervisor is disabled` 非零退出；`triggers.enabled=false` 时 `run-once` SHALL 输出包含 `triggers is disabled` 的错误并在构造 LLM 前以非零码退出；`triggers list` SHALL 可用于查看关闭状态下的配置。
+CLI SHALL 在 `asterwynd supervisor` 下提供 `triggers` 子应用，至少包含：`list`（输出 triggers 配置启用状态、源列表（含 `id`/`type`/`enabled`/`implemented`/`read_only`/`bot_id`/`thread_id`）与规则列表 JSON，不需要 LLM）与 `run-once`（执行一次 poll→filter→dispatch，不进入常驻循环；支持 `--now <epoch或ISO-8601>`、`--source <source_id>`、`--wait/--no-wait`（默认 wait）、`--timeout <seconds>`、`--workspace`、`--config`、`--provider`、`--model`）。命令 SHALL 仅按需懒导入 `agent.triggers.runtime`；`supervisor.enabled=false` 时沿用 `supervisor is disabled` 非零退出；`triggers.enabled=false` 时 `run-once` SHALL 输出包含 `triggers is disabled` 的错误并在构造 LLM 前以非零码退出；`--source` 指向未知/未启用/保留源时 SHALL 在构造 LLM 前输出错误并以非零码退出；`triggers list` SHALL 可用于查看关闭状态下的配置。
 
 #### Scenario: triggers list 输出只读源描述
 
@@ -393,4 +393,11 @@ CLI SHALL 在 `asterwynd supervisor` 下提供 `triggers` 子应用，至少包�
 - **GIVEN** `supervisor.enabled: true` 且 `triggers.enabled: false`
 - **WHEN** 运行 `asterwynd supervisor triggers run-once --workspace W --config C`
 - **THEN** CLI SHALL 输出包含 `triggers is disabled` 的错误信息并以非零码退出
+- **AND** SHALL NOT 构造 LLM 或轮询任何源
+
+#### Scenario: triggers run-once 未知 source 非零退出
+
+- **GIVEN** `supervisor.enabled: true`、`triggers.enabled: true` 且配置了 cron/fs 源
+- **WHEN** 运行 `asterwynd supervisor triggers run-once --source does-not-exist --workspace W --config C`
+- **THEN** CLI SHALL 输出包含 `unknown trigger source` 的错误信息并以非零码退出
 - **AND** SHALL NOT 构造 LLM 或轮询任何源

@@ -93,9 +93,12 @@ def test_cron_source_buckets_idempotent_and_persisted(tmp_path):
     assert event.bot_id == "b1"
     assert event.evidence["schedule"] == "*/5 * * * *"
 
-    # Same minute (even with later seconds) -> no duplicate.
+    assert event.evidence["caught_up"] is False
+    # Same minute (even with later seconds) -> no duplicate within the same
+    # source instance even before ack.
     assert source.poll(due + 20) == []
-    # New source instance over persisted state -> still no duplicate.
+    # Ack commits the pending bucket; a new source instance sees no duplicate.
+    source.ack(event)
     source2 = CronTriggerSource(
         config,
         workspace_root=tmp_path,
@@ -109,6 +112,53 @@ def test_cron_source_buckets_idempotent_and_persisted(tmp_path):
     next_due = datetime(2026, 12, 16, 12, 10, tzinfo=timezone.utc).timestamp()
     events2 = source2.poll(next_due)
     assert [e.dedupe_key for e in events2] == ["2026-12-16T12:10Z"]
+
+
+def test_cron_source_catches_up_missed_minutes(tmp_path):
+    config = TriggerSourceConfig(
+        id="daily", type="cron", bot_id="b1", schedule="*/5 * * * *"
+    )
+    source = CronTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    before = datetime(2026, 12, 16, 12, 4, tzinfo=timezone.utc).timestamp()
+    assert source.poll(before) == []
+    # Poll happens after the 12:05 due minute -> catch up instead of dropping.
+    after = datetime(2026, 12, 16, 12, 6, 10, tzinfo=timezone.utc).timestamp()
+    events = source.poll(after)
+    assert [e.dedupe_key for e in events] == ["2026-12-16T12:05Z"]
+    assert events[0].evidence["scheduled_for"] == "2026-12-16T12:05Z"
+    assert events[0].evidence["caught_up"] is True
+    source.ack(events[0])
+    assert source.poll(after + 5) == []
+    # Next poll catches only the new due minute.
+    later = datetime(2026, 12, 16, 12, 11, tzinfo=timezone.utc).timestamp()
+    events2 = source.poll(later)
+    assert [e.dedupe_key for e in events2] == ["2026-12-16T12:10Z"]
+
+
+def test_cron_source_pending_bucket_retried_until_ack(tmp_path):
+    config = TriggerSourceConfig(
+        id="daily", type="cron", bot_id="b1", schedule="*/5 * * * *"
+    )
+    due = datetime(2026, 12, 16, 12, 5, tzinfo=timezone.utc).timestamp()
+    first = CronTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    events = first.poll(due)
+    assert [e.dedupe_key for e in events] == ["2026-12-16T12:05Z"]
+
+    # Process/source restarts before ack: pending bucket is re-emitted.
+    second = CronTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    retried = second.poll(due + 10)
+    assert [e.dedupe_key for e in retried] == ["2026-12-16T12:05Z"]
+    second.ack(retried[0])
+    third = CronTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    assert third.poll(due + 20) == []
 
 
 def test_cron_source_every_seconds(tmp_path):
@@ -207,8 +257,15 @@ def test_fs_source_rejects_escape_path(tmp_path):
 async def test_workspace_policy_write_observers_and_tools(tmp_path):
     policy = WorkspacePolicy(tmp_path)
     seen: list[tuple[str, dict]] = []
-    policy.add_write_observer(lambda path, info: seen.append((str(path), info)))
-    policy.add_write_observer(lambda path, info: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    def observer(path, info):
+        seen.append((str(path), info))
+
+    def broken_observer(path, info):
+        raise RuntimeError("boom")
+
+    policy.add_write_observer(observer)
+    policy.add_write_observer(broken_observer)
 
     write_tool = WriteTool(policy=policy)
     result = await write_tool.execute(path="docs/new.md", content="hello")
@@ -224,10 +281,14 @@ async def test_workspace_policy_write_observers_and_tools(tmp_path):
     assert "Replaced 1" in result2
     assert seen[-1][1]["tool"] == "Edit"
     assert seen[-1][1]["size"] == 11
-    # Removing observer stops notifications.
+    # Removing observer stops notifications (broken observer isolated above).
     count = len(seen)
-    policy.remove_write_observer(lambda *_a, **_k: None)
+    policy.remove_write_observer(observer)
+    result3 = await write_tool.execute(path="docs/new2.md", content="after remove")
+    assert "已写入" in result3
     assert len(seen) == count
+    policy.remove_write_observer(broken_observer)
+    assert policy._write_observers == []
 
 
 def test_self_write_registry_persists_and_consumes(tmp_path):
@@ -470,3 +531,93 @@ def test_fs_self_write_suppression_survives_process_restart(tmp_path):
     assert events[0].suppression_reason == "self_write"
     assert events[0].evidence["actor_run_id"] == "run-99"
     assert fresh_registry.entries() == []
+
+
+def test_fs_dedupe_keys_unique_across_delete_recreate_and_content_revert(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    target = docs / "a.md"
+    target.write_text("v1", encoding="utf-8")
+    config = TriggerSourceConfig(id="docs-watch", type="fs", paths=("docs",), bot_id="b1")
+    source = FsTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    assert source.poll(1000) == []
+
+    events = []
+    target.unlink()
+    events.extend(source.poll(1001))
+    target.write_text("v1", encoding="utf-8")
+    events.extend(source.poll(1002))
+    target.unlink()
+    events.extend(source.poll(1003))
+    target.write_text("v1", encoding="utf-8")
+    events.extend(source.poll(1004))
+    target.write_text("v2", encoding="utf-8")
+    events.extend(source.poll(1005))
+    target.write_text("v1", encoding="utf-8")
+    events.extend(source.poll(1006))
+
+    assert [e.evidence["op"] for e in events] == [
+        "deleted", "created", "deleted", "created", "modified", "modified"
+    ]
+    keys = [e.dedupe_key for e in events]
+    assert len(set(keys)) == len(keys) == 6
+    assert [e.evidence["change_seq"] for e in events] == [1, 2, 3, 4, 5, 6]
+    assert all(":seq" in key for key in keys)
+
+
+def test_fs_scan_oserror_does_not_emit_false_deleted_or_created(tmp_path, monkeypatch):
+    import agent.triggers.sources.fs as fs_module
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    target = docs / "a.md"
+    target.write_text("v1", encoding="utf-8")
+    config = TriggerSourceConfig(id="docs-watch", type="fs", paths=("docs",), bot_id="b1")
+    source = FsTriggerSource(
+        config, workspace_root=tmp_path, state_store=_state(tmp_path)
+    )
+    assert source.poll(1000) == []
+    original = fs_module.file_fingerprint
+
+    def flaky(path):
+        if path.resolve() == target.resolve():
+            raise OSError("transient read error")
+        return original(path)
+
+    monkeypatch.setattr(fs_module, "file_fingerprint", flaky)
+    # Existing file transiently unreadable -> no false deleted event.
+    assert source.poll(1001) == []
+    monkeypatch.setattr(fs_module, "file_fingerprint", original)
+    # Still no false created event on recovery; baseline was preserved.
+    assert source.poll(1002) == []
+
+    # Content changed while fingerprint was failing -> one modified event
+    # later, not deleted+created.
+    target.write_text("v2", encoding="utf-8")
+    monkeypatch.setattr(fs_module, "file_fingerprint", flaky)
+    assert source.poll(1003) == []
+    monkeypatch.setattr(fs_module, "file_fingerprint", original)
+    events = source.poll(1004)
+    assert len(events) == 1
+    assert events[0].evidence["op"] == "modified"
+    assert events[0].evidence["path"] == "docs/a.md"
+    assert source.poll(1005) == []
+
+    # Directory walk OSError preserves previous snapshot instead of deleting.
+    original_walk = fs_module.os.walk
+
+    def broken_walk(path, onerror=None, followlinks=False):
+        if onerror:
+            onerror(OSError("walk permission denied"))
+        return iter(())
+
+    target.write_text("v3", encoding="utf-8")
+    monkeypatch.setattr(fs_module.os, "walk", broken_walk)
+    assert source.poll(1006) == []
+    monkeypatch.setattr(fs_module.os, "walk", original_walk)
+    walk_events = source.poll(1007)
+    assert len(walk_events) == 1
+    assert walk_events[0].evidence["op"] == "modified"
+    assert walk_events[0].evidence["path"] == "docs/a.md"

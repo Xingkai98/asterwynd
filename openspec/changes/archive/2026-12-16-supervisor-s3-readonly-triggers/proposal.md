@@ -22,14 +22,14 @@ S2 已补齐 `Message.source`、Bot/Thread、 Supervisor Router（Slow Path）�
 
 1. **新增 `agent/triggers/` 只读 Trigger 框架**
    - `models.py`：`TriggerEvent`（source/source_id/event_type/dedupe_key/text/bot_id/thread_id/actor_run_id/evidence/read_only 等）、`PlannedEvent`、只读约束常量。
-   - `bus.py`：`TriggerBus` 管理只读源注册（拒绝非只读源与未实现保留源）、poll 收集、过滤/路由规划、有界 pending 队列（超限显式 `queue_full` 且保留既有队列）、证据写入。
+   - `bus.py`：`TriggerBus` 管理只读源注册（拒绝非只读源与未实现保留源）、poll 收集、过滤/路由规划、有界 pending 队列（超限显式 `queue_full` 且保留既有队列并 release 重试）、证据写入；运行期按 ack/release 提交或重试源事件。
    - `filters.py`：`TriggerFilter` 解析 bot/thread：显式事件 thread_id 或命中配置规则（source/source_id/event_type/path_prefix）走 Fast Path；缺 thread_id、自由文本或规则冲突走 Slow Path；拒绝缺失 bot、空文本、只读源禁用动作（`approve`/`write` 等）。
-   - `sources/`：`TriggerSource` 只读基类 + `cron`（5 字段 cron 表达式或 `every_seconds`，按注入时钟产生事件并持久化时间桶防重复）与 `fs`（配置路径快照 diff，新增/修改/删除事件，self-write 抑制 + 事件证据）；`benchmark`/`ci`/`im` 仅保留未实现接口（配置启用时拒绝）。
+   - `sources/`：`TriggerSource` 只读基类（含 ack/release 钩子）+ `cron`（5 字段 cron 表达式或 `every_seconds`，按注入时钟产生事件并持久化时间桶防重复、补发错过分钟、pending 未 ack 可重试）与 `fs`（配置路径快照 diff，新增/修改/删除事件，单调变更序号 dedupe、扫描 OSError 保留旧快照，self-write 抑制 + 事件证据）；`benchmark`/`ci`/`im` 仅保留未实现接口（配置启用时拒绝）。
    - `self_write.py` + `fingerprint.py`：持久化 self-write 指纹（含 sha256/size/mtime/tool/actor_run_id），供 fs 源跨进程抑制 agent 自己写出的变更。
    - `store.py` / `paths.py`：workspace 级 `<workspace>/.asterwynd/supervisor/triggers/` 源状态 JSON 与 `evidence.jsonl`（复用单 allocator `append_jsonl_with_seq`；不是 transcript/账本/Thread 之外的第四真相源，只记录 trigger 源状态与事件证据）。
-   - `runtime.py`：`TriggerRuntime`（非 daemon）构造时校验 `triggers.enabled`，把 self-write observer 接到 `service.workspace_policy`；`run_once(now=..., source=..., wait=...)` 轮询事件并调用 `SupervisorService.send_message(..., source="trigger")`；`dispatch_event(event)` 提供单事件入口；返回结构化事件结果与计数。
+   - `runtime.py`：`TriggerRuntime`（非 daemon）构造时校验 `triggers.enabled`，复用 `SupervisorService.self_write_registry()` 共享 self-write registry/observer（服务未提供时回退自建挂载）；`run_once(now=..., source=..., wait=...)` 轮询事件并按源 ack/release 语义调用 `SupervisorService.send_message(..., source="trigger")`；`dispatch_event(event)` 提供单事件入口；返回结构化事件结果与计数。
 2. **写工具 self-write 观察接缝**
-   - `WorkspacePolicy` 增加可选写观察者注册（`add_write_observer` / `record_write`，默认无观察者时行为不变）；`Write`/`Edit` 工具成功写盘后调用 `policy.record_write(path, tool=...)`；TriggerRuntime 观察者记录指纹与当前 `actor_run_id`（来自 subagent contextvar）。
+   - `WorkspacePolicy` 增加可选写观察者注册（`add_write_observer` / `record_write`，默认无观察者时行为不变）；`Write`/`Edit` 工具成功写盘后调用 `policy.record_write(path, tool=...)`；`SupervisorService` 构造时即挂载共享 `SelfWriteRegistry.observe` 观察者记录指纹与当前 `actor_run_id`（来自 subagent contextvar），独立于 TriggerRuntime 生命周期（覆盖 Web/CLI supervisor send Worker 写路径），TriggerRuntime 复用该共享 registry。
 3. **事件流转与注入纪律**
    - 触发事件统一经 `SupervisorService.send_message(source="trigger", ...)`：命中 thread/规则映射 → Fast Path 直投 Worker（不调 Router）；缺 thread_id/自由文本/冲突 → Slow Path 每请求 read_only Router；`(source, dedupe_key)` 去重（触发层将 `source_id` 纳入 dedupe 命名空间）持久在 Thread metadata；`actor_run_id` 自激抑制复用 S2；超限排队复用 Worker inbox / SubAgentManager 许可证，满返回结构化 `queue_full`。
    - Worker 首条任务 `Message.source="trigger"`；运行中第二个触发事件走 Fast Path 写 Worker inbox，由 `AgentLoop._run` 下一轮 iteration 顶部 drain 为 `Message(source="inbox")`（沿用 S2 注入点，不在 `on_event` 回调注入、不破坏 tool_call 配对）。

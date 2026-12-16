@@ -21,6 +21,9 @@ from agent.supervisor.service import SupervisorService
 from agent.triggers.errors import TriggersDisabledError
 from agent.triggers.models import TriggerEvent
 from agent.triggers.runtime import TriggerRuntime
+from agent.triggers.self_write import SelfWriteRegistry
+from agent.triggers.sources import FsTriggerSource
+from agent.triggers.store import TriggerStateStore
 from tests.support.llm_harness import ScriptedLLM
 
 
@@ -386,6 +389,7 @@ async def test_fs_self_write_is_suppressed_with_evidence_and_external_retriggers
     assert suppressed_record["reason"] == "self_write"
     assert suppressed_record["evidence"]["path"] == "docs/generated.md"
     assert suppressed_record["evidence"]["op"] == "created"
+    assert suppressed_record["actor_run_id"] == run_id
     assert suppressed_record["evidence"]["actor_run_id"] == run_id
     assert suppressed_record["evidence"]["tool"] == "Write"
     assert worker_llm.call_count == 2
@@ -398,6 +402,8 @@ async def test_fs_self_write_is_suppressed_with_evidence_and_external_retriggers
     (docs / "generated.md").write_text("external overwrite", encoding="utf-8")
     second = await runtime.run_once(now=1003, wait=True, timeout_s=5)
     assert second["counts"]["fast"] == 1
+    edit_run_id = second["results"][0]["run_id"]
+    assert edit_run_id
     assert worker_llm.call_count == 4  # Edit tool call + final response
     assert (docs / "input.md").read_text(encoding="utf-8") == "input v2-agent"
     # Worker's Edit write is suppressed on the next poll.
@@ -405,6 +411,7 @@ async def test_fs_self_write_is_suppressed_with_evidence_and_external_retriggers
     assert edit_suppressed["dispatched"] == 0
     assert edit_suppressed["counts"]["self_write_suppressed"] == 1
     edit_record = edit_suppressed["suppressed"][0]
+    assert edit_record["actor_run_id"] == edit_run_id
     assert edit_record["evidence"]["path"] == "docs/input.md"
     assert edit_record["evidence"]["op"] == "modified"
     assert edit_record["evidence"]["tool"] == "Edit"
@@ -420,6 +427,7 @@ async def test_fs_self_write_is_suppressed_with_evidence_and_external_retriggers
     evidence = TriggerStateStore_read(tmp_path)
     assert any(
         e.get("summary") == "self_write_suppressed"
+        and e.get("actor_run_id") == run_id
         and e.get("evidence", {}).get("path") == "docs/generated.md"
         and e.get("evidence", {}).get("actor_run_id") == run_id
         for e in evidence
@@ -940,3 +948,235 @@ async def test_trigger_rule_conflict_goes_slow_path(tmp_path):
     assert router_llm.call_count == 1
     assert result["matched_rules"] == ["rule-a", "rule-b"]
     assert worker_llm.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_fs_dedupe_keys_unique_cycles_not_swallowed_by_service(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    target = docs / "a.md"
+    target.write_text("v1", encoding="utf-8")
+    router_llm = ScriptedLLM([], model="router-unused")
+    worker_llm = ScriptedLLM(
+        [
+            LLMResponse(content=f"done {index}", stop_reason="end_turn", usage=Usage(2, 1))
+            for index in range(6)
+        ],
+        model="worker-model",
+    )
+    service = _service(tmp_path, router_llm=router_llm, worker_llm=worker_llm)
+    bot = service.create_bot(name="main")
+    thread = service.threads.create_thread(bot.id, goal="fs dedupe cycles")
+    config = _triggers(
+        default_bot_id=bot.id,
+        sources=(
+            TriggerSourceConfig(
+                id="docs-watch",
+                type="fs",
+                bot_id=bot.id,
+                paths=("docs",),
+                prompt="变化 {op}: {path}",
+            ),
+        ),
+        rules=(
+            TriggerRuleConfig(
+                id="docs-to-thread",
+                source="fs",
+                source_id="docs-watch",
+                path_prefix="docs/",
+                bot_id=bot.id,
+                thread_id=thread.id,
+            ),
+        ),
+    )
+    runtime = TriggerRuntime(service, config=config)
+    assert (await runtime.run_once(now=1000, wait=True, timeout_s=5))["dispatched"] == 0
+
+    steps = [
+        lambda: target.unlink(),
+        lambda: target.write_text("v1", encoding="utf-8"),
+        lambda: target.unlink(),
+        lambda: target.write_text("v1", encoding="utf-8"),
+        lambda: target.write_text("v2", encoding="utf-8"),
+        lambda: target.write_text("v1", encoding="utf-8"),
+    ]
+    results = []
+    for index, action in enumerate(steps, 1):
+        action()
+        res = await runtime.run_once(now=1000 + index, wait=True, timeout_s=5)
+        assert res["dispatched"] == 1
+        event_result = res["results"][0]
+        assert event_result["status"] != "duplicate"
+        assert event_result["route"] == "fast"
+        assert event_result["waited_status"] == "completed"
+        results.append(event_result)
+
+    assert worker_llm.call_count == 6
+    assert router_llm.call_count == 0
+    keys = [item["dedupe_key"] for item in results]
+    assert len(set(keys)) == 6
+    entries = service.threads.entries(thread.id)
+    assert len([entry for entry in entries if entry.speaker == "trigger"]) == 6
+    completed = [
+        entry
+        for entry in entries
+        if (entry.speaker or "").startswith("worker:")
+        and entry.text.startswith("[completed]")
+    ]
+    assert len(completed) == 6
+
+
+@pytest.mark.asyncio
+async def test_supervisor_worker_self_write_recorded_without_trigger_runtime(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "input.md").write_text("v1", encoding="utf-8")
+    state_store = TriggerStateStore(tmp_path)
+    fs_config = TriggerSourceConfig(
+        id="docs-watch", type="fs", bot_id="b1", paths=("docs",)
+    )
+    baseline = FsTriggerSource(
+        fs_config,
+        workspace_root=tmp_path,
+        state_store=state_store,
+        self_writes=SelfWriteRegistry(tmp_path),
+    )
+    assert baseline.poll(1000) == []
+
+    router_llm = ScriptedLLM([], model="router-unused")
+    worker_llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallDelta(
+                        id="web-write-1",
+                        name="Write",
+                        arguments=json.dumps(
+                            {
+                                "path": "docs/service-written.md",
+                                "content": "written by supervisor send",
+                            }
+                        ),
+                    )
+                ],
+                stop_reason="tool_calls",
+                usage=Usage(4, 2),
+            ),
+            LLMResponse(content="wrote service file", stop_reason="end_turn", usage=Usage(4, 2)),
+        ],
+        model="worker-model",
+    )
+    # Triggers config stays default-disabled: observer mounting must come from
+    # SupervisorService itself, not from TriggerRuntime.
+    service = _service(tmp_path, router_llm=router_llm, worker_llm=worker_llm)
+    bot = service.create_bot(name="main")
+    thread = service.threads.create_thread(bot.id, goal="service send")
+    result = await service.send_message(
+        bot.id, "write from supervisor send", thread_id=thread.id, wait=True, timeout_s=5
+    )
+    assert result["waited"]["status"] == "completed"
+    run_id = service.threads.get_thread(thread.id).worker["run_id"]
+    assert run_id
+    assert (docs / "service-written.md").read_text(encoding="utf-8") == "written by supervisor send"
+    registry_entries = json.loads(
+        (tmp_path / ".asterwynd" / "supervisor" / "triggers" / "self_writes.json").read_text(
+            encoding="utf-8"
+        )
+    )["entries"]
+    assert any(
+        entry["relative_path"] == "docs/service-written.md"
+        and entry["actor_run_id"] == run_id
+        and entry["tool"] == "Write"
+        for entry in registry_entries
+    )
+
+    runtime = TriggerRuntime(
+        service,
+        config=_triggers(
+            default_bot_id=bot.id,
+            sources=(
+                TriggerSourceConfig(
+                    id="docs-watch",
+                    type="fs",
+                    bot_id=bot.id,
+                    paths=("docs",),
+                    prompt="变化 {op}: {path}",
+                ),
+            ),
+            rules=(
+                TriggerRuleConfig(
+                    id="docs-to-thread",
+                    source="fs",
+                    source_id="docs-watch",
+                    path_prefix="docs/",
+                    bot_id=bot.id,
+                    thread_id=thread.id,
+                ),
+            ),
+        ),
+    )
+    polled = await runtime.run_once(now=1001, wait=True, timeout_s=5)
+    assert polled["dispatched"] == 0
+    assert polled["counts"]["self_write_suppressed"] == 1
+    assert polled["suppressed"][0]["actor_run_id"] == run_id
+    assert worker_llm.call_count == 2
+    assert router_llm.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_cron_missed_minute_and_dispatch_failure_retry(tmp_path, monkeypatch):
+    router_llm = ScriptedLLM([], model="router-unused")
+    worker_llm = ScriptedLLM([], model="worker-model")
+    service = _service(tmp_path, router_llm=router_llm, worker_llm=worker_llm)
+    bot = service.create_bot(name="main")
+    config = _triggers(
+        default_bot_id=bot.id,
+        sources=(
+            TriggerSourceConfig(
+                id="daily",
+                type="cron",
+                bot_id=bot.id,
+                schedule="*/5 * * * *",
+                prompt="定时 {scheduled_for}",
+            ),
+        ),
+    )
+    runtime = TriggerRuntime(service, config=config)
+    calls: list[dict] = []
+
+    async def fake_send_message(*args, **kwargs):
+        calls.append({"args": args, "kwargs": kwargs})
+        if len(calls) == 1:
+            raise RuntimeError("transient dispatch failure")
+        return {
+            "status": "routed",
+            "route": "fast",
+            "thread_id": "t-fake",
+            "run_id": "r-fake",
+        }
+
+    monkeypatch.setattr(service, "send_message", fake_send_message)
+    t_1204 = datetime(2026, 12, 16, 12, 4, tzinfo=timezone.utc).timestamp()
+    first = await runtime.run_once(now=t_1204, wait=False)
+    assert first["polled"] == 0
+
+    t_1206 = datetime(2026, 12, 16, 12, 6, 10, tzinfo=timezone.utc).timestamp()
+    second = await runtime.run_once(now=t_1206, wait=False)
+    assert second["polled"] == 1
+    assert second["results"][0]["dedupe_key"] == "2026-12-16T12:05Z"
+    assert second["results"][0]["status"] == "error"
+    assert second["counts"]["errors"] == 1
+    assert len(calls) == 1
+
+    # Transient dispatch failure released the cron pending bucket -> retried.
+    third = await runtime.run_once(now=t_1206, wait=False)
+    assert third["polled"] == 1
+    assert third["results"][0]["dedupe_key"] == "2026-12-16T12:05Z"
+    assert third["results"][0]["status"] == "routed"
+    assert len(calls) == 2
+
+    # Acked after success -> same minute no longer re-emits.
+    fourth = await runtime.run_once(now=t_1206, wait=False)
+    assert fourth["polled"] == 0
+    assert len(calls) == 2

@@ -95,6 +95,11 @@ class SupervisorService:
             command_denylist=self.config.tools.command_denylist,
             allowed_write_paths=self.config.tools.allowed_write_paths,
         )
+        # Mount self-write capture on the shared Worker WorkspacePolicy at
+        # service construction so Web/CLI supervisor send Worker Write/Edit
+        # calls are recorded even when no TriggerRuntime exists in-process.
+        self._self_writes = None
+        self.self_write_registry()
         self.subagent_manager = SubAgentManager(
             llm=worker_base,
             config=self.config,
@@ -109,6 +114,18 @@ class SupervisorService:
         self._subagent_threads: dict[str, str] = {}
         self._bot_sessions: dict[str, BotSession] = {}
         self._summary_chars = int(getattr(settings, "summary_chars", 100))
+
+    def self_write_registry(self):
+        """Return the workspace self-write registry mounted on the policy."""
+        registry = getattr(self, "_self_writes", None)
+        if registry is None:
+            from agent.triggers.self_write import SelfWriteRegistry
+
+            registry = SelfWriteRegistry(self.workspace_root)
+            self._self_writes = registry
+        if hasattr(self.workspace_policy, "add_write_observer"):
+            self.workspace_policy.add_write_observer(registry.observe)
+        return registry
 
     # ------------------------------------------------------------------
     # Bot identity / persistent session / home memory

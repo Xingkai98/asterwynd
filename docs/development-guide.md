@@ -179,8 +179,8 @@ uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --workspac
 uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --source docs-watch
 ```
 
-- `cron` 源：`schedule`（5 字段 UTC 表达式，支持 `*`/`*/n`/范围/列表）与 `every_seconds` 二选一；同一时间桶只产生一次事件。
-- `fs` 源：`paths` 为 workspace 相对路径；默认忽略 `.git/.asterwynd/__pycache__` 等，可配 `ignore_patterns`；首轮建立基线不派发；`Write`/`Edit` 写出的变更由 self-write 抑制并写入 `self_write_suppressed` 证据（`.asterwynd/supervisor/triggers/evidence.jsonl`）。Bash 写文件归因与实时 inotify 为 v1 边界。
+- `cron` 源：`schedule`（5 字段 UTC 表达式，支持 `*`/`*/n`/范围/列表）与 `every_seconds` 二选一；同一时间桶只产生一次事件，错过的匹配分钟/区间会补发（单轮上限 512 桶），派发失败/队列满的桶保持 pending 下一轮重试，成功/去重/抑制后 ack。
+- `fs` 源：`paths` 为 workspace 相对路径；默认忽略 `.git/.asterwynd/__pycache__` 等，可配 `ignore_patterns`；首轮建立基线不派发；事件去重键含持久化单调变更序号（删除→重建→再删除、内容回退旧值都算新事件）；扫描 OSError 保留上一轮快照不误报 deleted/created；`Write`/`Edit` 写出的变更由 SupervisorService 挂载的共享观察者（Web/CLI supervisor send 同样覆盖）记录并由 fs 源抑制，写入 `self_write_suppressed` 证据（`.asterwynd/supervisor/triggers/evidence.jsonl`，顶层含 `actor_run_id`）。Bash 写文件归因与实时 inotify 为 v1 边界。
 - `rules` 命中唯一 `thread_id` 走 Fast Path（不调 Router）；缺 thread_id/自由文本/规则冲突走 Slow Path；`benchmark/ci/im` 仅保留接口，`enabled: true` 会被配置拒绝。
 - `prompt` 可用占位符：cron 为 `{source}/{source_id}/{scheduled_for}/{schedule}/{every_seconds}/{now}`；fs 为 `{source}/{source_id}/{op}/{path}/{relpath}/{sha256}/{size}`。事件证据/源状态落 `<workspace>/.asterwynd/supervisor/triggers/`（`evidence.jsonl` 单 allocator 追加）。
 

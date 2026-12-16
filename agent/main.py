@@ -1402,6 +1402,7 @@ def _build_supervisor_service(
     model: Optional[str],
     need_llm: bool,
     require_triggers: bool = False,
+    trigger_source: Optional[str] = None,
 ):
     """Construct a SupervisorService for CLI commands (lazy import)."""
     import json as _json
@@ -1421,6 +1422,18 @@ def _build_supervisor_service(
             err=True,
         )
         raise SystemExit(1)
+    if trigger_source is not None:
+        known_sources = {
+            source.id
+            for source in config.triggers.sources
+            if source.enabled and source.type in ("cron", "fs")
+        }
+        if trigger_source not in known_sources:
+            typer.echo(
+                f"Error: unknown trigger source: {trigger_source}",
+                err=True,
+            )
+            raise SystemExit(1)
     workspace_root = _resolve_workspace(workspace) if workspace else Path.cwd().resolve()
     llm = build_llm(provider, model, config=config) if need_llm else None
     cost_ledger = CostLedger(
@@ -1648,6 +1661,7 @@ def supervisor_triggers_run_once(
         model=model,
         need_llm=True,
         require_triggers=True,
+        trigger_source=source,
     )
     runtime = TriggerRuntime(service)
     result = _asyncio.run(
@@ -1659,6 +1673,8 @@ def supervisor_triggers_run_once(
         )
     )
     typer.echo(_json.dumps(result, ensure_ascii=False))
+    if result.get("status") == "error":
+        raise SystemExit(1)
 
 
 def _get_session_store(config: AsterwyndConfig | None = None,

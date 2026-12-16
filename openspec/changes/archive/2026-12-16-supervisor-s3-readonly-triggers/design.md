@@ -15,7 +15,7 @@
 **Goals**
 
 - 新增只读 Trigger 框架（bus + filter + 事件模型 + 有界 pending 队列 + 证据记录），结构性禁止读写操作/审批来源。
-- 实现 2 个只读源：`cron`（5 字段表达式或 every_seconds，时间桶持久防重）与 `fs`（轮询快照 diff 产生 created/modified/deleted 事件；Write/Edit self-write 指纹抑制防自激；事件证据含 source/path/op/指纹）；预留 `benchmark`/`ci`/`im` 接口但不实现、不启用。
+- 实现 2 个只读源：`cron`（5 字段表达式或 every_seconds，时间桶持久防重、错过分钟/区间补发、pending ack/release 重试）与 `fs`（轮询快照 diff 产生 created/modified/deleted 事件、单调变更序号 dedupe、扫描 OSError 保留旧快照；Write/Edit self-write 指纹抑制防自激；事件证据含 source/path/op/指纹）；预留 `benchmark`/`ci`/`im` 接口但不实现、不启用。
 - 事件以 `Message(source="trigger")` 经 S2 `SupervisorService` 流转：thread/规则映射 Fast Path（不调 Router）、缺 thread_id/自由文本/规则冲突 Slow Path；`(source, dedupe_key)` 去重（命名空间含 source_id）；`actor_run_id` 自激抑制；超限排队复用 Worker inbox 与 SubAgentManager 许可证；只读源拒绝 forbidden action。
 - 注入纪律沿用 S2：running Worker 期间的新事件写 inbox，下一轮 iteration 顶部 drain 为 `Message(source="inbox")`；禁止 on_event 回调注入，保持 tool_call/tool_result 配对；事件不漏不重。
 - 非 daemon 入口：`TriggerRuntime.run_once`/`dispatch_event` + CLI `asterwynd supervisor triggers list|run-once`；`triggers.enabled` 默认 false 回退；文档说明运行与 cron/fs 配置。
@@ -40,22 +40,22 @@
   - `state/<source_id>.json`：每源运行态（cron 已触发时间桶、fs 文件快照、self-write 指纹）。原子写，损坏时按未初始化处理并记 warning。
   - `evidence.jsonl`：事件证据（seq 由 `append_jsonl_with_seq` 单 allocator 分配），每条包含 `schema="trigger-evidence/v1"`、`ts`、`source/source_id/event_id/event_type/dedupe_key/canonical_dedupe_key`、`summary`（routed/queued/duplicate/suppressed/self_write_suppressed/queue_full/rejected/error）、`route`（fast/slow/dedupe/suppression/filter/bus）、`status`、`reason`、`bot_id/thread_id/run_id/actor_run_id`、`read_only_source=True`、`evidence`。
 - 四真相源边界保持 S2 定义；trigger 证据只是事件来源/路由/抑制的运行证据，不复制完整 transcript、金额条目或 workflow 节点事件；Thread 日志仍存有界摘要（`speaker="trigger"`）。事件文本进入 Worker 前不拼装 transcript，只传事件 prompt/默认描述（有界）。
-- `TriggerBus` 提供有界 `pending` deque（`triggers.max_pending_events` 默认 100）：collect 时逐源 poll/filter；self-write 抑制事件、filter 拒绝、只读违规、源异常均写证据并计入对应结果；队列满时对新事件显式记录 `queue_full`（`bus` 层）且保留已有 pending 项；`run_once` 按 FIFO dispatch。Worker/SubAgentManager 层的超限仍由 S2 `queue_full` 表达。
+- `TriggerBus` 提供有界 `pending` deque（`triggers.max_pending_events` 默认 100）：collect 时逐源 poll/filter；self-write 抑制事件、filter 拒绝、只读违规、源异常均写证据并计入对应结果；队列满时对新事件显式记录 `queue_full`（`bus` 层）且保留已有 pending 项，并调用源 `release` 使该事件下轮可重试；`run_once` 按 FIFO dispatch，对可重试派发失败调用源 `release`，成功/去重/抑制等终态调用 `ack`。Worker/SubAgentManager 层的超限仍由 S2 `queue_full` 表达。
 
-### Decision 3: Cron 源（5 字段表达式 / every_seconds，UTC）
+### Decision 3: Cron 源（5 字段表达式 / every_seconds，UTC；补发 + pending ack/release）
 
 - 配置 `schedule`（标准 5 字段 `minute hour day-of-month month day-of-week`，支持 `*`、`*/n`、`a-b`、`a-b/n`、逗号列表；dow 0/7=周日；按 UTC 匹配）与 `every_seconds`（正整数）二选一，二者同时出现或都缺省、表达式非法、every_seconds 非正/int/bool 均 `ConfigError`。
-- 状态 `{last_bucket: "<key>"}`。schedule 的 bucket 为匹配的 UTC 分钟 `YYYY-MM-DDTHH:MMZ`；every_seconds 的 bucket 为 `int(now // every_seconds)`。同一 bucket 只产生一次事件（重复 poll / 重启幂等），状态在产生事件时原子落盘；首次 poll 若当前时间匹配也产生事件（便于显式 `--now` demo）。
-- 事件 `source="cron"`、`event_type="cron_due"`、`dedupe_key="cron:<source_id>:<bucket>"`（runtime 再命名空间 `trigger:` 持久去重）、`evidence` 记录 schedule/every_seconds/scheduled_for/now/source_id；文本由通用模板渲染（默认含 source_id 与触发时间，可配置 `prompt` 模板）。
-
-### Decision 4: FS 源（快照 diff + self-write 抑制）
+- 状态 schema v2：`{version: 2, mode, last_evaluated, pending: [bucket...]}`。schedule 的 bucket 为匹配的 UTC 分钟 `YYYY-MM-DDTHH:MMZ`；every_seconds 的 bucket 为 `int(now // every_seconds)`。首次 poll 仅评估当前分钟/区间（匹配时产生事件）；之后每次 poll 会枚举 `last_evaluated` 之后到当前桶之间所有匹配分钟/区间桶并补发（catch-up；schedule 扫描最近 30 天、每轮最多 512 桶，every_seconds 最多 512 桶），避免 poll 晚于匹配分钟时丢事件。
+- 同一 bucket 只产生一个事件；已产生但尚未 `ack` 的 bucket 持久化在 `pending` 中，源实例进程重启后（`_offered` 内存集合为空）会重新返回 pending 事件而非静默丢弃；同一 source 实例内已返回未 ack 的桶通过内存 `_offered` 防重复返回。`ack(event)` 从 pending 移除并落盘；`release(event)` 释放 `_offered` 使下一轮 poll 重试同桶。运行时在派发返回 `queue_full`/`router_error`/`budget_exceeded` 或非配置类 error 时调用 `release`，在成功/去重/自激抑制等终态调用 `ack`；bus 对 filter reject/suppressed 调用 `ack`，对 bus `queue_full` 调用 `release`。事件 `evidence` 含 `scheduled_for`、`caught_up` 与 schedule/every_seconds。
+### Decision 4: FS 源（快照 diff + 单调变更序号 + 扫描错误保留 + self-write 抑制）
 
 - 配置 `paths`（非空 workspace 相对路径，拒绝绝对路径、`..`、`~`、解析后越界）与可选 `ignore_patterns`（与默认忽略合并：`.git`、`.asterwynd`、`__pycache__`、`.venv`、`node_modules`、`*.pyc` 等）。源构造时校验路径在 workspace 内。
 - 每次 poll 递归扫描配置路径下的普通文件（不跟随符号链接），为每个文件计算指纹 `{size, mtime_ns, sha256}`（流式 hash）；首轮无状态时仅建立基线并落盘、不产生事件（避免启动风暴）。后续 poll 与基线 diff 得到 `created`/`modified`/`deleted`，按相对路径排序保证确定性。
-- Self-write 抑制：`WriteTool`/`EditTool` 成功写盘后调用 `WorkspacePolicy.record_write(path, tool=...)`；`WorkspacePolicy` 提供 `add_write_observer`/`remove_write_observer`/`record_write`（observer 异常隔离，默认无 observer 零行为变化）。`TriggerRuntime` 启动时注册观察者：从 `agent.subagent.context.current_run_id()` 取 actor run id，调用 `SelfWriteRegistry.record(path, tool, actor_run_id)` 持久化指纹（workspace 相对路径 + sha256 + size + mtime_ns + tool + actor_run_id + recorded_at，有界保留最近条目，原子写 `self_writes.json`）。
-- fs poll 遇到 created/modified 时先向 `SelfWriteRegistry.consume_if_match(rel, current_fp)` 查询：命中则**不产生待派发事件**，而是构造 `suppressed=True, suppression_reason="self_write"` 的 `TriggerEvent`（含 evidence: path/op/fingerprint/tool/actor_run_id），由 bus 记为 `suppressed/self_write_suppressed` 证据并更新基线；不派发 Worker、不写 Thread。未命中则产生正常事件，`event_type="fs_change"`、`dedupe_key="fs:<source_id>:<op>:<rel>:<sha256[:16] or deleted>"`，evidence 记录 source_id/op/path/sha256/size/mtime_ns/watched_path。删除按旧指纹产生事件。
-- 已知边界：轮询快照对单次 poll 间「改后还原」不敏感；Bash 写文件不经过 Write/Edit 观察者（v1 记录为边界）；`.asterwynd/**` 默认忽略（不触发自身证据/状态写入）。
-
+- 去重键与变更序号：fs 状态保存持久化单调递增 `seq`；每个检测到的独立变更（含 self-write 抑制变更）`seq += 1`，正常事件 `dedupe_key = <op>:<rel>:<digest 或 deleted>:seq<N>`，evidence 记录 `change_seq`。删除→重建→再删除、内容回退旧值都得到不同 key，不会被 S2 Thread metadata 持久去重永久吞掉。
+- 扫描 OSError 语义：`_scan` 收集指纹失败的文件集合与遍历 `os.walk(onerror=...)` 失败/根 stat 失败的 watch root；poll 时对无法扫描的文件/根保留上次指纹（无上次记录则跳过），不产生 deleted/created。恢复后仅在内容真实变化时报告一次 modified；目录暂时不可读也保留旧快照而不误删。
+- Self-write 抑制：`WriteTool`/`EditTool` 成功写盘后调用 `WorkspacePolicy.record_write(path, tool=...)`；`WorkspacePolicy` 提供 `add_write_observer`/`remove_write_observer`/`record_write`（observer 异常隔离，默认无 observer 零行为变化）。`SupervisorService` 构造时即调用 `self_write_registry()` 把 `SelfWriteRegistry.observe` 挂到共享 Worker `workspace_policy`（Web/CLI supervisor send 与 Worker 写路径都覆盖，不依赖 TriggerRuntime 是否构造）；`TriggerRuntime` 复用该共享 registry（无该方法的 mock/旧服务回退自建并挂载）；`SelfWriteRegistry.record`/`consume_if_match` 读写前从磁盘刷新以看到其他进程写入，仍保持原子整文件写/单写者假设。
+- fs poll 遇到 created/modified 时先向 `SelfWriteRegistry.consume_if_match(rel, current_fp)` 查询：命中则**不产生待派发事件**，而是构造 `suppressed=True, suppression_reason="self_write"` 的 `TriggerEvent`（顶层 `actor_run_id` 与 evidence 均记录 actor_run_id/tool/path/op/fingerprint/change_seq），由 bus 记为 `suppressed/self_write_suppressed` 证据并更新基线；不派发 Worker、不写 Thread。未命中则产生正常事件，`event_type="fs_change"`，evidence 记录 source_id/op/path/change_seq/sha256/size/mtime_ns/watched_paths。删除按旧指纹产生事件。
+- 已知边界：轮询快照对单次 poll 间「改后还原」不敏感（但多次 poll 间的内容回退会产生新变更事件）；Bash 写文件不经过 Write/Edit 观察者（v1 记录为边界）；`.asterwynd/**` 默认忽略（不触发自身证据/状态写入）。
 ### Decision 5: Filter 规则、Fast/Slow 与 Dedupe/抑制
 
 - `TriggerFilter.resolve(event)`：
@@ -99,7 +99,7 @@
         thread_id: t...
   ```
 - 配置解析严格：`triggers` 非映射/null/字段类型非法、source id 重复/非法/未知 type、保留源 enabled、cron 参数非法、fs paths 非法、rule thread_id 缺失等抛 `ConfigError`；缺省 `triggers` 段 → 默认 disabled 空配置。`TriggerRuntime` 在 `triggers.enabled=false` 时抛 `TriggersDisabledError`（CLI 输出含 `triggers is disabled` 并非零退出）；`SupervisorService` 仍需 `supervisor.enabled=true`。
-- CLI `asterwynd supervisor triggers list`（不构造 LLM，输出 `enabled`、每个源（含未启用/保留源）的 kind/id/implemented/read_only 与规则概览）与 `triggers run-once`（构造服务与 runtime、支持 `--now`（epoch/ISO-8601 UTC）、`--source <id>`、`--wait/--no-wait`、`--timeout`、`--workspace`、`--config`；默认 wait）。无 daemon；文档建议外部调度器（如 shell/systemd timer）周期性调用 `run-once`，或测试/服务内嵌调用 `TriggerRuntime.run_once`。
+- CLI `asterwynd supervisor triggers list`（不构造 LLM，输出 `enabled`、每个源（含未启用/保留源）的 kind/id/implemented/read_only 与规则概览）与 `triggers run-once`（构造服务与 runtime、支持 `--now`（epoch/ISO-8601 UTC）、`--source <id>`、`--wait/--no-wait`、`--timeout`、`--workspace`、`--config`；默认 wait）。`--source` 为未知/未启用/保留源时在构造 LLM 前报错并以非零退出。无 daemon；文档建议外部调度器（如 shell/systemd timer）周期性调用 `run-once`，或测试/服务内嵌调用 `TriggerRuntime.run_once`。
 
 ## Risks / Trade-offs
 

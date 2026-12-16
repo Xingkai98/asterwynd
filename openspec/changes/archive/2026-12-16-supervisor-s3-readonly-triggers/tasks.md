@@ -40,3 +40,10 @@
 - [x] 5.4 用归档目录名生成 grill / grill-adversarial / building 三份 witnessloop 形态 manifest（如实 pending-independent-review）。
 - [x] 5.5 推送分支并汇报 commit/改动/设计取舍/测试结果/遗留风险。
 - [ ] 5.6 (post-merge) PR 合入后为 issue #354 补完成说明 comment 并关闭，确认 master 与归档状态。
+
+## 6. S3 独立审阅 CHANGES_REQUESTED 修复（2026-12-16）
+
+- [x] 6.1 [MEDIUM] fs dedupe 键加入持久化单调变更序号 `seq<N>`（evidence 记录 `change_seq`），保证删除→重建→再删除、内容回退旧值仍是新事件不被 S2 Thread 去重永久吞掉；补 `test_fs_dedupe_keys_unique_across_delete_recreate_and_content_revert`、`test_fs_dedupe_keys_unique_cycles_not_swallowed_by_service`。
+- [x] 6.2 [MEDIUM] self-write 观察者由 `SupervisorService` 构造时挂载到共享 Worker `WorkspacePolicy`（`SelfWriteRegistry.observe` + `self_write_registry()`，独立于 TriggerRuntime 生命周期，TriggerRuntime 复用共享 registry；record/consume 前刷新磁盘），覆盖 Web/CLI supervisor send 与 Worker Write/Edit；补 `test_supervisor_worker_self_write_recorded_without_trigger_runtime`、`tests/web_tests/test_supervisor_s3_web.py::test_web_supervisor_worker_write_suppressed_by_later_fs_poll`。
+- [x] 6.3 [LOW/NIT] self-write suppressed 事件顶层 `actor_run_id` 填 matched actor；fs 扫描 OSError（文件指纹失败/目录 walk 失败/root stat 失败）保留上一轮指纹不误报 deleted/created；cron 补发错过分钟/区间且 pending 桶未 ack 可跨 poll/重启重试，运行时/bus 按 ack/release 提交或重试；example 去除重复 `sources` 键并修正保留源注释；修复 remove observer 单测；CLI 未知 `--source` 非零退出；补对应测试。
+- [x] 6.4 同步正式规格/design/proposal/docs/README/example 与 `workflow-events.jsonl`；重跑 S3 定向、相关回归、全量 pytest、OpenSpec strict validate、benchmark-gate、checker 与 witnessloop（保持 manifest 如实 pending，不伪造独立审阅）。
