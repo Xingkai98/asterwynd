@@ -36,7 +36,7 @@
 
 ## 5. 审阅与收尾
 
-- [x] 5.1 worker 自审修复：记录 `reviews/building-review.md`（逐任务验证与修复项）；独立零记忆审阅尚未完成，`## 闭环出口` 如实保持「待独立审阅」而非 PASS，待主控独立复审通过后绑定真实审阅证据。
+- [x] 5.1 worker 自审修复：记录 `reviews/building-review.md`（逐任务验证与修复项）；Final 独立零记忆审阅（reviewer terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`，与实现 worker 不同）已 PASS，`## 闭环出口` 为 PASS，真实独立审阅证据已绑定三份 manifest。
 - [x] 5.2 同步 `openspec/specs/cost-governance/spec.md` 正式规格并写入 `workflow-events.jsonl` 受保护路径事件。
 - [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s1-cost-gates/`，确认 backlog 不引用已归档 change。
 - [x] 5.4 用归档目录名重建 grill / grill-adversarial / building 三份 witnessloop manifest；同步修复 S0 三份 manifest 在当前 revision 的哈希/绑定漂移。
@@ -61,7 +61,7 @@
 - [x] 7.3 [MEDIUM] Ephemeral/benchmark/test `CostLedger()`（无 `ledger_path`）不再经 `AgentLoop.run` flush 到 `~/.asterwynd/ledger.jsonl`；仅显式 `ledger_path` 或 CLI/Web 默认注入落盘；回归测试隔离 HOME 验证。
 - [x] 7.4 [MEDIUM/LOW] `WorkflowScheduler._launch_run` 将估算+预扣前移到 `create_subagent` 之前并把预扣凭证交 `run_subagent(budget_reservation=...)` 复用；`create_subagent` 后失败经 `_discard_empty_subagent` 回滚孤儿 session/spawn 计数并释放预扣；foreach `state.runs`/`subagent_ids`/`run_ids` 只记真实派发成功的 run，单节点/聚合 llm 不把预派发拒绝计成 run；回归测试覆盖预扣顺序、回滚、部分 foreach 拒绝。
 - [x] 7.5 [NIT] `MemoryReviewService.record_usage` 默认恢复 ledger 记账（自定义/注入 reviewer/judge 的 `on_usage` 落账），内置预算 helper 路径经 `_record_budgeted_usage` 避免重复记账；`AgentLoop` 默认 `SubAgentManager` 继承 `cost_ledger`；`file_lock.py` 尾读跳过无 seq legacy 行，`CostLedger.flush` 写失败重试在锁内重分配 seq；`CostLedger` limit=0 也启动加载且 `total()`/`bill()` 前刷新磁盘；补 `WorkflowStore` 多进程 seq、多 item foreach、Web resume 等测试。
-- [x] 7.6 重跑相关测试、全量 pytest 与仓库检查并如实记录结果；S1 独立审阅证据继续保持 pending 状态，不伪造 PASS（待主控独立复审通过后绑定）。
+- [x] 7.6 重跑相关测试、全量 pytest 与仓库检查并如实记录结果；当时 S1 独立审阅证据保持 pending 状态、不伪造 PASS；Final 独立复审 PASS 后已按真实审阅证据绑定（见第 10 节）。
 
 
 ## 8. 第三轮独立复审 findings 修复（2026-12-16）
@@ -69,10 +69,15 @@
 - [x] 8.1 [MEDIUM] `SubAgentManager.run_subagent(wait=True, timeout_s)` 超时不再释放仍在排队/运行 run 的预算预扣：`_handle_enqueue_failure` 仅在 run 未被队列/活动任务跟踪时回滚释放；仍在运行的 run 保留预扣所有权，由其 loop 首轮复用或终态清理释放；`CostLedger.reservation_active` + `AgentLoop._active_reservation_amount` 确保 loop 不再把已释放/失效凭证当 covered；补超时与 stale 凭证回归测试。
 - [x] 8.2 [NIT] `resume_subagent` 入队异常走同一 `_handle_enqueue_failure` 回滚：非活跃 run 释放预扣、移除悬空 run record 并复位 session 状态；仍在运行/排队的 run 保留预扣；补回归测试。
 - [x] 8.3 [NIT] 修正 `tasks.md` 5.1 的 PASS 表述为与 manifest/报告一致的「待独立审阅（非 PASS）」，不伪造独立审阅。
-- [x] 8.4 重跑相关测试与检查并如实记录结果；manifests 继续保持 pending（主控 final 独立复审 PASS 后再按真实审阅者标识与报告绑定）。
+- [x] 8.4 重跑相关测试与检查并如实记录结果；当时 manifests 保持 pending、不伪造 PASS；Final 独立复审 PASS 后已按真实审阅者标识与报告绑定（见第 10 节）。
 
 
 ## 9. Final 独立复审 finding 修复（2026-12-16）
 
 - [x] 9.1 [MEDIUM] `CostLedger.reservation_active` 增加当前 UTC 日校验（支持显式 `day=`）与 `current_day()`；`AgentLoop._active_reservation_amount` 同步校验凭证日期，跨 UTC 午夜的旧凭证不再被当作 covered；loop preflight 释放失效/跨日旧凭证并按当前日重新预扣或拒绝；补注入时钟跨 UTC 午夜回归测试（当日额度满拒绝 + 当日有额度重新预扣）。
-- [x] 9.2 自查跨日/日期边界：确认 `reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd` 按当前 UTC 日过滤，旧日凭证释放幂等；manager/scheduler/web/llm_budget 预扣入口均按当前 UTC 日创建凭证，跨日旧凭证由 loop preflight 重新预算/拒绝并释放；tasks 5.1 保持如实「待独立审阅（非 PASS）」，manifest 继续 pending。
+- [x] 9.2 自查跨日/日期边界：确认 `reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd` 按当前 UTC 日过滤，旧日凭证释放幂等；manager/scheduler/web/llm_budget 预扣入口均按当前 UTC 日创建凭证，跨日旧凭证由 loop preflight 重新预算/拒绝并释放；该轮 tasks 5.1 与 manifest 保持如实待独立审阅/pending（Final 独立复审 PASS 后已在第 10 节绑定真实证据）。
+
+## 10. Final 独立审阅证据绑定（2026-12-16）
+
+- [x] 10.1 Final 独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`）对 head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）完成 S1 Final 独立复审，结论 **PASS**，可作 S2 基线。
+- [x] 10.2 三份 manifest 绑定真实审阅者：`reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`（与实现 worker/author `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd` 不同），`review_status=PASS`；三份 review 文档如实记录审阅者、审阅对象、范围与结论；`reviews/building-review.md` 的 `## 闭环出口` 改为 PASS；未改动代码逻辑。

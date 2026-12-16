@@ -155,3 +155,10 @@
 
 - **[MEDIUM] 跨 UTC 午夜的 reservation 不能作为当日 covered**：`BudgetReservation` 的 `day` 是预扣所属 UTC 日；`CostLedger.reservation_active(reservation, *, day=None)` 现在要求凭证仍在 `_reservations`、enforced，且其 `day` 等于目标日（默认由注入时钟 `_now_fn` 计算当前 UTC 日），并新增 `current_day()`。`AgentLoop._active_reservation_amount` 同步校验凭证日期；preflight 遇到已释放或跨日失效凭证时释放其旧 hold（幂等）并清零 covered，随后按当前 UTC 日重新估算预扣；当日额度已满则抛 `DailyBudgetExceeded`，不会调用 provider。回归测试注入时钟跨 `23:59Z → 00:01Z`，分别验证「当日 100% 占满时拒绝」与「当日有余额时重新预扣、调用期间持有新日凭证、结束后释放」。
 - **日期边界自查**：`reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd` 均按当前 UTC 日（或显式 `day`）过滤/记账；旧日凭证不占用新日额度且 release 幂等；manager/scheduler/Web/`llm_budget` 的新预扣都按当前 UTC 日创建，跨日旧凭证在 loop preflight 被识别、释放并按新日重新预算或拒绝。独立审阅证据仍保持 pending（非 PASS）。
+
+## Final 独立审阅记录（PASS，2026-12-16）
+
+- **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`），与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。
+- **审阅对象**：head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）。
+- **结论**：**PASS**，可作 S2 基线；跨 UTC 日预扣修复实测正确，前几轮 findings 与 S1 验收复核无回归（定向 157 passed、核心预算/subagent/loop/benchmark 950 passed、Web 75 passed、`openspec validate --all --strict` 29 passed）。
+- **证据绑定**：三份 manifest `reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`、`author_run_id=worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`、`review_status=PASS`；前文出现的 `pending-independent-review` 为 Final 复审前历史状态，已由本次真实独立审阅结论替代。

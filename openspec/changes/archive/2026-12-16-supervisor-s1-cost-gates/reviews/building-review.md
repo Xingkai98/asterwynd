@@ -1,14 +1,17 @@
 # Building Review: supervisor-s1-cost-gates
 
-> **审阅状态：待独立审阅（self-review only）**
-> 本记录由当前 worker（run id: `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）自审产出，**不是**仓库要求的独立零记忆实现后审阅者；独立审阅由主控 zero-memory reviewer 另行执行，通过后由主控绑定真实审阅证据并重建 manifest。下列「审阅发现与修复」是第一轮独立审阅 findings 的 worker 修复记录与自检结果，不冒充独立审阅结论。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`），与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，manifest author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。
+> **审阅对象**：head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）；Final 独立复审结论 **PASS**，可作 S2 基线。
+> 下文 `## Reviewer` 与各轮 worker 自审记录为设计与实现阶段准备历史（非独立审阅结论）；现已由上述真实独立审阅复核通过，并按真实审阅者信息绑定到三份 manifest（`reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，`author_run_id=worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，`review_status=PASS`）。
 
 ## Reviewer
 
-- **身份**：当前 worker 自审（非独立零记忆审阅者；仓库独立审阅规则尚未满足，待主控执行）。
-- **审阅基线**：`b6de3855`（PR #351 原 S1 起点）；本轮修复覆盖 `07cee4e7` 之后工作区/提交的全部代码、测试、文档与 OpenSpec 证据改动。
-- **审阅范围**：独立审阅 findings（3 high / 2 medium / 2 nit）逐项修复验证，以及相关回归测试、OpenSpec strict validate、瘦项目规则 checker、witnessloop check 的真实结果。
-- **执行方式说明**：本轮没有伪造独立审阅；`reviews/*.manifest.json` 中 `reviewer_run_id == author_run_id == worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd` 并标记 `review_status=pending-independent-review`，因此 `witnessloop check` 会按规则报 `reviewer_run_id == author_run_id`（预期红灯，等待主控独立审阅后替换真实证据）。
+- **身份**：Final 独立零记忆审阅者——独立 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`）；与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。下文各轮「worker 自检记录」是修复过程历史，Final 独立审阅结论见「Final 独立审阅（PASS）」节与 `## 闭环出口`。
+- **审阅基线**：base `ac3d4648b3dff6475937e8d7718330cfe36746c3`；审阅对象 head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）。
+- **审阅范围**：S1 验收与历轮 findings（含跨 UTC 日预扣覆盖修复）复核；确认 `CostLedger.reservation_active` 校验凭证/活跃项与目标 UTC 日（默认注入时钟，`current_day()` 同源），`AgentLoop._active_reservation_amount` 同步校验，preflight 释放失效/跨日旧凭证后按当前日重新预扣或抛 `DailyBudgetExceeded` 且不调 provider；日期边界入口自查无遗漏。
+- **复核测试/检查记录**：定向 157 passed、核心预算/subagent/loop/benchmark 950 passed、Web 75 passed、`openspec validate --all --strict` 29 passed，无回归。
+- **执行方式说明**：早期 worker 自审阶段曾如实标注 `review_status=pending-independent-review`（未伪造独立审阅）；本 Final 复审由上述独立零记忆 Orca worker 在 head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a` 上完成并判定 **PASS**，现已将三份 manifest 的 `reviewer_run_id` 绑定为该真实审阅者、`author_run_id` 保持实现 worker，`review_status=PASS`。
 
 ## 审阅 findings 修复逐项验证
 
@@ -62,13 +65,24 @@
 - **日期边界自查**：检查 `reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd`、manager/scheduler/Web/`llm_budget` 入口与 release 归属；确认所有新预扣按当前 UTC 日创建，跨日旧凭证不会被计入新日预扣或覆盖新日调用。
 
 
+## Final 独立审阅（PASS）
+
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`）；与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。
+- **审阅对象**：head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）。
+- **结论**：**PASS**，可作 S2 基线。
+- **审阅范围与复核**：S1 最终验收与历轮 findings 修复复核；跨日修复实测正确（`CostLedger.reservation_active` 校验凭证/活跃项与目标 UTC 日，默认注入时钟，`current_day()` 同源；`AgentLoop._active_reservation_amount` 同步校验；preflight 释放失效/跨日旧凭证后按当前日重新预扣或抛 `DailyBudgetExceeded` 且不调 provider；23:59Z→00:01Z 两条回归测试通过；日期边界入口自查无遗漏）。复核记录：定向 157 passed、核心预算/subagent/loop/benchmark 950 passed、Web 75 passed、`openspec validate --all --strict` 29 passed，无回归。
+- **证据绑定**：manifest `reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`、`author_run_id=worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`、`review_status=PASS`；grill / grill-adversarial / building 三份 manifest 统一绑定本次真实独立审阅。
+
+
 ## 遗留 / 未做项（如实登记）
 
-- 独立零记忆审阅（设计 grill / 对抗 / 实现后 building review）尚未由主控执行；本轮只修正真实性与 code findings，不冒充独立审阅。
+- 独立零记忆审阅已完成：Final 独立复审（reviewer `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`）对 head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a` 判定 **PASS**；设计 grill / 对抗 / 实现后 building review 三份 manifest 已按真实审阅证据绑定（`review_status=PASS`）。
 - 跨进程并发 **reserve** 尚未做跨进程共享预扣账本（当前是每进程内存预扣 + 文件锁/自动 flush 共享已用金额；多进程同一瞬间可能各预扣一次）；如需严格跨进程预扣上限需额外持久化 reservation 协议，留待后续评估。
 - prompt 估算不含输出 token 预测；超出部分仍由实际 usage cache-aware 记账兜底（`reserve_usd_per_call` 可配置缓解）。
 - 日界固定 UTC，不提供时区配置。
 
 ## 闭环出口
 
-待独立审阅（worker 自审已完成本轮 findings 修复；主控 zero-memory reviewer 独立审阅通过后填写 PASS/BLOCKED 并绑定真实审阅证据）
+PASS
+
+Final 独立零记忆审阅（reviewer terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`）对 head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）判定 PASS，可作 S2 基线；三份 manifest 已绑定真实审阅证据（review_status=PASS）。

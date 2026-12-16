@@ -1,7 +1,9 @@
 # Grill Design Review: supervisor-s1-cost-gates
 
-> **审阅状态：待独立审阅（self-review only）**
-> 本记录由当前 worker（run id: `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）自审产出，**不是**仓库要求的独立零记忆审阅者；独立审阅由主控 zero-memory reviewer 另行执行，通过后由主控绑定真实 `reviewer_run_id` 并重建 manifest。`## User Confirmation` 为 worker 依据任务派发要求整理，不代表独立用户/审阅者确认。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`），与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，manifest author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。
+> **审阅对象**：head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）；Final 独立复审结论 **PASS**，可作 S2 基线。
+> 下文 `## Reviewer` 与各轮 worker 自审记录为设计与实现阶段准备历史（非独立审阅结论）；现已由上述真实独立审阅复核通过，并按真实审阅者信息绑定到三份 manifest（`reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，`author_run_id=worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，`review_status=PASS`）。
 
 ## Reviewer
 
@@ -28,3 +30,11 @@
 
 - **Q1**: 用户答复：按 UTC 日界实现并写入规格与测试；时区配置不在 S1 范围，后续若需本地日可另开配置项，当前用 UTC 保证跨机器/测试确定性与 ledger.ts 口径一致；确认时间: 2026-12-16
 - **Q2**: 用户答复：接受 prompt 估算 + reserve_usd_per_call 固定预留额的最小预扣语义；默认 0 保持既有行为，实际成本以 response.usage cache-aware 记账兜底，未预扣输出 token 的残余风险记入 design Risks，不引入输出预测模型；确认时间: 2026-12-16
+
+## Final 独立审阅（PASS）
+
+- **审阅者**: 独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`；与实现 worker `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd` / `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd` 不同）。
+- **审阅对象**: head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）。
+- **审阅范围**: S1 设计、规格与实现证据复核；确认前几轮 findings 修复与 S1 验收无回归，跨 UTC 日预扣修复正确（`reservation_active` 校验凭证/活跃项与目标 UTC 日；`AgentLoop._active_reservation_amount` 同步校验；preflight 释放失效/跨日旧凭证后按当前日重新预扣或抛 `DailyBudgetExceeded` 且不调 provider；23:59Z→00:01Z 回归通过；日期边界入口自查无遗漏）。
+- **复核测试/检查记录**: 定向 157 passed、核心预算/subagent/loop/benchmark 950 passed、Web 75 passed、`openspec validate --all --strict` 29 passed，无回归。
+- **结论**: **PASS**，S1 可作 S2 基线。上述 `Confirmed Decisions` / `Open Questions` / `User Confirmation` 为设计与实现阶段记录，经 Final 独立审阅复核接受。

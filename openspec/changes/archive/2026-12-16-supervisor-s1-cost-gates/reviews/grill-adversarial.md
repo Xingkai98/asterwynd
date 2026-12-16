@@ -1,7 +1,9 @@
 # Grill Adversarial Review: supervisor-s1-cost-gates
 
-> **审阅状态：待独立审阅（self-review only）**
-> 本记录由当前 worker（run id: `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）自审产出，**不是**独立零记忆审阅者；独立对抗审阅由主控 zero-memory reviewer 另行执行并按真实结果绑定 manifest。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`），与实现 worker（session `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，manifest author id `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）不同。
+> **审阅对象**：head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）；Final 独立复审结论 **PASS**，可作 S2 基线。
+> 下文 `## Reviewer` 与各轮 worker 自审记录为设计与实现阶段准备历史（非独立审阅结论）；现已由上述真实独立审阅复核通过，并按真实审阅者信息绑定到三份 manifest（`reviewer_run_id=structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，`author_run_id=worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`，`review_status=PASS`）。
 
 ## Reviewer
 
@@ -22,3 +24,11 @@
 ## 结论
 
 本批 medium+ 全部修复并补回归测试；无 deferred。设计与实现一致，允许进入 building review。
+
+## Final 独立审阅（PASS）
+
+- **审阅者**: 独立零记忆 Orca worker（terminal `structworker_9b20c0ee-4131-483c-b246-f340fa7057dd`，dispatch `ctx_326d6215e8cd`，task `task_9f62b864b6e7`；与实现 worker `orca_session_id:6cfb5447-ee84-4bda-bbe9-d5671cec08fd` / `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd` 不同）。
+- **审阅对象**: head `7ceaa11b0d88f9959c412c1b521e8f34748b0b3a`（含 `2c9bb4b5eab58b6cec2e5887f5ec5b8b7b7c9ef7` pending manifest）。
+- **审阅范围**: 复核 S1 设计对抗验证记录与历轮 findings 修复；确认设计约束（日预算预扣/释放、失败隔离、workflow 收敛、跨 UTC 日边界）在最终实现中成立且无回归。
+- **复核测试/检查记录**: 定向 157 passed、核心预算/subagent/loop/benchmark 950 passed、Web 75 passed、`openspec validate --all --strict` 29 passed。
+- **结论**: **PASS**，S1 可作 S2 基线。上文 `## 第 1 批（设计级）` 与 `## 结论` 为设计阶段的 worker 对抗自审历史，现由 Final 独立审阅复核接受。
