@@ -5,10 +5,10 @@
   "reviewer_run_id": "grill-adversarial-reviewer-2026-12-15-supervisor-s0-seams-7ceaa11b0d88",
   "author_run_id": "grill-adversarial-author-2026-12-15-supervisor-s0-seams-7ceaa11b0d88",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "7ceaa11b0d88f9959c412c1b521e8f34748b0b3a",
+  "head_sha": "e042a56c968b10246b6101659b0cf345dd282cf5",
   "tasks_hash": "9c2d3656925879eb24799d917b9bb5d5d732f0c3fa2c92b44df855b8cf48d4a2",
   "spec_hash": "9359a262739dc8b2ff4095c4eae0f5c9d50ed4242a01b98452bc0637c5d99a47",
-  "diff_hash": "c8443026054c2c904cc2c0286b5263456f8392189a2bd92d2b60435aec3a086d",
+  "diff_hash": "b08e2988a575b65418bff68bda157a2b7b2ac39ca2229b8117216565622368e9",
   "report_hash": "e01059c2720ae84fb3229fd5d3448a4eaeacd554a5c5bad55800d71b5ff164b7",
   "report_path": "reviews/grill-adversarial.md"
 }

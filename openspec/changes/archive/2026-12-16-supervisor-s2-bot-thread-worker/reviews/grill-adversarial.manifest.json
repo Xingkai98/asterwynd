@@ -1,0 +1,16 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-16-supervisor-s2-bot-thread-worker",
+  "stage": "grill-adversarial",
+  "reviewer_run_id": "pending-independent-review",
+  "author_run_id": "worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "e042a56c968b10246b6101659b0cf345dd282cf5",
+  "tasks_hash": "4de6632f1f188eeedb6cc20ae98534595e52f2d201572357d0afe80c0ad87695",
+  "spec_hash": "a2acc368762c4b878f38a2d6f70785daaaeb360e924986ad3f02973fa3ebb4b7",
+  "diff_hash": "b08e2988a575b65418bff68bda157a2b7b2ac39ca2229b8117216565622368e9",
+  "report_hash": "db4712ad9a633ffbc91f6816eb525c6cf741b754929a9bb82397ea2daccd43e3",
+  "report_path": "reviews/grill-adversarial.md",
+  "review_status": "pending-independent-review",
+  "review_note": "worker self-review only; independent zero-memory review by coordinator is pending and must replace reviewer_run_id/review_status/review_note with real independent reviewer evidence"
+}
