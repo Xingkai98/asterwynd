@@ -41,7 +41,7 @@
 
 ### Decision 3: Thread 元数据 + RoomLog 复用 + 四真相源边界
 
-Thread 元数据 `agent/supervisor/models.Thread` 仅含：`id/bot_id/goal/gate/budget.used(display_cache)/dedupe_key(+dedupe_keys)/subscriber_mode/worker{subagent_id,run_id,run_ids,result_refs,trace_refs}/seen/status/created_at/updated_at`（模型 <200 行）。`ThreadManager` 复用 `RoomLog` 原类：`ThreadRoomStoreAdapter` 把 `Thread` 元数据暴露为 `get_room/save_room`（`seen` 游标写回 Thread metadata），把日志读写映射到 `<workspace>/.asterwynd/supervisor/threads/<thread_id>.jsonl`（`RoomEntry` JSONL 形状，经 `append_jsonl_with_seq` 文件锁分配 seq）。`RoomLog` 自带的首见 12 / 增量 24 / 往轮 8 有界切片与 `render_lines` 直接复用。Thread 日志条目 `text` 统一走 `bounded_thread_text`（`THREAD_LOG_TEXT_LIMIT = 240` 字符，超出截断加 `…`），用户输入只以有界摘要写入 Thread 日志，完整任务正文保留在 Worker/AgentLoop transcript，避免「Thread 只存摘要/ref」口径漂移与无界粘贴。`queued` 语义：Worker 忙时新消息写入 Thread 日志 + Worker inbox，并返回 `queued=true`（与群聊 RoundResult 的 queued 语义同构）；不另造线程轮次状态机。
+Thread 元数据 `agent/supervisor/models.Thread` 仅含：`id/bot_id/goal/gate/budget.used(display_cache)/dedupe_key(+dedupe_keys)/subscriber_mode/worker{subagent_id,run_id,run_ids,result_refs,trace_refs}/seen/status/created_at/updated_at`（模型 <200 行）。`ThreadManager` 复用 `RoomLog` 原类：`ThreadRoomStoreAdapter` 把 `Thread` 元数据暴露为 `get_room/save_room`（`seen` 游标写回 Thread metadata），把日志读写映射到 `<workspace>/.asterwynd/supervisor/threads/<thread_id>.jsonl`（`RoomEntry` JSONL 形状，经 `append_jsonl_with_seq` 文件锁分配 seq）。`RoomLog` 自带的首见 12 / 增量 24 / 往轮 8 有界切片与 `render_lines` 直接复用。Thread 日志条目 `text` 统一走 `bounded_thread_text`（固定常量 `THREAD_LOG_TEXT_LIMIT = 240` 字符，超出截断加 `…`；该常量与 `supervisor.summary_chars` 无关，后者只约束 Worker 终态结果摘要、默认 100），用户输入只以有界摘要写入 Thread 日志，完整任务正文保留在 Worker/AgentLoop transcript，避免「Thread 只存摘要/ref」口径漂移与无界粘贴。`queued` 语义：Worker 忙时新消息写入 Thread 日志 + Worker inbox，并返回 `queued=true`（与群聊 RoundResult 的 queued 语义同构）；不另造线程轮次状态机。
 
 四真相源边界（写入文档与规格）：
 
@@ -67,7 +67,7 @@ Thread 不复制 messages、金额、节点事件；`budget.used` 仅展示缓�
 - `SupervisorRouter(service, request)` 每次 Slow Path `route()` 新建 `RouterContext`、`ToolRegistry` 与 `AgentLoop`；不写任何 `router_state.json`，Thread log 是重建依据。
 - `AgentLoop` 新增 `runtime_tool_defaults: bool = True`；Router 传 False，避免 `TodoWrite`/子 agent 工具/Question 工具自动注册；再加自定义 `PermissionProfile`（READ_ONLY_CAPABILITIES，auto/approval MEDIUM，deny Bash/Edit/Write）与 ModePolicy(READ_ONLY)。
 - 9 工具固定为 `ROUTER_TOOL_NAMES` 元组：`ListThreads/ReadThread/DispatchWorker/SteerWorker/CancelRun/AskUser/UpdateThread/GetWorkflow/ReadArtifact`；`build_router_tools` 断言顺序与名字精确匹配，`GetWorkflow` 复用既有实现但权限改为 AGENT_STATE，`ReadArtifact` 复用 `ArtifactResolver` 分页读。
-- 归属鉴权：所有带目标的 Router 工具按 per-request `RouterContext.bot_id` 鉴权——`ListThreads` 拒绝非当前 `bot_id`（`forbidden_bot`）；`ReadThread`/`UpdateThread`/`DispatchWorker`/`SteerWorker`/`CancelRun` 通过 `service.get_owned_thread` 或服务层 bot_id 检查拒绝跨 Bot Thread/Worker（`thread_not_owned`，不读日志、不改元数据、不取消运行）；`ReadArtifact` 对 `artifact://agent/...` 按 Bot 专属 scope 或 worker run 归属校验（`artifact_not_owned`）；`GetWorkflow` 根据调度器节点 subagent 所属 Thread 推断 workflow 归属，发现他 Bot 归属时返回 `workflow_not_owned`；`AskUser` 无状态。
+- 归属鉴权：所有带目标的 Router 工具按 per-request `RouterContext.bot_id` 鉴权——`ListThreads` 拒绝非当前 `bot_id`（`forbidden_bot`）；`ReadThread`/`UpdateThread`/`DispatchWorker` 通过 `service.get_owned_thread` 拒绝跨 Bot Thread（`thread_not_owned`，不读日志、不改元数据、不派发）；`SteerWorker`/`CancelRun` 使用 `resolve_owned_worker_target`：传入的 `thread_id` 与 `subagent_id` **分别独立**按当前 Bot 校验，且必须解析到同一 Thread（自有 thread + 他 Bot subagent -> `thread_not_owned`；同 Bot 但跨 Thread -> `thread_subagent_mismatch`），杜绝「自有 thread_id + 他 Bot subagent_id」绕过；`ReadArtifact` 对 agent ref 允许当前 Bot 的 Bot session scope（`bot-<id>`）或自有 Worker run scope（`run_id`，即 Worker tool-spill refs），其余拒绝（`artifact_not_owned`）；`GetWorkflow` 与 workflow artifact 归属按调度器节点 subagent 所属 Thread 推断，**归属无法判定（调度器未注册/重启后/无 owner 证据）时 fail-closed** 返回 `workflow_ownership_unavailable`（artifact 上为 `forbidden=true, error=artifact_not_owned, reason=workflow_ownership_unavailable`），其他 Bot 归属返回 `workflow_not_owned`；`AskUser` 无状态。
 - 模型：`supervisor.router_model` 非空时 `clone_llm_for_model` 浅拷贝基础 LLM 改 `model`（失败回落并 warning）；空则复用基础 LLM。`router_max_iterations` 默认 8。
 - Worker 派发时 `SupervisorService._dispatch_to_thread` 在 `create_subagent`/`run_subagent` 周围临时 `set_mode_ceiling(None)` 并 reset，避免 Router loop 的 READ_ONLY mode ceiling 被 Worker 任务上下文继承；之后 Worker 按 manager 配置的默认 mode（默认 build）运行。
 
@@ -102,6 +102,7 @@ Thread 不复制 messages、金额、节点事件；`budget.used` 仅展示缓�
 - **Worker 派发临时清 mode ceiling**：Router read_only 上下文内必须允许 Worker 按项目 build 模式工作；风险是如果未来 Router 运行在更窄权限父上下文（如只读网关），这里会扩大到 manager parent_mode。当前 SupervisorService 固定 manager parent_mode = config.agent.default_mode（默认 build），与项目既有 CLI/Web 默认一致；若后续需要更严格权限应显式传 mode。
 - **Thread 日志并发 append**：`append_jsonl_with_seq` 用独占文件锁+尾读 seq 防重复；但 Thread metadata JSON 的读-改-写（worker refs/budget/seen）仍为单进程内顺序写（listener 同步），多进程并发更新存在 last-write-wins 窗口——本阶段单进程 Supervisor 足够，后续如需多进程应加元数据文件锁。
 - **Router 自由文本质量**：Slow Path 依赖 LLM 选择 DispatchWorker；Demo 测试用脚本 LLM 确定性验证；真实模型若只回复不调工具，结果会停在 `router_completed`（无 Thread/Worker），后续可在 prompt/工具描述层面继续调优（不在本 change 测试范围）。
+- **工作流归属 fail-closed 的代价**：进程重启后内存调度器注册表丢失，即使本 Bot 访问自己先前生成的 workflow artifact 也会被拒绝（`workflow_ownership_unavailable`），直到 workflow 被重新注册/重建归属证据；这是为避免跨 Bot 泄漏而选择的显式安全侧降级，属本阶段非目标（未做持久化 workflow→bot 归属索引）。
 - **Trace 归一化只覆盖 Worker 路径**：通用子 agent run.trace 仍保持既有形态；只有 Supervisor listener 落盘的 Worker trace 补齐 `user_message`/`completion` 并原子写文件，避免改变既有 subagent/budget 测试期望。
 
 ## Testing Strategy
@@ -109,11 +110,11 @@ Thread 不复制 messages、金额、节点事件；`budget.used` 仅展示缓�
 - 新增 `tests/supervisor/`：
   - `test_s2_message_and_inbox.py`：`Message.source` 默认/roundtrip/SessionStore 与 resume 往返；iteration 顶部注入与 tool_call 配对；Worker busy `end_turn` 终态 inbox 提升后续 run；queue_full；默认禁 inbox 保持 raise。
   - `test_s2_thread_roomlog.py`：Thread 元数据持久化；RoomLog 日志 schema/seq/游标/三层有界注入；≤100 摘要与 refs-only metadata；dedupe 持久；非法元数据拒绝。
-  - `test_s2_router.py`：9 工具精确白名单/无 Bash/Edit/Write；每请求新 loop、无 router_state.json；router_model clone；工具行为（List/Read/Update/AskUser/ReadArtifact/GetWorkflow）；跨 Bot 归属鉴权拒绝（List/Read/Update/Dispatch/Steer/Cancel/Artifact/Workflow）。
+  - `test_s2_router.py`：9 工具精确白名单/无 Bash/Edit/Write；每请求新 loop、无 router_state.json；router_model clone；工具行为（List/Read/Update/AskUser/ReadArtifact/GetWorkflow）；跨 Bot 归属鉴权拒绝（List/Read/Update/Dispatch/Steer/Cancel/Artifact/Workflow）；自有 thread + 他 Bot subagent / 跨 thread 绑定混合越权拒绝；workflow 归属未注册/重启 fail-closed；自有 Worker spill ref 与 Bot session ref 可读。
   - `test_s2_bot.py`：disabled 回退；Bot 身份重启保留；Bot 级 SessionStore 独立于项目会话并 resume；home 记忆经 SaveMemory 保存、重启后经 ContextBuilder 注入 `## Bot Memory`；Bot 间记忆隔离；Bot context 注入有界 Thread 摘要；并发 `bot_chat` 串行化与快照完整。
   - `test_s2_config.py`：supervisor 默认值与解析/非法值拒绝。
   - `test_s2_cli.py`：CLI create-bot/bots/threads 与 disabled 错误。
-  - `test_s2_routing_nit.py`：Thread 日志 240 字有界摘要（Worker 仍收全文）、未知/缺目标 explicit_action 拒绝、cancel 写日志+dedupe、`/thread <id>`/`@thread:<id>` 无正文拒绝。
+  - `test_s2_routing_nit.py`：Thread 日志 240 字固定有界摘要（Worker 仍收全文）、`summary_chars` 仅约束 Worker 结果摘要、未知/缺目标 explicit_action 拒绝、cancel 写日志+dedupe、`/thread <id>`/`@thread:<id>` 无正文拒绝。
   - `test_s2_e2e.py`：完整 Demo（Slow Path Router → Thread → Worker 读文件+summary → ≤100 摘要+trace+result_ref+ledger）；Fast Path 第二/第三条不调 Router；并发忙时 inbox drain；dedupe/actor 抑制/重启持久化；取消/超时/失败；S1 日预算拒绝；SteerWorker；许可证 5/20/3。
 - 新增 `tests/web_tests/test_supervisor_s2_web.py`：默认 403 disabled；Bot CRUD/chat/messages 路由/wait/Thread 查询/Fast Path 不增 Router 调用；子进程断言 Web 懒导入。
 - 回归：`tests/agent/test_message.py`、`test_session.py`、`test_loop.py`、`tests/agent/subagent`、`tests/agent/team`、`tests/agent/test_config.py`、相关 web tests + 全量 `uv run pytest -q`；`openspec validate --all --strict`；瘦 checker 与 witnessloop check（独立审阅 pending 时如实记录红因）。

@@ -47,6 +47,13 @@
 - [x] 6.5 同步 `openspec/specs/supervisor/spec.md`、design/proposal/architecture 与 `workflow-events.jsonl` 受保护路径事件；按最终 head 重建三份 S2 manifest，保持如实 `pending-independent-review`（不伪造独立审阅）。
 - [x] 6.6 重跑新增/核心/Web/S1 回归、全量 pytest、OpenSpec strict validate、瘦 checker（pending exit 预期红因）与 witnessloop check 并如实记录。
 
+## 7. S2 final 独立复审 CHANGES_REQUESTED 修复（2026-12-16）
+
+- [x] 7.1 [MEDIUM] `SupervisorService.resolve_owned_worker_target`：`thread_id` 与 `subagent_id` 独立按当前 Bot 校验且必须绑定同一 Thread（`thread_not_owned` / `thread_subagent_mismatch`）；`steer_worker`/`cancel_run` 启用；补自有 thread + 他 Bot subagent 与跨 thread 绑定拒绝测试（`test_s2_router.py::test_steer_cancel_reject_cross_bot_subagent_even_with_own_thread`）。
+- [x] 7.2 [MEDIUM] `workflow_access_error` 归属无法判定（调度器未注册/重启/无 owner 证据）改为 fail-closed（`workflow_ownership_unavailable`，artifact 返回 `artifact_not_owned` + `forbidden=true` + reason），并允许/拒绝规则补测试（`test_s2_router.py::test_workflow_artifact_access_fails_closed_when_scheduler_unregistered`）。
+- [x] 7.3 [NIT] `artifact_owned_by_bot` 允许自有 Worker run scope（`artifact://agent/<run_id>/...` 即 tool-spill ref）与自有 Bot session scope，其他 Bot 拒绝（`test_s2_router.py::test_own_worker_spill_artifact_allowed_and_other_bot_denied`）；澄清并测试固定常量 `THREAD_LOG_TEXT_LIMIT=240` 与 `supervisor.summary_chars`（仅 Worker 结果摘要）的界限（`test_s2_routing_nit.py::test_summary_chars_only_caps_worker_result_not_fixed_thread_log_limit`，config/example/spec/design/architecture 说明）。
+- [x] 7.4 同步正式规格/design/proposal/architecture/workflow-events；按最终内容 head 重建三份 manifest 并保持如实 `pending-independent-review`；重跑定向/核心/全量与仓库检查并如实记录。
+
 ## 5. 审阅与收尾
 
 - [x] 5.1 worker 自审修复并记录 `reviews/building-review.md`（逐任务验证与自审）；独立零记忆审阅由主控执行，先如实标注 self-review / pending-independent-review，不伪造独立审阅结论。

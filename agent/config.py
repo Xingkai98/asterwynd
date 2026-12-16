@@ -397,8 +397,10 @@ class SupervisorConfig:
     before. ``router_model`` binds the Slow-Path Router to a lightweight model
     (empty = reuse the base model); ``router_max_iterations`` bounds one-shot
     Router loop turns; ``summary_chars`` caps the <=100-char Worker result
-    summary written back to Thread; ``max_inbox_items`` bounds a busy Worker's
-    inbox (default 20, aligned with ``subagents.max_queued_runs``).
+    summary written back to Thread (it does NOT change the fixed
+    ``THREAD_LOG_TEXT_LIMIT=240`` bound for Thread log user/system excerpts);
+    ``max_inbox_items`` bounds a busy Worker's inbox (default 20, aligned with
+    ``subagents.max_queued_runs``).
     """
     enabled: bool = False
     router_model: str = ""

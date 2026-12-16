@@ -12,11 +12,11 @@
 | 1.1–1.5 规格与设计 | `proposal.md`（Change Type/Why/What Changes/Capabilities/RIR full/Impact Analysis/Non-Goals）、`design.md`（D1–D9/四真相源边界/Risks/Testing）、`specs/{supervisor,agent-runtime,configuration,subagents,cli,web-ui}/spec.md`；`reviews/grill-design.md` 7 条 Confirmed Decisions + 无未决 Open Question；`reviews/grill-adversarial.md` 8 条自审对抗项。 |
 | 2.1 Message.source 与 inbox | `tests/supervisor/test_s2_message_and_inbox.py`（7 passed）：默认 user、非默认 source roundtrip、SessionStore 与 AgentLoop resume 往返保留 user/inbox/trigger/watchdog、旧缺省回退 user；iteration 顶部注入与 assistant tool_call/tool 相邻配对；Worker busy `end_turn` 终态 inbox 确定性提升后续 run（`Message(source="inbox")`）；inbox 满 `queue_full`；默认关闭仍 raise。 |
 | 2.2 Thread + RoomLog | `tests/supervisor/test_s2_thread_roomlog.py`（6 passed）：metadata 跨重开持久（goal/gate/budget.used/dedupe_key/subscriber_mode/worker refs/seen/status）、RoomEntry JSONL 形状+seq 连续、per-member 游标与非干扰、RoomLog 三层有界注入/earlier/current、≤100 摘要+trace 链接+refs-only metadata、dedupe 持久、非法值拒绝。 |
-| 2.3 Router 白名单 | `tests/supervisor/test_s2_router.py`（5 passed）：9 工具名精确集合、无 Bash/Edit/Write、每次构建不同 loop、无 `router_state.json`、`router_model` clone 不改 base、List/Read/Update/AskUser/ReadArtifact/GetWorkflow 行为；跨 Bot 越权（List/Read/Update/Dispatch/Steer/Cancel/Artifact/Workflow）明确拒绝且目标不被读/改/取消。 |
+| 2.3 Router 白名单 | `tests/supervisor/test_s2_router.py`（8 passed）：9 工具名精确集合、无 Bash/Edit/Write、每次构建不同 loop、无 `router_state.json`、`router_model` clone 不改 base、List/Read/Update/AskUser/ReadArtifact/GetWorkflow 行为；跨 Bot 越权（List/Read/Update/Dispatch/Steer/Cancel/Artifact/Workflow）明确拒绝且目标不被读/改/取消；thread_id 与 subagent_id 混合越权/绑定不一致拒绝；workflow 未注册/重启 fail-closed；自有 Worker spill/Bot session ref 允许。 |
 | 2.4 Bot 身份/会话/记忆 | `tests/supervisor/test_s2_bot.py`（7 passed）：disabled 回退；Bot 身份跨重启；Bot 级 SessionStore `bot-<id>`/`kind=bot_chat` 独立于项目会话并 resume；SaveMemory 经工具写入 Bot home 记忆、重启后 ContextBuilder 注入 `## Bot Identity` + `## Bot Memory`；Bot 间隔离；Bot context 注入有界 Thread 摘要；并发 `bot_chat` 由 per-Bot 锁串行化且快照完整。 |
 | 2.5 配置与 CLI | `tests/supervisor/test_s2_config.py`（8 passed）默认值/解析/非法拒绝；`tests/supervisor/test_s2_cli.py`（2 passed）create-bot/bots/threads JSON 与 disabled 报错。 |
 | 2.6 E2E | `tests/supervisor/test_s2_e2e.py`（9 passed）：Slow Path Demo（修 test_x→Thread→1 Worker Read 工具→≤100 摘要+trace 链（run_started/user_message/tool_call/tool_result/completion）+result_ref 全文+ledger 记账）；Fast Path 第二/三条不增 Router 调用；并发 busy `end_turn` inbox 提升后续 run + Thread 双结果/trace + inbox 清空；dedupe/actor 抑制/重启持久化；取消/超时/失败；S1 日预算拒绝（Router 与 Worker 路径均不调 provider）；SteerWorker（`end_turn` 终态提升）；5/20/3 许可证。
-| 2.8 NIT 回归 | `tests/supervisor/test_s2_routing_nit.py`（5 passed）：Thread 日志 240 字有界摘要且 Worker 接收全文；未知/缺目标 explicit_action 拒绝不派发；cancel 写有界日志+dedupe 且重复 cancel 命中 duplicate；`/thread <id>`/`@thread:<id>` 无正文 `empty_message` 不泄漏命令前缀。 |
+| 2.8 NIT 回归 | `tests/supervisor/test_s2_routing_nit.py`（6 passed）：Thread 日志 240 字固定有界摘要且 Worker 接收全文；`summary_chars` 仅约束 Worker 结果摘要、不改变 Thread 固定 240 限制；未知/缺目标 explicit_action 拒绝不派发；cancel 写有界日志+dedupe 且重复 cancel 命中 duplicate；`/thread <id>`/`@thread:<id>` 无正文 `empty_message` 不泄漏命令前缀。 |
 | 2.7 Web API | `tests/web_tests/test_supervisor_s2_web.py`（3 passed）：默认 403；Bot CRUD/chat/messages wait/Thread 查询/Fast Path；子进程懒导入 `web.server` 不加载 `agent.supervisor.service`。 |
 | 3.1–3.9 实现与文档 | `agent/message.py`、`agent/session.py`、`agent/loop.py`、`agent/subagent/manager.py`、`agent/config.py`、`agent/supervisor/*`、`agent/main.py`、`web/server.py`、`asterwynd.example.yaml`、`docs/architecture.md`、`README.md`/`README_EN.md`、`openspec/project.md`、`openspec/specs/`（同步）。 |
 | 4.1–4.7 验证 | 见下「验证结果（实际执行）」；OpenSpec strict validate 31/31 通过；benchmark smoke PASS；全量 pytest 结果见下表/记录。 |
@@ -61,6 +61,24 @@
 - Web 回归：`uv run pytest -q tests/web_tests/test_session.py tests/web_tests/test_server.py tests/web_tests/test_followup_queue.py tests/web_tests/test_supervisor_s0_seams.py tests/web_tests/test_supervisor_s1_cost_gate.py` → **141 passed**。
 - S1 回归：`uv run pytest -q tests/agent/test_supervisor_s1_cost_gate.py tests/agent/test_supervisor_s1_loop_external_budget.py tests/benchmark/test_supervisor_s1_cost_compat.py` → **39 passed**。
 - 全量 pytest：`uv run pytest -q` → **4699 passed, 10 skipped, 4 failed**（509.05s）。4 个失败：3 条为既有环境问题（`tests/agent/memory/test_persistent.py::TestFindScopeRoot::{test_returns_none_for_non_git_dir,test_malformed_git_file_falls_back_to_scan}` 因本机 `/tmp/.git`；`tests/agent/test_background.py::test_task_output_truncated` 因 `python3` 输出时序），另 1 条 `tests/web_tests/test_reconnect_pending_interaction_browser.py::test_approval_submit_when_ws_down_shows_feedback` 为浏览器 `wait_for_selector` 30s 超时；该用例单独重跑 **1 passed**（11.43s），属偶发环境抖动，与本次改动无关（未触及 reconnect/session 代码路径）。
+
+## S2 final 独立复审 CHANGES_REQUESTED findings 修复（worker 自审记录，仍待主控 final 独立复审）
+
+> 以下为第二轮独立复审 3 项 findings 的 worker 修复与自检记录，**不是**独立审阅结论；`## 闭环出口` 继续保持「待独立审阅（非 PASS）」，三份 manifest 保持 `pending-independent-review`。
+
+| Finding | 结论 | 修复证据 |
+|---------|------|----------|
+| **[MEDIUM] SteerWorker/CancelRun 同时传自有 thread_id + 他 Bot subagent_id 可跨 Bot 注入/取消** | 已修复 | 新增 `SupervisorService.resolve_owned_worker_target`：`thread_id` 与 `subagent_id` 分别独立按当前 Bot 校验且必须解析到同一 Thread；自有 `thread_id` + 他 Bot `subagent_id` 返回 `thread_not_owned`，同 Bot 跨 Thread 返回 `thread_subagent_mismatch`，不写 inbox/不取消；`steer_worker`/`cancel_run` 统一接入。回归：`tests/supervisor/test_s2_router.py::test_steer_cancel_reject_cross_bot_subagent_even_with_own_thread`（含真实 gated 活跃 Worker B、他人 thread+subagent、subagent-only、同 Bot 跨 thread、合法自有调用）。 |
+| **[MEDIUM] `workflow_access_error` 调度器未注册/重启后 fail-open** | 已修复 | 归属无法判定（scheduler 未注册/重启后 `_workflows` 丢失/节点无任何 owner 证据）改为 fail-closed：`GetWorkflow` 返回 `workflow_ownership_unavailable`；`ReadArtifact` workflow ref 返回 `forbidden=true, error=artifact_not_owned, reason=workflow_ownership_unavailable` 且 `content=""`；有 owner 证据且属当前 Bot 放行、他 Bot 返回 `workflow_not_owned`。回归：`test_s2_router.py::test_workflow_artifact_access_fails_closed_when_scheduler_unregistered`（未注册 + 注册后跨 Bot/自有 + 新 service 重启后 fail-closed）。 |
+| **[NIT] 自有 Worker tool-spill ref 误拒；240 字摘要配置缺口** | 已修复 | `artifact_owned_by_bot` 允许当前 Bot 的 `bot-<id>` scope 与自有 Worker run scope（`artifact://agent/<run_id>/<key>`，即子 agent tool-spill ref），其他 Bot 拒绝；固定常量 `THREAD_LOG_TEXT_LIMIT=240` 与可配置 `supervisor.summary_chars`（仅 Worker 结果摘要，默认 100）在 config docstring/example/spec/design/architecture 明确区分，并补接线回归。回归：`test_s2_router.py::test_own_worker_spill_artifact_allowed_and_other_bot_denied`、`test_s2_routing_nit.py::test_summary_chars_only_caps_worker_result_not_fixed_thread_log_limit`。 |
+
+### 本轮验证（final 复审修复后重跑）
+
+- 新增定向：`uv run pytest -q tests/supervisor tests/web_tests/test_supervisor_s2_web.py tests/web_tests/test_encoding_hygiene.py` → **58 passed**（其中 supervisor+web 56 passed）。
+- 核心回归：`uv run pytest -q tests/agent/subagent tests/agent/test_loop.py tests/agent/test_message.py tests/agent/test_session.py tests/agent/test_config.py tests/agent/team` → **1237 passed**。
+- Web 回归：`uv run pytest -q tests/web_tests/test_session.py tests/web_tests/test_server.py tests/web_tests/test_followup_queue.py tests/web_tests/test_supervisor_s0_seams.py tests/web_tests/test_supervisor_s1_cost_gate.py` → **141 passed**。
+- S1 回归：`uv run pytest -q tests/agent/test_supervisor_s1_cost_gate.py tests/agent/test_supervisor_s1_loop_external_budget.py tests/benchmark/test_supervisor_s1_cost_compat.py` → **39 passed**。
+- 全量 pytest：`uv run pytest -q` → **4704 passed, 10 skipped, 3 failed**（401.97s）。3 个失败均为既有环境问题、与本次改动无关：`tests/agent/memory/test_persistent.py::TestFindScopeRoot::{test_returns_none_for_non_git_dir,test_malformed_git_file_falls_back_to_scan}`（本机 `/tmp/.git` 存在）与 `tests/agent/test_background.py::test_task_output_truncated`（`python3` 子进程输出时序）。
 
 ## 遗留 / 未做项（如实登记）
 

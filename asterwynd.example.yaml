@@ -145,6 +145,8 @@ supervisor:
   router_model: ""
   router_max_iterations: 8
   # Worker 结果回写 Thread 的摘要上限（字/字符）；结果详情走 result_ref，trace 落盘。
+  # 注意：Thread 日志中用户/系统条目摘要有固定常量上限 THREAD_LOG_TEXT_LIMIT=240，
+  # 不随本项变化（本项只影响 Worker 终态结果摘要）。
   summary_chars: 100
   # 忙 Worker 的 inbox 上限（超限返回 queue_full），默认与 subagents.max_queued_runs 对齐。
   max_inbox_items: 20

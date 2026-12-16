@@ -156,3 +156,41 @@ async def test_thread_rule_without_body_is_rejected_without_command_leak(tmp_pat
         assert result["thread_id"] == thread.id
     assert llm.call_count == 0
     assert service.threads.entries(thread.id) == []
+
+
+@pytest.mark.asyncio
+async def test_summary_chars_only_caps_worker_result_not_fixed_thread_log_limit(tmp_path):
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="W" * 200,
+                stop_reason="end_turn",
+                usage=Usage(3, 2),
+            )
+        ],
+        model="worker",
+    )
+    service = SupervisorService(
+        workspace_root=tmp_path,
+        llm=llm,
+        config=AsterwyndConfig(
+            supervisor=SupervisorConfig(enabled=True, summary_chars=20)
+        ),
+        cost_ledger=CostLedger(),
+        router_llm=ScriptedLLM(model="router"),
+        worker_llm=llm,
+    )
+    bot = service.create_bot(name="main")
+    thread = service.threads.create_thread(bot.id, goal="limits")
+    long_text = "U" * 1000
+    await service.send_message(bot.id, long_text, thread_id=thread.id)
+    await service.wait_for_thread(thread.id, timeout_s=5)
+    entries = service.threads.entries(thread.id)
+    # Thread log text limit is the fixed THREAD_LOG_TEXT_LIMIT (240), not summary_chars.
+    assert len(entries[0].text) == THREAD_LOG_TEXT_LIMIT
+    assert THREAD_LOG_TEXT_LIMIT != 20
+    worker_entries = [e for e in entries if e.speaker and e.speaker.startswith("worker:")]
+    assert len(worker_entries) == 1
+    summary_part = worker_entries[0].text.split("] ", 1)[1].split(" | trace:", 1)[0]
+    assert len(summary_part) <= 20
+    assert summary_part.startswith("W")

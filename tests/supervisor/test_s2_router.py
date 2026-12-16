@@ -250,3 +250,226 @@ async def test_router_tools_enforce_bot_ownership(tmp_path):
     )
     assert b_artifact["content"] == "secret B result"
     assert not b_artifact.get("forbidden")
+
+
+class _GatedWorkerLLM:
+    def __init__(self):
+        import asyncio
+
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def chat(self, messages, tools=None, model="gpt-4"):
+        self.started.set()
+        await self.gate.wait()
+        return LLMResponse(content="done", stop_reason="end_turn")
+
+
+def _bind_worker(service, thread, subagent_id: str, run_id: str = "run-x") -> None:
+    thread.worker["subagent_id"] = subagent_id
+    thread.worker["run_id"] = run_id
+    thread.worker["run_ids"] = [run_id]
+    service.threads.save_thread(thread)
+
+
+@pytest.mark.asyncio
+async def test_steer_cancel_reject_cross_bot_subagent_even_with_own_thread(tmp_path):
+    """Regression (S2 final review MEDIUM): subagent ownership checked independently."""
+    import asyncio
+    from agent.supervisor.tools import build_router_tools
+
+    worker_llm = _GatedWorkerLLM()
+    service = _service(
+        tmp_path,
+        router_llm=ScriptedLLM(model="r"),
+        worker_llm=worker_llm,
+    )
+    bot_a = service.create_bot(name="A")
+    bot_b = service.create_bot(name="B")
+    thread_a = service.threads.create_thread(bot_a.id, goal="a")
+    thread_a2 = service.threads.create_thread(bot_a.id, goal="a2")
+    thread_b = service.threads.create_thread(bot_b.id, goal="b")
+
+    sa_a = service.subagent_manager.create_subagent(name="wa")["subagent_id"]
+    sa_a2 = service.subagent_manager.create_subagent(name="wa2")["subagent_id"]
+    _bind_worker(service, thread_a, sa_a, "run-a")
+    _bind_worker(service, thread_a2, sa_a2, "run-a2")
+
+    # Start a real active Worker run for Bot B (gated LLM).
+    first_b = await service.send_message(bot_b.id, "b task", thread_id=thread_b.id)
+    await asyncio.wait_for(worker_llm.started.wait(), timeout=3)
+    sa_b = service.threads.get_thread(thread_b.id).worker["subagent_id"]
+    assert sa_b != sa_a
+    assert service.subagent_manager.active_run(sa_b) is not None
+    entries_b_before = [e.text for e in service.threads.entries(thread_b.id)]
+
+    ctx_a = RouterContext(bot_id=bot_a.id)
+    tools_a = {tool.name: tool for tool in build_router_tools(service, ctx_a)}
+
+    # Own thread_id + other Bot's subagent_id must be denied.
+    mixed_steer = json.loads(
+        await tools_a["SteerWorker"].execute(
+            thread_id=thread_a.id, subagent_id=sa_b, message="hijack"
+        )
+    )
+    assert mixed_steer["status"] == "error"
+    assert mixed_steer["error"] == "thread_not_owned"
+    assert service.subagent_manager.inbox_size(sa_b) == 0
+    mixed_cancel = json.loads(
+        await tools_a["CancelRun"].execute(
+            thread_id=thread_a.id, subagent_id=sa_b
+        )
+    )
+    assert mixed_cancel["status"] == "error"
+    assert mixed_cancel["error"] == "thread_not_owned"
+    assert service.subagent_manager.active_run(sa_b) is not None
+    assert [e.text for e in service.threads.entries(thread_b.id)] == entries_b_before
+
+    # Subagent-only cross-B attempts are denied too.
+    by_subagent = service.steer_worker(
+        subagent_id=sa_b, message="hijack", bot_id=bot_a.id
+    )
+    assert by_subagent["error"] == "thread_not_owned"
+    cancel_by_subagent = await service.cancel_run(
+        subagent_id=sa_b, bot_id=bot_a.id
+    )
+    assert cancel_by_subagent["error"] == "thread_not_owned"
+    assert service.subagent_manager.inbox_size(sa_b) == 0
+    assert service.subagent_manager.active_run(sa_b) is not None
+
+    # Same Bot but thread/subagent binding mismatch is also rejected.
+    mismatch_steer = json.loads(
+        await tools_a["SteerWorker"].execute(
+            thread_id=thread_a.id, subagent_id=sa_a2, message="wrong thread"
+        )
+    )
+    assert mismatch_steer["status"] == "error"
+    assert mismatch_steer["error"] == "thread_subagent_mismatch"
+    assert service.subagent_manager.inbox_size(sa_a2) == 0
+    mismatch_cancel = json.loads(
+        await tools_a["CancelRun"].execute(
+            thread_id=thread_a.id, subagent_id=sa_a2
+        )
+    )
+    assert mismatch_cancel["status"] == "error"
+    assert mismatch_cancel["error"] == "thread_subagent_mismatch"
+
+    # Own thread + own subagent passes ownership (then reports no active run).
+    own_steer = service.steer_worker(
+        thread_id=thread_a.id, subagent_id=sa_a, message="ok", bot_id=bot_a.id
+    )
+    assert own_steer["status"] == "no_active_run"
+
+    worker_llm.gate.set()
+    waited = await service.wait_for_thread(thread_b.id, timeout_s=5)
+    assert waited["status"] == "completed"
+    assert first_b["route"] == "fast"
+
+
+@pytest.mark.asyncio
+async def test_workflow_artifact_access_fails_closed_when_scheduler_unregistered(tmp_path):
+    """Regression (S2 final review MEDIUM): unknown workflow ownership is denied."""
+    from agent.subagent.workflow_store import WorkflowStore
+    from agent.supervisor.tools import build_router_tools
+
+    service = _service(tmp_path, router_llm=ScriptedLLM(model="r"))
+    bot_a = service.create_bot(name="A")
+    bot_b = service.create_bot(name="B")
+    thread_b = service.threads.create_thread(bot_b.id, goal="secret")
+    _bind_worker(service, thread_b, "sa-b", "run-b")
+    wf_store = WorkflowStore.for_workspace(tmp_path, "wf-secret")
+    wf_ref = wf_store.save_result("root", "secret workflow body")
+
+    ctx_a = RouterContext(bot_id=bot_a.id)
+    tools_a = {tool.name: tool for tool in build_router_tools(service, ctx_a)}
+    read_unregistered = json.loads(
+        await tools_a["ReadArtifact"].execute(ref=wf_ref)
+    )
+    assert read_unregistered["forbidden"] is True
+    assert read_unregistered["error"] == "artifact_not_owned"
+    assert read_unregistered["reason"] == "workflow_ownership_unavailable"
+    assert read_unregistered["content"] == ""
+    gw_unregistered = json.loads(
+        await tools_a["GetWorkflow"].execute(workflow_id="wf-secret")
+    )
+    assert gw_unregistered["error"] == "workflow_ownership_unavailable"
+
+    # With scheduler registered and owner evidence pointing to Bot B:
+    class _State:
+        subagent_id = "sa-b"
+        subagent_ids = []
+        item_runs = []
+
+    class _Scheduler:
+        workflow_id = "wf-secret"
+        _states = {"n": _State()}
+
+    service.subagent_manager.register_workflow(_Scheduler())
+    cross_read = json.loads(
+        await tools_a["ReadArtifact"].execute(ref=wf_ref)
+    )
+    assert cross_read["forbidden"] is True
+    assert cross_read["error"] == "artifact_not_owned"
+    assert cross_read["reason"] == "workflow_not_owned"
+    assert cross_read["content"] == ""
+    ctx_b = RouterContext(bot_id=bot_b.id)
+    tools_b = {tool.name: tool for tool in build_router_tools(service, ctx_b)}
+    own_read = json.loads(await tools_b["ReadArtifact"].execute(ref=wf_ref))
+    assert own_read["content"] == "secret workflow body"
+    assert not own_read.get("forbidden")
+
+    # Restart: a fresh service has no in-memory scheduler registry -> fail closed
+    # even for reads that were previously owner-verified.
+    restarted = _service(tmp_path, router_llm=ScriptedLLM(model="r"))
+    ctx_a2 = RouterContext(bot_id=bot_a.id)
+    tools_a2 = {tool.name: tool for tool in build_router_tools(restarted, ctx_a2)}
+    after_restart = json.loads(
+        await tools_a2["ReadArtifact"].execute(ref=wf_ref)
+    )
+    assert after_restart["forbidden"] is True
+    assert after_restart["reason"] == "workflow_ownership_unavailable"
+    assert after_restart["content"] == ""
+    ctx_b2 = RouterContext(bot_id=bot_b.id)
+    tools_b2 = {tool.name: tool for tool in build_router_tools(restarted, ctx_b2)}
+    own_after_restart = json.loads(
+        await tools_b2["ReadArtifact"].execute(ref=wf_ref)
+    )
+    assert own_after_restart["forbidden"] is True
+    assert own_after_restart["content"] == ""
+
+
+@pytest.mark.asyncio
+async def test_own_worker_spill_artifact_allowed_and_other_bot_denied(tmp_path):
+    """Regression (S2 final review NIT): run_id-scoped tool-spill refs belong to owner."""
+    from agent.artifact_store import AgentArtifactStore
+    from agent.supervisor.tools import build_router_tools
+
+    service = _service(tmp_path, router_llm=ScriptedLLM(model="r"))
+    bot_a = service.create_bot(name="A")
+    bot_b = service.create_bot(name="B")
+    thread_a = service.threads.create_thread(bot_a.id, goal="a")
+    _bind_worker(service, thread_a, "sa-a", "run-a")
+    spill_store = AgentArtifactStore.for_workspace(tmp_path, "run-a")
+    spill_ref = spill_store.save_result("spill-key", "own worker spill body")
+    bot_store = AgentArtifactStore.for_workspace(tmp_path, f"bot-{bot_a.id}")
+    bot_ref = bot_store.save_result("bot-key", "own bot spill body")
+
+    tools_a = {
+        tool.name: tool
+        for tool in build_router_tools(service, RouterContext(bot_id=bot_a.id))
+    }
+    tools_b = {
+        tool.name: tool
+        for tool in build_router_tools(service, RouterContext(bot_id=bot_b.id))
+    }
+    for ref, expected in (
+        (spill_ref, "own worker spill body"),
+        (bot_ref, "own bot spill body"),
+    ):
+        own = json.loads(await tools_a["ReadArtifact"].execute(ref=ref))
+        assert own["content"] == expected
+        assert not own.get("forbidden")
+        other = json.loads(await tools_b["ReadArtifact"].execute(ref=ref))
+        assert other["forbidden"] is True
+        assert other["error"] == "artifact_not_owned"
+        assert other["content"] == ""

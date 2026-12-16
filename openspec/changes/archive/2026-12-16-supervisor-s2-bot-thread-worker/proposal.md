@@ -107,6 +107,12 @@ S0 补齐了会话 follow-up 排队与 Web run trace 落盘；S1 补齐了 ledge
 - **[MEDIUM] BotSession 无并发锁**：per-Bot `asyncio.Lock` 串行化同进程 `bot_chat`；并发测试验证 LLM 不交错且 SessionStore 快照完整；跨进程风险文档化为非目标。
 - **[NIT]**：Thread 日志条目 `text` 统一 `THREAD_LOG_TEXT_LIMIT=240` 有界摘要（完整任务保留在 Worker transcript）；`explicit_action` 仅 `dispatch/steer/cancel`（未知动作 `unknown_action`、缺 `thread_id` `missing_thread_id`）；`cancel`/`steer` 写日志并附加 dedupe；`/thread <id>`/`@thread:<id>` 无正文返回 `empty_message` 不泄漏命令前缀。
 
+### Final 独立复审修复（CHANGES_REQUESTED）
+
+- **[MEDIUM] 归属鉴权绕过（自有 thread_id + 他 Bot subagent_id）**：`steer_worker`/`cancel_run` 改为 `resolve_owned_worker_target`，`thread_id` 与 `subagent_id` 分别独立按当前 Bot 校验且必须绑定同一 Thread；混合越权返回 `thread_not_owned`，同 Bot 跨 Thread 返回 `thread_subagent_mismatch`，不注入 inbox/不取消运行；补回归测试。
+- **[MEDIUM] workflow 归属未知 fail-open**：`workflow_access_error` 在调度器未注册/重启/无 owner 证据时 fail-closed（`workflow_ownership_unavailable`；artifact 返回 `artifact_not_owned, forbidden=true, reason=workflow_ownership_unavailable`），补未注册/重启跨 Bot 读取拒绝测试；自有 Worker spill ref（`artifact://agent/<run_id>/...`）与 Bot session ref 修正为按 run_id/bot_id 归属放行。
+- **[NIT] 240 字摘要上限口径**：`THREAD_LOG_TEXT_LIMIT=240` 明确为固定常量（不随 `supervisor.summary_chars` 变化；后者仅约束 Worker 结果摘要默认 100），补齐 config/example/spec/design/architecture 说明与 `summary_chars` 接线回归测试。
+
 ## Non-Goals
 
 - 不做 S3：Trigger bus / cron / fs / CI 源、inbox drain 事件源、self-write 抑制、Trigger 驱动的常驻 Router。

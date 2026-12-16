@@ -45,7 +45,7 @@ Bot home 记忆 SHALL 落在 `<workspace>/.asterwynd/supervisor/bots/<bot_id>/me
 
 系统 SHALL 复用既有 `RoomLog`/`RoomEntry` JSONL 语义承载 Thread 日志（不新建第四套日志）：Thread 日志条目 SHALL 使用 `RoomEntry` 形状 `{seq, speaker, kind, text, ts}`（`kind ∈ {user, post, system}`），seq 经单 allocator 文件锁单调分配且跨重开连续；Thread SHALL 支持 per-member 持久化注入游标 `seen[member]`（存于 Thread metadata 并经 `RoomLog.advance_seen` 推进）与 `RoomLog` 三层有界注入（首见 12 / 增量 24 / 往轮 8）及 `render_lines`。Thread 元数据 SHALL 是轻量模型（<200 行），至少包含 `id/bot_id/goal/gate/budget.used/dedupe_key/subscriber_mode` 与 `worker` 引用字段（subagent_id/run_id/run_ids/result_refs/trace_refs）、`seen`、`status`；`subscriber_mode` SHALL 限定 `digest|live`、`gate` SHALL 限定 `open|blocked|passed`。
 
-Thread SHALL 只存归属与摘要/ref，SHALL NOT 复制完整 messages、金额账本条目或 workflow 节点事件；Thread 日志条目 `text` SHALL 有界（`THREAD_LOG_TEXT_LIMIT = 240` 字符，超出截断并带省略标记），用户输入在 Thread 日志中只保留有界摘要，完整任务正文保留在 Worker/AgentLoop transcript，SHALL NOT 无界原样写入 Thread 日志；`budget.used` SHALL 仅作为展示缓存（带 `display_cache: true`，tokens/runs），金额真相源保持为 `CostLedger`。Worker 忙时新消息的 queued 语义 SHALL 为：消息仍写入 Thread 日志并进入 Worker inbox，提交结果返回 `queued=true`（与既有 room round queued 语义同构）。系统 SHALL 在 design/文档中明确四真相源边界：`SessionStore`（transcript 唯一权威）、`WorkflowStore.events.jsonl`（单图节点事件）、`ledger.jsonl`（金额唯一权威）、Thread（RoomLog 承载归属与决策/摘要/ref）。
+Thread SHALL 只存归属与摘要/ref，SHALL NOT 复制完整 messages、金额账本条目或 workflow 节点事件；Thread 日志条目 `text` SHALL 有界（固定常量 `THREAD_LOG_TEXT_LIMIT = 240` 字符，超出截断并带省略标记；该上限不随 `supervisor.summary_chars` 配置变化，后者仅控制 Worker 终态结果摘要、默认 100 且 `<=100`），用户输入在 Thread 日志中只保留有界摘要，完整任务正文保留在 Worker/AgentLoop transcript，SHALL NOT 无界原样写入 Thread 日志；`budget.used` SHALL 仅作为展示缓存（带 `display_cache: true`，tokens/runs），金额真相源保持为 `CostLedger`。Worker 忙时新消息的 queued 语义 SHALL 为：消息仍写入 Thread 日志并进入 Worker inbox，提交结果返回 `queued=true`（与既有 room round queued 语义同构）。系统 SHALL 在 design/文档中明确四真相源边界：`SessionStore`（transcript 唯一权威）、`WorkflowStore.events.jsonl`（单图节点事件）、`ledger.jsonl`（金额唯一权威）、Thread（RoomLog 承载归属与决策/摘要/ref）。
 
 #### Scenario: Thread 元数据持久化与有界注入
 
@@ -73,7 +73,7 @@ Thread SHALL 只存归属与摘要/ref，SHALL NOT 复制完整 messages、金�
 
 ### Requirement: Supervisor Router 每请求 read_only 与恰好 9 工具白名单
 
-Slow Path Router SHALL 在每次请求时新构造，SHALL NOT 写入 `router_state.json` 或其它持久 router 状态文件；状态 SHALL 可由 Thread log/元数据重建。Router loop SHALL 以 `read_only` mode 运行、SHALL NOT 注册 Bash/Edit/Write 或编码工具；其 `ToolRegistry` 暴露的工具 schema SHALL 恰好等于 9 个白名单：`ListThreads`、`ReadThread`、`DispatchWorker`、`SteerWorker`、`CancelRun`、`AskUser`、`UpdateThread`、`GetWorkflow`、`ReadArtifact`。配置 `supervisor.router_model` 非空时 Router SHALL 绑定该轻量模型（不修改基础 LLM 对象）；为空时复用基础模型。Router loop 的最大迭代数 SHALL 受 `supervisor.router_max_iterations` 限制。Router 发起的 Worker 派发 SHALL NOT 继承 Router 的只读 mode ceiling；Worker SHALL 按 manager 配置的默认模式运行项目任务。Router 的 9 工具 SHALL 按每请求 `RouterContext.bot_id` 强制 Bot/Thread 归属鉴权：`ListThreads` 指定其他 `bot_id`、`ReadThread`/`UpdateThread`/`DispatchWorker`/`SteerWorker`/`CancelRun` 访问非当前 Bot 的 Thread/Worker、`ReadArtifact` 访问非当前 Bot 的 worker/bot artifact、`GetWorkflow` 访问已有其他 Bot 归属的 workflow SHALL 返回明确错误（`forbidden_bot`/`thread_not_owned`/`artifact_not_owned`/`workflow_not_owned`）且 SHALL NOT 读取、修改或取消目标资源；`AskUser` 无 Bot 归属状态。
+Slow Path Router SHALL 在每次请求时新构造，SHALL NOT 写入 `router_state.json` 或其它持久 router 状态文件；状态 SHALL 可由 Thread log/元数据重建。Router loop SHALL 以 `read_only` mode 运行、SHALL NOT 注册 Bash/Edit/Write 或编码工具；其 `ToolRegistry` 暴露的工具 schema SHALL 恰好等于 9 个白名单：`ListThreads`、`ReadThread`、`DispatchWorker`、`SteerWorker`、`CancelRun`、`AskUser`、`UpdateThread`、`GetWorkflow`、`ReadArtifact`。配置 `supervisor.router_model` 非空时 Router SHALL 绑定该轻量模型（不修改基础 LLM 对象）；为空时复用基础模型。Router loop 的最大迭代数 SHALL 受 `supervisor.router_max_iterations` 限制。Router 发起的 Worker 派发 SHALL NOT 继承 Router 的只读 mode ceiling；Worker SHALL 按 manager 配置的默认模式运行项目任务。Router 的 9 工具 SHALL 按每请求 `RouterContext.bot_id` 强制 Bot/Thread 归属鉴权：`ListThreads` 指定其他 `bot_id`、`ReadThread`/`UpdateThread`/`DispatchWorker`/`SteerWorker`/`CancelRun` 访问非当前 Bot 的 Thread/Worker、`ReadArtifact` 访问非当前 Bot 的 worker/bot artifact、`GetWorkflow` 访问已有其他 Bot 归属的 workflow SHALL 返回明确错误（`forbidden_bot`/`thread_not_owned`/`artifact_not_owned`/`workflow_not_owned`）且 SHALL NOT 读取、修改或取消目标资源；`AskUser` 无 Bot 归属状态。`SteerWorker`/`CancelRun` 传入的 `thread_id` 与 `subagent_id` SHALL **分别独立**按当前 Bot 校验，且两者必须绑定到同一 Thread：自有 `thread_id` + 他 Bot `subagent_id` SHALL 返回 `thread_not_owned`，同 Bot 但 thread 与 subagent 不属于同一 Thread SHALL 返回 `thread_subagent_mismatch`，SHALL NOT 注入 inbox 或取消运行。工作流归属无法判定（调度器未注册，例如进程重启后；或节点无任何可归属 subagent/owner 证据）时 `GetWorkflow` 与 `ReadArtifact` 的 workflow ref SHALL **fail-closed** 返回明确错误（`workflow_ownership_unavailable` / 对 artifact 为 `artifact_not_owned` 且 `forbidden=true, reason=workflow_ownership_unavailable`），SHALL NOT 放行任何 Bot；`ReadArtifact` SHALL 允许当前 Bot 自有 Bot session（`agent/bot-<bot_id>/...`）与自有 Worker run（scope 为 run_id，即 Worker tool-result spill refs）的 agent artifact，以及有归属证据且属当前 Bot 的 workflow artifact，其他 agent artifact SHALL 拒绝。
 
 #### Scenario: 工具白名单精确且无写工具
 
@@ -92,11 +92,27 @@ Slow Path Router SHALL 在每次请求时新构造，SHALL NOT 写入 `router_st
 
 #### Scenario: 跨 Bot Router 工具越权被明确拒绝
 
-- **GIVEN** Bot A 的 Router 上下文与 Bot B 拥有的 Thread、Worker run、artifact 与 workflow
+- **GIVEN** Bot A 的 Router 上下文与 Bot B 拥有的 Thread、活跃 Worker run、artifact 与 workflow
 - **WHEN** Bot A 的 Router 调用 `ListThreads(bot_id=B)`、`ReadThread`/`UpdateThread`/`DispatchWorker`/`SteerWorker`/`CancelRun` 指向 Bot B 的 Thread、`ReadArtifact` 指向 Bot B 的 artifact、`GetWorkflow` 指向 Bot B 的 workflow
 - **THEN** 每个调用 SHALL 返回明确错误（`forbidden_bot`/`thread_not_owned`/`artifact_not_owned`/`workflow_not_owned`）
-- **AND** Bot B 的 Thread 日志、goal/gate 元数据、Worker inbox 与运行状态 SHALL 保持不变
+- **AND** Bot B 的 Thread 日志、goal/gate 元数据、Worker inbox 与运行状态 SHALL 保持不变（活跃 run 不被取消、inbox 不增加）
 - **AND** Bot B 自己的 Router 上下文 SHALL 仍可读取自己的 Thread 与 artifact
+
+#### Scenario: thread_id 与 subagent_id 混合越权/绑定不一致被拒绝
+
+- **GIVEN** Bot A 自有 Thread A（绑定 Worker A）与 Bot B 的 Thread B（绑定活跃 Worker B），以及 Bot A 的另一 Thread A2（绑定 Worker A2）
+- **WHEN** Bot A 以自有 `thread_id=A` 同时传 `subagent_id=Worker B` 调用 `SteerWorker`/`CancelRun`，以及以 `thread_id=A` + `subagent_id=Worker A2` 调用
+- **THEN** 前者 SHALL 返回 `error=thread_not_owned`，不向 Worker B inbox 写入消息、不取消 Worker B 运行
+- **AND** 后者 SHALL 返回 `error=thread_subagent_mismatch`，不影响 Worker A2
+- **AND** Bot A 只传自有 `subagent_id` 的合法调用 SHALL 仍可解析到对应自有 Thread
+
+#### Scenario: 工作流归属未知时 fail-closed 与自有 spill ref 允许
+
+- **GIVEN** 一个已落盘的 workflow artifact 与当前服务实例中未注册调度器的 workflow，或该调度器节点无 owner 证据
+- **WHEN** 任意 Bot 的 Router 经 `ReadArtifact`/`GetWorkflow` 访问该 workflow
+- **THEN** 读取 SHALL 被拒绝（`artifact_not_owned` + `forbidden=true` + `reason=workflow_ownership_unavailable` / `workflow_ownership_unavailable`），content 为空
+- **AND** 新进程重启后（调度器注册表丢失）同一读取 SHALL 同样 fail-closed
+- **AND** 当前 Bot 自有 Worker run 的 tool-result spill ref（`artifact://agent/<run_id>/<key>`）与自有 Bot session ref（`artifact://agent/bot-<bot_id>/<key>`）SHALL 可读，其他 Bot 读取同一 ref SHALL 被拒绝
 
 #### Scenario: Router 派发的 Worker 具备项目执行模式
 

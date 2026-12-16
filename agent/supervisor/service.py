@@ -204,7 +204,7 @@ class SupervisorService:
                 "thread_id": thread_id,
                 "bot_id": bot_id,
             }
-        if thread.bot_id != bot_id:
+        if bot_id is not None and thread.bot_id != bot_id:
             return None, {
                 "status": "error",
                 "error": "thread_not_owned",
@@ -221,18 +221,30 @@ class SupervisorService:
         return False
 
     def workflow_access_error(self, workflow_id: str, bot_id: str) -> dict | None:
-        """Reject Router GetWorkflow access to a workflow owned by another Bot.
+        """Authorize Router GetWorkflow/artifact access to a workflow.
 
-        Workflows themselves carry no bot field; ownership is inferred from the
-        Threads of the subagent ids recorded in the scheduler's node states.
-        Unstarted/unknown workflows have no owner evidence and fall through to
-        the normal existence/unknown response.
+        Workflows carry no bot field; ownership is inferred from the Threads of
+        the subagent ids recorded in the scheduler's node states.  This check
+        is **fail-closed**: when the scheduler is unregistered (e.g. after a
+        process restart) or no owner evidence is available, access is denied
+        with an explicit ``workflow_ownership_unavailable`` error rather than
+        silently allowing a cross-Bot read.
         """
         if not workflow_id:
-            return None
+            return {
+                "error": "workflow_ownership_unavailable",
+                "forbidden": True,
+                "workflow_id": workflow_id,
+                "bot_id": bot_id,
+            }
         scheduler = self.subagent_manager.get_workflow(workflow_id)
         if scheduler is None:
-            return None
+            return {
+                "error": "workflow_ownership_unavailable",
+                "forbidden": True,
+                "workflow_id": workflow_id,
+                "bot_id": bot_id,
+            }
         states = getattr(scheduler, "_states", None) or {}
         subagent_ids: set[str] = set()
         for state in states.values():
@@ -246,28 +258,138 @@ class SupervisorService:
                 if sid:
                     subagent_ids.add(sid)
         if not subagent_ids:
-            return None
+            return {
+                "error": "workflow_ownership_unavailable",
+                "forbidden": True,
+                "workflow_id": workflow_id,
+                "bot_id": bot_id,
+            }
         owners: set[str] = set()
         for sid in subagent_ids:
-            thread = self.store.find_thread_for_worker(sid)
-            if thread is None and sid in self._subagent_threads:
-                thread = self.threads.get_thread(self._subagent_threads[sid])
+            thread = self._find_thread_for_subagent(sid)
             if thread is not None:
                 owners.add(thread.bot_id)
-        if owners and owners != {bot_id}:
+        if not owners:
+            return {
+                "error": "workflow_ownership_unavailable",
+                "forbidden": True,
+                "workflow_id": workflow_id,
+                "bot_id": bot_id,
+            }
+        if owners != {bot_id}:
             return {
                 "error": "workflow_not_owned",
+                "forbidden": True,
                 "workflow_id": workflow_id,
                 "bot_id": bot_id,
             }
         return None
+
+    def _find_thread_for_subagent(self, subagent_id: str):
+        thread = self.store.find_thread_for_worker(subagent_id)
+        if thread is None and subagent_id in self._subagent_threads:
+            thread = self.threads.get_thread(self._subagent_threads[subagent_id])
+        return thread
+
+    def resolve_owned_worker_target(
+        self,
+        *,
+        thread_id: str | None,
+        subagent_id: str | None,
+        bot_id: str | None,
+    ):
+        """Resolve a Worker target with independent Bot ownership + binding checks.
+
+        A caller may pass ``thread_id``, ``subagent_id``, or both.  Every
+        supplied identifier is independently checked against the current Bot:
+        a Bot-owned thread cannot be combined with another Bot's subagent to
+        bypass ownership, and thread/subagent must belong to the same Thread.
+        Returns ``(target_subagent_id, thread, error_payload)``.
+        """
+        thread = None
+        if thread_id:
+            thread, error = self.get_owned_thread(thread_id, bot_id)
+            if error is not None:
+                return None, None, error
+        if subagent_id:
+            owner_thread = self._find_thread_for_subagent(subagent_id)
+            if owner_thread is None:
+                return None, None, {
+                    "status": "error",
+                    "error": "unknown_worker",
+                    "subagent_id": subagent_id,
+                    "thread_id": thread.id if thread is not None else None,
+                    "bot_id": bot_id,
+                }
+            if bot_id is not None and owner_thread.bot_id != bot_id:
+                return None, None, {
+                    "status": "error",
+                    "error": "thread_not_owned",
+                    "thread_id": owner_thread.id,
+                    "subagent_id": subagent_id,
+                    "bot_id": bot_id,
+                }
+            if thread is not None and owner_thread.id != thread.id:
+                return None, None, {
+                    "status": "error",
+                    "error": "thread_subagent_mismatch",
+                    "thread_id": thread.id,
+                    "subagent_id": subagent_id,
+                    "owner_thread_id": owner_thread.id,
+                    "bot_id": bot_id,
+                }
+            if thread is None:
+                thread = owner_thread
+        if thread is None:
+            return None, None, {
+                "status": "error",
+                "error": "missing_target",
+                "bot_id": bot_id,
+            }
+        target = subagent_id or (thread.worker.get("subagent_id") if thread else None)
+        if not target:
+            return None, None, {
+                "status": "error",
+                "error": "unknown_worker",
+                "thread_id": thread.id,
+                "bot_id": bot_id,
+            }
+        target_owner = self._find_thread_for_subagent(target)
+        if target_owner is None:
+            return None, None, {
+                "status": "error",
+                "error": "unknown_worker",
+                "thread_id": thread.id,
+                "subagent_id": target,
+                "bot_id": bot_id,
+            }
+        if bot_id is not None and target_owner.bot_id != bot_id:
+            return None, None, {
+                "status": "error",
+                "error": "thread_not_owned",
+                "thread_id": target_owner.id,
+                "subagent_id": target,
+                "bot_id": bot_id,
+            }
+        if target_owner.id != thread.id:
+            return None, None, {
+                "status": "error",
+                "error": "thread_subagent_mismatch",
+                "thread_id": thread.id,
+                "subagent_id": target,
+                "owner_thread_id": target_owner.id,
+                "bot_id": bot_id,
+            }
+        return target, thread, None
 
     def artifact_owned_by_bot(self, scope_id: str, bot_id: str) -> bool:
         if scope_id == f"bot-{bot_id}":
             return True
         if scope_id.startswith("worker-"):
             return self.run_owned_by_bot(scope_id[len("worker-"):], bot_id)
-        return False
+        # AgentLoop sets artifact_scope_is_run=True for subagents, so a Worker's
+        # tool-result spill artifacts are scoped by its run_id (no prefix).
+        return self.run_owned_by_bot(scope_id, bot_id)
 
     def read_artifact(
         self,
@@ -283,12 +405,16 @@ class SupervisorService:
             except ValueError:
                 parsed = None
             forbidden = False
+            forbid_reason = "artifact_not_owned"
             if parsed is not None and parsed.kind == AGENT_KIND:
                 forbidden = not self.artifact_owned_by_bot(parsed.scope_id, bot_id)
             elif parsed is not None and parsed.kind == WORKFLOW_KIND:
-                forbidden = (
-                    self.workflow_access_error(parsed.scope_id, bot_id) is not None
-                )
+                wf_error = self.workflow_access_error(parsed.scope_id, bot_id)
+                forbidden = wf_error is not None
+                if wf_error is not None:
+                    forbid_reason = str(
+                        wf_error.get("error") or "workflow_ownership_unavailable"
+                    )
             if parsed is not None and forbidden:
                 return {
                     "ref": ref,
@@ -300,7 +426,7 @@ class SupervisorService:
                     "total_chars": 0,
                     "truncated": False,
                     "content": "",
-                    "reason": "artifact_not_owned",
+                    "reason": forbid_reason,
                 }
         resolver = ArtifactResolver(
             self.workspace_root,
@@ -765,39 +891,11 @@ class SupervisorService:
     ) -> dict:
         if not (message or "").strip():
             return {"status": "error", "error": "empty_message"}
-        thread = None
-        if thread_id:
-            thread = self.threads.get_thread(thread_id)
-            if thread is None:
-                return {"status": "error", "error": "unknown_thread", "thread_id": thread_id}
-            if bot_id is not None and thread.bot_id != bot_id:
-                return {
-                    "status": "error",
-                    "error": "thread_not_owned",
-                    "thread_id": thread.id,
-                    "bot_id": bot_id,
-                }
-        elif subagent_id:
-            thread = self.store.find_thread_for_worker(subagent_id)
-            if thread is not None and bot_id is not None and thread.bot_id != bot_id:
-                return {
-                    "status": "error",
-                    "error": "thread_not_owned",
-                    "thread_id": thread.id,
-                    "bot_id": bot_id,
-                }
-            if thread is None and bot_id is not None:
-                return {
-                    "status": "error",
-                    "error": "unknown_worker",
-                    "subagent_id": subagent_id,
-                    "bot_id": bot_id,
-                }
-        if not thread_id and not subagent_id:
-            return {"status": "error", "error": "missing_target", "bot_id": bot_id}
-        target = subagent_id or (thread.worker.get("subagent_id") if thread else None)
-        if not target:
-            return {"status": "error", "error": "unknown_worker"}
+        target, thread, error = self.resolve_owned_worker_target(
+            thread_id=thread_id, subagent_id=subagent_id, bot_id=bot_id
+        )
+        if error is not None:
+            return error
         if self.subagent_manager.get_subagent(target) is None:
             return {"status": "unknown_worker", "subagent_id": target}
         active = self.subagent_manager.active_run(target)
@@ -838,45 +936,19 @@ class SupervisorService:
         run_id: str | None = None,
         bot_id: str | None = None,
     ) -> dict:
-        thread = None
-        if thread_id:
-            thread = self.threads.get_thread(thread_id)
-            if thread is None:
-                return {"status": "error", "error": "unknown_thread", "thread_id": thread_id}
-            if bot_id is not None and thread.bot_id != bot_id:
-                return {
-                    "status": "error",
-                    "error": "thread_not_owned",
-                    "thread_id": thread.id,
-                    "bot_id": bot_id,
-                }
-        if subagent_id is None and thread is not None:
-            subagent_id = thread.worker.get("subagent_id")
-            if run_id is None:
-                active = (
-                    self.subagent_manager.active_run(subagent_id)
-                    if subagent_id and self.subagent_manager.get_subagent(subagent_id) is not None
-                    else None
-                )
-                run_id = active.run_id if active is not None else thread.worker.get("run_id")
-        elif subagent_id is not None and thread is None:
-            thread = self.store.find_thread_for_worker(subagent_id)
-            if thread is not None and bot_id is not None and thread.bot_id != bot_id:
-                return {
-                    "status": "error",
-                    "error": "thread_not_owned",
-                    "thread_id": thread.id,
-                    "bot_id": bot_id,
-                }
-            if thread is None and bot_id is not None:
-                return {
-                    "status": "error",
-                    "error": "unknown_worker",
-                    "subagent_id": subagent_id,
-                    "bot_id": bot_id,
-                }
-        if not subagent_id:
-            return {"status": "error", "error": "unknown_worker"}
+        target, thread, error = self.resolve_owned_worker_target(
+            thread_id=thread_id, subagent_id=subagent_id, bot_id=bot_id
+        )
+        if error is not None:
+            return error
+        subagent_id = target
+        if run_id is None:
+            active = (
+                self.subagent_manager.active_run(subagent_id)
+                if subagent_id and self.subagent_manager.get_subagent(subagent_id) is not None
+                else None
+            )
+            run_id = active.run_id if active is not None else thread.worker.get("run_id")
         if self.subagent_manager.get_subagent(subagent_id) is None:
             return {"status": "unknown_worker", "subagent_id": subagent_id}
         try:
