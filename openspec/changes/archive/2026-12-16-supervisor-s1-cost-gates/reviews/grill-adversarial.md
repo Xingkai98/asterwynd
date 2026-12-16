@@ -1,8 +1,11 @@
 # Grill Adversarial Review: supervisor-s1-cost-gates
 
+> **审阅状态：待独立审阅（self-review only）**
+> 本记录由当前 worker（run id: `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）自审产出，**不是**独立零记忆审阅者；独立对抗审阅由主控 zero-memory reviewer 另行执行并按真实结果绑定 manifest。
+
 ## Reviewer
 
-- **run id**: grill-adversarial-supervisor-s1-cost-gates-2026-12-16
+- **run id**: worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd（自审，非独立审阅者）
 - **时间**: 2026-12-16
 - **范围**: `design.md` / `specs/cost-governance/spec.md` / `tasks.md` 与基线 `b6de3855` 源码核对；执行方式为 worker 在设计定稿后按对抗清单自审并回写（任务授权 reviewer 自审修复）。
 - **对抗日志**: 1 批（medium+ 项全部修复）。

@@ -1,6 +1,7 @@
 # web/session.py
 """Session manager: one AgentLoop + message history per browser session."""
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -23,7 +24,7 @@ from agent.config import (
     AsterwyndConfig,
     append_sidecar_workspace,
 )
-from agent.cost_tracker import CostLedger, DailyBudgetExceeded
+from agent.cost_tracker import CostLedger, DailyBudgetExceeded, default_ledger_path
 from agent.llm import HTTP_BODY_ATTRIBUTE
 from agent.loop import AgentLoop
 from agent.message import Message, extract_text, repair_tool_call_pairing
@@ -1653,6 +1654,7 @@ class SessionManager:
             else CostLedger(
                 daily_usd_limit=self.config.cost_budget.daily_usd,
                 reserve_usd_per_call=self.config.cost_budget.reserve_usd_per_call,
+                ledger_path=default_ledger_path(),
             )
         )
         self.workspace_root = workspace_root
@@ -1939,6 +1941,7 @@ class SessionManager:
             memory_config=memory_config,
             quality_config=quality_config,
             llm=llm,
+            cost_ledger=self.cost_ledger,
         )
         subagent_manager = SubAgentManager(
             llm=llm,
@@ -2474,12 +2477,8 @@ class SessionManager:
             nonlocal done_event
             agent_run_started = False
             try:
-                # 新任务准入：日预算已耗尽时在写用户消息 / 调 LLM 之前拒绝，
-                # 返回明确原因（error event code=daily_usd_budget_exceeded）。
-                ledger = getattr(session.agent, "cost_ledger", None)
-                budget_checker = getattr(ledger, "check_daily_budget", None)
-                if callable(budget_checker):
-                    budget_checker(label=f"web_session:{session.session_id}")
+                # 新任务准入：在写用户消息 / 发出 run_started 之前做预算估算 +
+                # reserve；余额不足直接拒绝且不产生半初始化副作用。
                 if images:
                     from agent.message import TextBlock
                     from agent.uploads import (
@@ -2499,23 +2498,53 @@ class SessionManager:
                         data_url = str(img.get("url", ""))
                         if data_url:
                             content_blocks.append(create_image_message(data_url))
-                    session.messages.append(Message(
+                    user_msg = Message(
                         role="user",
                         content=content_blocks if content_blocks else user_message,
-                    ))
-                else:
-                    session.messages.append(
-                        Message(role="user", content=user_message)
                     )
+                else:
+                    user_msg = Message(role="user", content=user_message)
+                probe_messages = [*session.messages, user_msg]
+                reservation = None
+                reserve_fn = getattr(session.agent, "reserve_run_budget", None)
+                if callable(reserve_fn):
+                    reservation = await reserve_fn(
+                        probe_messages,
+                        label=f"web_session:{session.session_id}",
+                    )
+                else:
+                    ledger = getattr(session.agent, "cost_ledger", None)
+                    budget_checker = getattr(ledger, "check_daily_budget", None)
+                    if callable(budget_checker):
+                        budget_checker(label=f"web_session:{session.session_id}")
+                session.messages.append(user_msg)
                 agent_run_started = True
-                await session.agent.run(
-                    session.messages,
+                run_kwargs = dict(
                     on_event=on_event,
                     trace_recorder=web_trace.trace_recorder,
                     session_id=session.session_id,
                     run_id=run_id,
                     resume_snapshot=session.resume_snapshot,
                 )
+                if reservation is not None:
+                    try:
+                        accepts = (
+                            "budget_reservation"
+                            in inspect.signature(session.agent.run).parameters
+                        )
+                    except (TypeError, ValueError):
+                        accepts = False
+                    if accepts:
+                        run_kwargs["budget_reservation"] = reservation
+                    else:
+                        releaser = getattr(
+                            getattr(session.agent, "cost_ledger", None),
+                            "release_daily_reservation",
+                            None,
+                        )
+                        if callable(releaser):
+                            releaser(reservation)
+                await session.agent.run(session.messages, **run_kwargs)
             except asyncio.CancelledError:
                 # AgentLoop.run's finally (pairing repair trace steps) already
                 # ran before CancelledError propagated here.

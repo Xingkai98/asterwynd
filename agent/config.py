@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -2121,9 +2122,9 @@ def _parse_non_negative_float(
         raise ConfigError(
             f"{prefix}{field_name} must be a non-negative number (0 = unlimited)"
         )
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise ConfigError(
-            f"{prefix}{field_name} must be a non-negative number (0 = unlimited)"
+            f"{prefix}{field_name} must be a finite non-negative number (0 = unlimited)"
         )
     return value
 
@@ -2142,9 +2143,9 @@ def _parse_positive_float(
     else:
         prefix = f"{path}: " if path else ""
         raise ConfigError(f"{prefix}{field_name} must be a positive number")
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         prefix = f"{path}: " if path else ""
-        raise ConfigError(f"{prefix}{field_name} must be a positive number")
+        raise ConfigError(f"{prefix}{field_name} must be a finite positive number")
     return value
 
 

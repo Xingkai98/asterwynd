@@ -400,3 +400,177 @@ async def test_loop_respects_outstanding_reservation_before_llm_call() -> None:
     assert llm.call_count == 0
     ledger.release_daily_reservation(held)
     assert ledger.reserved_usd() == 0.0
+
+
+# --- High 1: 持久化启动加载 / 跨进程日 rollup / 文件锁 + seq allocator ----
+
+
+def test_ledger_loads_persisted_history_on_startup_and_sees_other_process_writes(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock(datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc))
+    path = tmp_path / "ledger.jsonl"
+    first = CostLedger(
+        daily_usd_limit=1.0, now_fn=clock, ledger_path=path
+    )
+    # gpt-4o 200k input = $0.50; auto-flushed on record
+    first.record("gpt-4o", 200_000, 0, session_id="s1", phase="building")
+    assert path.is_file()
+    assert first.daily_cost_usd() == pytest.approx(0.5)
+
+    # New process/instance starts from the persisted file: daily rollup sees $0.50
+    second = CostLedger(daily_usd_limit=1.0, now_fn=clock, ledger_path=path)
+    assert second.daily_cost_usd() == pytest.approx(0.5)
+    assert second.available_usd() == pytest.approx(0.5)
+    res = second.reserve_daily_usd(0.5, label="second")
+    assert res.enforced is True
+    with pytest.raises(DailyBudgetExceeded):
+        second.reserve_daily_usd(0.1)
+    second.release_daily_reservation(res)
+    # second process spends another $0.40 (gpt-4o 160k input)
+    second.record("gpt-4o", 160_000, 0, session_id="s2", phase="building")
+
+    # first instance's daily rollup refreshes from disk and sees second's spend
+    assert first.daily_cost_usd() == pytest.approx(0.9)
+    assert first.available_usd() == pytest.approx(0.1)
+    with pytest.raises(DailyBudgetExceeded):
+        first.reserve_daily_usd(0.2)
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [entry["seq"] for entry in lines] == [1, 2]
+    third = CostLedger(ledger_path=path)
+    third.load(path)
+    assert third.daily_cost_usd() == pytest.approx(0.9)
+
+
+def test_persistent_ledger_seq_allocator_is_unique_across_processes(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    path = tmp_path / "ledger.jsonl"
+    repo_root = Path(__file__).resolve().parents[2]
+    script = (
+        "import sys\n"
+        "from agent.cost_tracker import CostLedger\n"
+        "path, worker = sys.argv[1], sys.argv[2]\n"
+        "ledger = CostLedger(ledger_path=path)\n"
+        "for i in range(15):\n"
+        "    ledger.record('gpt-4o-mini', 100, 50, session_id=f'{worker}-{i}', phase='worker')\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(path), str(worker)],
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        for worker in ("a", "b")
+    ]
+    outputs = [proc.communicate(timeout=60) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0], outputs
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    seqs = [entry["seq"] for entry in lines]
+    assert seqs == list(range(1, 31))
+    assert len({entry["session_id"] for entry in lines}) == 30
+
+
+def test_workflow_event_log_allocates_monotonic_seq(tmp_path: Path) -> None:
+    from agent.subagent.workflow_store import WorkflowStore
+
+    store = WorkflowStore.for_workspace(tmp_path, "wf_seq")
+    store.append_event({"type": "workflow_started"})
+    store.append_event({"type": "node_terminal", "node_id": "a"})
+    store.append_event({"type": "workflow_terminal", "status": "completed"})
+    events = store.read_events()
+    assert [event["seq"] for event in events] == [1, 2, 3]
+    assert [event["type"] for event in events] == [
+        "workflow_started",
+        "node_terminal",
+        "workflow_terminal",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cli_build_agent_loads_persisted_ledger_and_rejects_before_call(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import agent.main as main_mod
+    from agent.config import CostBudgetConfig
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOMEDRIVE", tmp_path.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(tmp_path)[len(tmp_path.drive):] or "\\")
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+
+    ledger_path = tmp_path / ".asterwynd" / "ledger.jsonl"
+    seed = CostLedger(ledger_path=ledger_path)
+    seed.record("gpt-4o", 1_000_000, 0, session_id="old-cli", phase="building")  # $2.50
+
+    calls = {"count": 0}
+
+    class FakeLLM:
+        model = "gpt-4o-mini"
+
+        async def chat(self, messages, tools=None, model="gpt-4"):
+            calls["count"] += 1
+            return LLMResponse(content="never")
+
+    monkeypatch.setattr(main_mod, "build_llm", lambda *a, **k: FakeLLM())
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.5))
+    agent = main_mod.build_agent(
+        model="gpt-4o-mini",
+        provider="openai",
+        config=config,
+        workspace_root=tmp_path,
+    )
+    assert agent.cost_ledger.ledger_path == str(ledger_path)
+    assert agent.cost_ledger.daily_cost_usd() >= 2.5
+    with pytest.raises(DailyBudgetExceeded):
+        await agent.run([Message(role="user", content="hi")])
+    assert calls["count"] == 0
+
+
+def test_cost_ledger_rejects_non_finite_limits() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            CostLedger(daily_usd_limit=bad)
+        with pytest.raises(ValueError):
+            CostLedger(reserve_usd_per_call=bad)
+
+
+@pytest.mark.asyncio
+async def test_loop_run_pre_dispatch_estimate_rejects_before_run_started() -> None:
+    ledger = CostLedger(
+        daily_usd_limit=0.01,
+        reserve_usd_per_call=0.001,
+        now_fn=_Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)),
+    )
+    ledger.record("gpt-4o-mini", 66_000, 0, session_id="seed", phase="building")
+    assert ledger.available_usd() == pytest.approx(0.0001, abs=1e-9)
+    llm = CountingLLM([LLMResponse(content="never")])
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(name, data):
+        events.append((name, data))
+
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    with pytest.raises(DailyBudgetExceeded):
+        await loop.run([Message(role="user", content="hi")], on_event=on_event)
+    assert llm.call_count == 0
+    assert events == []
+    assert ledger.reserved_usd() == 0.0

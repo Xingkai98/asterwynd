@@ -98,3 +98,61 @@
 - **WHEN** 调用 `cost_per_resolved` 与 `cost_per_resolved_summary`
 - **THEN** 解析数、总成本与 `$/resolved-task` SHALL 与既有口径一致
 - **AND** 同一组 token 记入 ledger 后的 `daily_cost_usd` SHALL 与 benchmark 总成本一致
+
+### Requirement: CostLedger 持久化启动加载与跨进程 seq 单一 allocator
+
+CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` 路径（默认 `~/.asterwynd/ledger.jsonl`）；预算启用时 SHALL 在启动阶段加载既有条目，且日预算相关操作（`daily_cost_usd` / `reserve_daily_usd` / `check_daily_budget` 等）SHALL 在文件锁下增量读取其他进程追加的新条目，使跨调用/跨进程日 rollup 不因进程重启重置。`CostLedger.record` SHALL 在配置持久化路径时自动落盘；`flush` SHALL 在独占文件锁（flock/msvcrt）下通过尾读分配全局单调唯一的 `seq` 并追加条目；WORKFLOW `WorkflowStore.append_event` SHALL 同样经单一文件锁 + 尾读签发 `seq`，多 actor/多进程并发追加不得产生重复或乱序序号。日预算阈值 SHALL 校验为有限非负数值，`.nan`/`.inf` 等非有限配置 SHALL 报 `ConfigError`。
+
+#### Scenario: 重启后日预算不重置
+
+- **GIVEN** 进程 A 使用持久化 ledger 记录并落盘一条当日 $0.50 调用
+- **WHEN** 进程 B 以同一文件与新 `CostLedger` 实例启动
+- **THEN** 进程 B 的 `daily_cost_usd` SHALL 包含该 $0.50
+- **AND** 剩余额度不足时新调用/任务 SHALL 在调用前被拒
+
+#### Scenario: 多进程并发追加 seq 唯一单调
+
+- **GIVEN** 多个进程并发向同一 ledger / workflow events JSONL 追加记录
+- **WHEN** 所有追加完成
+- **THEN** 记录中的 `seq` SHALL 从 1 开始连续、唯一且按文件顺序单调递增
+
+#### Scenario: 非有限预算配置被拒
+
+- **GIVEN** 配置中 `cost_budget.daily_usd` 或 workflow 预算字段为 `.nan` / `.inf`
+- **WHEN** 加载配置
+- **THEN** 系统 SHALL 报 `ConfigError`，不得静默视为不限
+
+### Requirement: 分派前预算估算与预扣（不产生半初始化副作用）
+
+`AgentLoop.run`、Web `run_session`/新任务、`SubAgentManager.run_subagent`/`resume_subagent` 与 `WorkflowScheduler._dispatch` SHALL 在产生 run 事件、写入用户消息、创建 run record 或启动节点之前，基于 prompt/task + system prompt + tool schema 估算首次调用所需 USD 并执行 `reserve_daily_usd`（或等价可用额度检查）；额度为正但不足时 SHALL 直接以 `DailyBudgetExceeded` 拒绝，SHALL NOT 产生 `run_started`、写入用户消息、创建 run record 或调用 provider。已持有预扣在目标 run 首轮调用复用（不足补扣）并在异常/取消/终止时释放；队列中取消/丢弃的 run 预扣 SHALL 释放，不得泄漏。`WorkflowScheduler` foreach 展开项与运行中节点触发 `DailyBudgetExceeded`（含 run 返回 `budget_exceeded` daily reason）SHALL 收敛为 `status="budget_exceeded"` envelope（`budget.exceeded=true`、`exceeded_dimension="daily_usd"`、可读 `budget.reason`），SHALL NOT 折叠为 `status=failed` 或 `all foreach items failed`。
+
+#### Scenario: Web 剩余额度为正但不足估算
+
+- **GIVEN** 日预算剩余 $0.0001，低于一次调用的估算预扣
+- **WHEN** Web 发起新 run
+- **THEN** SHALL 返回 `daily_usd_budget_exceeded` 错误事件
+- **AND** SHALL NOT 写入用户消息、发出 `run_started` 或调用 LLM
+
+#### Scenario: foreach 项被日预算拒绝
+
+- **GIVEN** 一个 foreach workflow 的项在准入或运行中触发 `DailyBudgetExceeded`
+- **WHEN** workflow 收敛
+- **THEN** envelope `status` SHALL 为 `budget_exceeded`、`budget.exceeded` SHALL 为 `true`、`exceeded_dimension` SHALL 为 `daily_usd`
+- **AND** 不得报 `failed` / `all foreach items failed`
+
+### Requirement: Loop 外 LLM 调用统一预算检查/预扣/记账
+
+所有在 `AgentLoop` 之外发起的 LLM 调用（上下文压缩 `LLMSummarizer`、记忆 review `LLMMemoryReviewer`、写入去重 `MemoryDedupJudge`、workflow 汇聚 `WorkflowAggregator` 使用的 `LLMSummarizer`、消息总线 `PublishBusMessage` 摘要、SaveMemory 判官等）SHALL 经统一 budget-aware 调用路径执行：调用前按估算成本 `reserve_daily_usd`（预算启用时），调用后按 `response.usage` 记入共享 `CostLedger`（含 phase/tool_name 归因），并在 `finally` 释放预扣。日预算不足 SHALL 在 provider 调用前抛 `DailyBudgetExceeded` / 被各调用方按既有失败隔离处理，SHALL NOT 调用 provider 或泄漏预扣；即使日预算上限为 0（不限），配置了 ledger 的调用 SHALL 仍记账（不出现漏账）。
+
+#### Scenario: SummarizeBus / 记忆 review 超预算不调 provider
+
+- **GIVEN** 共享 ledger 当日预算已耗尽
+- **WHEN** 触发 `PublishBusMessage` 摘要、记忆 review 或 dedup judge
+- **THEN** provider SHALL NOT 被调用，预扣余额保持 0，ledger 无新增假记录，调用方按既有降级策略返回
+
+#### Scenario: 上下文压缩与 workflow 汇聚记账
+
+- **GIVEN** 启用共享 `CostLedger` 的 AgentLoop / WorkflowScheduler
+- **WHEN** 发生上下文压缩或 collect 汇聚摘要调用
+- **THEN** 调用 SHALL 经预算 helper 预扣/释放
+- **AND** 实际 usage SHALL 写入 ledger 且带 `context_compaction` / `workflow_aggregation` phase 与对应 tool_name

@@ -156,6 +156,7 @@ class MemoryReviewService:
             self._reviewer = LLMMemoryReviewer(
                 llm, model=model or self._config.review_model,
                 on_usage=self.record_usage,
+                cost_ledger=self._cost_ledger,
             )
         if self._judge is None:
             from agent.memory.dedup import MemoryDedupJudge
@@ -164,25 +165,15 @@ class MemoryReviewService:
                 llm=llm,
                 recall_threshold=self._config.dedup_recall_threshold,
                 on_usage=self.record_usage,
+                cost_ledger=self._cost_ledger,
+                tool_name="MemoryDedupJudge",
             )
 
     def record_usage(self, model, usage) -> None:
-        """记录一次 loop 之外的模型调用（review 本身或去重判官）。"""
+        """记录一次 loop 之外的模型调用计数（成本由预算 helper 统一落账）。"""
         self.cost_counter["llm_calls"] += 1
         if self._on_cost is not None:
             self._on_cost(model, usage)
-        if self._cost_ledger is None:
-            return
-        self._cost_ledger.record(
-            model=str(model or "unknown"),
-            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
-            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
-            session_id="memory-review",
-            phase="memory_review",
-            tool_name="MemoryReview",
-            cache_read_tokens=int(getattr(usage, "cache_read_input_tokens", 0) or 0),
-            cache_write_tokens=int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
-        )
 
     # ------------------------------------------------------------------
     # scope 生命周期
@@ -513,10 +504,17 @@ _REVIEW_SYSTEM_PROMPT = (
 class LLMMemoryReviewer:
     """缺省 review 实现：一次 ``llm.chat`` 调用（可指定小模型）。"""
 
-    def __init__(self, llm, model: str | None = None, on_usage=None) -> None:
+    def __init__(
+        self,
+        llm,
+        model: str | None = None,
+        on_usage=None,
+        cost_ledger=None,
+    ) -> None:
         self._llm = llm
         self._model = model
         self._on_usage = on_usage
+        self._cost_ledger = cost_ledger
 
     async def review(
         self, *, scope_label: str, new_content: list[str], existing: list[str]
@@ -530,13 +528,20 @@ class LLMMemoryReviewer:
             + "\n\nNew transcript since the last review:\n"
             + "\n".join(new_content)
         )
-        response = await self._llm.chat(
+        from agent.llm_budget import call_chat_with_budget
+
+        response = await call_chat_with_budget(
+            self._llm,
             messages=[
                 Message(role="system", content=_REVIEW_SYSTEM_PROMPT),
                 Message(role="user", content=user),
             ],
             tools=None,
             model=self._model,
+            cost_ledger=self._cost_ledger,
+            session_id="memory-review",
+            phase="memory_review",
+            tool_name="MemoryReview",
         )
         if self._on_usage is not None:
             usage = getattr(response, "usage", None)

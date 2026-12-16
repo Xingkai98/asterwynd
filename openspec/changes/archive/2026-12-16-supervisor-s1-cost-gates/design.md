@@ -119,3 +119,12 @@
 ## Open Questions
 
 - 无未决问题；设计阶段待定的「预算是否按本地日」「reserve 金额口径」「拒绝错误形状」已在决策 1/2/4 定稿并在 `reviews/grill-design.md` 记录确认结果。
+
+## Review Fix Round（2026-12-16，独立审阅 findings 修复）
+
+- **H1 持久化/跨进程 rollup**：`CostLedger` 新增 `ledger_path`（CLI/Web 启动传 `~/.asterwynd/ledger.jsonl`），预算启用时启动加载；record 自动落盘；`flush` 在 `agent/file_lock.py` 独占文件锁下尾读分配全局 `seq`；日预算操作增量读取其他进程新增条目；`WorkflowStore.append_event` 同样经单一 allocator 签发 `seq`；`_parse_non_negative_float`/`_parse_positive_float` 与 `CostLedger` 拒绝非有限数值（`.nan`/`.inf`）。
+- **H2 workflow 预算收敛**：`WorkflowScheduler` 统一 `_note_daily_budget` / `_is_daily_budget_reason`；foreach 项异常/`budget_exceeded` envelope 与单节点运行中 `DailyBudgetExceeded` 均经 `_mark_budget_stop("daily_usd")` 收敛为 `status=budget_exceeded` envelope（`exceeded_dimension="daily_usd"`、`budget.reason`、`diagnostics.daily_budget`），不再落成 `failed` / `all foreach items failed`。
+- **H3 审阅证据真实性**：review 文档与 manifest 明确标注为同一 worker 自审、`review_status=pending-independent-review`；独立零记忆审阅由主控另行执行并绑定真实证据（见各 review 顶部状态说明与 manifest 的 `reviewer_run_id/author_run_id`）。
+- **M4 分派前估算+预扣**：`AgentLoop.run` / Web `run_session` / `SubAgentManager` 准入 / `WorkflowScheduler._dispatch` 在产生 run_started、用户消息、run record 或节点启动前估算并 `reserve_daily_usd`；不足直接 `DailyBudgetExceeded` 且无半初始化副作用；run 预扣经派发→首轮调用复用/补扣→异常或终态释放，队列取消释放。
+- **M5 loop 外调用统一预算+记账**：新增 `agent/llm_budget.py::call_chat_with_budget`；`LLMSummarizer`、`MemoryDedupJudge`、`LLMMemoryReviewer`、`WorkflowAggregator`/scheduler summarizer、`PublishBusMessage` 摘要、`SaveMemory` judge、`MemoryManager` 压缩全部接入共享 ledger 的 reserve/record/release；超预算在 provider 调用前拒绝，limit=0 时仍记账。
+- **N6/N7**：YAML 非有限数值测试与上述路径测试补齐（`tests/agent/test_supervisor_s1_cost_gate.py`、`tests/web_tests/test_supervisor_s1_cost_gate.py`、`tests/agent/subagent/test_supervisor_s1_workflow_budget.py`、`tests/agent/test_supervisor_s1_loop_external_budget.py`、`tests/agent/test_config.py`）。

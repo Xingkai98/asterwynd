@@ -30,6 +30,7 @@ from agent.artifact_store import (
     atomic_write,
 )
 from agent.artifact_store import validate_segment as _validate_segment
+from agent.file_lock import append_jsonl_with_seq
 
 # 兼容别名：既有读者（``workflow_assets``、测试）按这些旧名导入。
 __all__ = [
@@ -128,12 +129,13 @@ class WorkflowStore(ArtifactReader):
         return ref
 
     def append_event(self, event: dict) -> None:
-        """追加一条权威事件（``events.jsonl``，每行一个 JSON 对象）。"""
+        """追加一条权威事件（``events.jsonl``，每行一个 JSON 对象）。
+
+        ``seq`` 由单一 allocator（flock + 尾读）在追加前签发：多 actor/多进程
+        共享同一事件日志时也不会出现重复或乱序序号（issue #339 不可逆点 #2）。
+        """
         path = self._root / "events.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(event, ensure_ascii=False) + "\n"
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line)
+        append_jsonl_with_seq(path, event)
 
     # -- 读取（``load`` / ``read`` 由 ``ArtifactReader`` 提供）------------------
 

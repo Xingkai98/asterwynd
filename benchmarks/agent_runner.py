@@ -353,6 +353,11 @@ class AsterwyndRunner(AgentRunner):
         )
         mcp_manager = await build_mcp_manager(self.config)
         sandbox = build_sandbox_from_config(self.config)
+        # CostLedger 必须显式注入（grill Confirmed Decision 14）：benchmark 路径
+        # 今天没挂 ledger，``manager.cost_ledger`` 为 None → ``AgentLoop`` 的
+        # ``if self.cost_ledger:`` 整段跳过 → scheduler 的 ``_ledger_total()`` 恒为 0，
+        # ``workflow_cost_usd`` 与 envelope ``total_cost`` 全是假 0。
+        cost_ledger = CostLedger()
         registry = build_coding_tool_registry(
             policy=policy,
             mode_policy=ModePolicy(
@@ -365,14 +370,10 @@ class AsterwyndRunner(AgentRunner):
             read_output_config=self.config.tools.read,
             mcp_manager=mcp_manager,
             sandbox=sandbox,
+            cost_ledger=cost_ledger,
         )
 
         counting_llm = CountingLLM(self.llm)
-        # CostLedger 必须显式注入（grill Confirmed Decision 14）：benchmark 路径
-        # 今天没挂 ledger，``manager.cost_ledger`` 为 None → ``AgentLoop`` 的
-        # ``if self.cost_ledger:`` 整段跳过 → scheduler 的 ``_ledger_total()`` 恒为 0，
-        # ``workflow_cost_usd`` 与 envelope ``total_cost`` 全是假 0。
-        cost_ledger = CostLedger()
         subagent_manager = SubAgentManager(
             llm=counting_llm,
             config=self.config,
@@ -384,7 +385,7 @@ class AsterwyndRunner(AgentRunner):
         agent = AgentLoop(
             llm=counting_llm,
             tool_registry=registry,
-            memory=MemoryManager(max_tokens=80_000),
+            memory=MemoryManager(max_tokens=80_000, cost_ledger=cost_ledger),
             max_iterations=self.max_iterations,
             subagent_manager=subagent_manager,
             expose_subagent_tools=True,

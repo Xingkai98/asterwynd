@@ -1094,3 +1094,22 @@ def test_parse_cost_budget_rejects_invalid(tmp_path, monkeypatch, yaml_text):
     (tmp_path / "asterwynd.yaml").write_text(yaml_text, encoding="utf-8")
     with pytest.raises(ConfigError, match="cost_budget"):
         load_config(start_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "cost_budget:\n  daily_usd: .nan\n",
+        "cost_budget:\n  daily_usd: .inf\n",
+        "cost_budget:\n  daily_usd: -.inf\n",
+        "cost_budget:\n  reserve_usd_per_call: .nan\n",
+        "cost_budget:\n  reserve_usd_per_call: .inf\n",
+        "subagents:\n  budget:\n    max_tokens: 10\n  workflow:\n    budget:\n      max_total_cost_usd: .inf\n",
+        "subagents:\n  workflow:\n    budget:\n      max_wall_time_s: .nan\n",
+    ],
+)
+def test_parse_budget_rejects_non_finite_values(tmp_path, monkeypatch, yaml_text):
+    monkeypatch.delenv("ASTERWYND_MODE", raising=False)
+    (tmp_path / "asterwynd.yaml").write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(start_dir=tmp_path)

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from itertools import count
 from pathlib import Path
 from typing import Callable
+
+from agent.file_lock import exclusive_file_lock, last_jsonl_seq
 
 _logger = logging.getLogger("asterwynd.cost_tracker")
 
@@ -124,6 +128,29 @@ def format_cost(cost: float | None) -> str:
     return f"${cost:.4f}"
 
 
+def default_ledger_path() -> str:
+    """Default persistent ledger path shared by CLI and Web entrypoints."""
+    return str(Path.home() / ".asterwynd" / "ledger.jsonl")
+
+
+def estimate_call_reserve_usd(
+    model: str,
+    prompt_tokens: int,
+    *,
+    reserve_usd_per_call: float = 0.0,
+    output_tokens: int = 0,
+) -> float:
+    """Estimated USD to reserve before a call (prompt cost + configured reserve)."""
+    estimate = compute_cost_cached(
+        model or "unknown",
+        max(int(prompt_tokens), 0),
+        0,
+        0,
+        max(int(output_tokens), 0),
+    )
+    return max(estimate.cost, 0.0) + max(float(reserve_usd_per_call or 0.0), 0.0)
+
+
 #: 全局 USD 日预算拒绝的结构化 reason（web error / envelope 共用）。
 DAILY_BUDGET_REASON = "daily_usd_budget_exceeded"
 
@@ -235,14 +262,16 @@ class CostLedger:
         daily_usd_limit: float = 0.0,
         reserve_usd_per_call: float = 0.0,
         now_fn: Callable[[], float] | None = None,
+        ledger_path: str | Path | None = None,
     ) -> None:
         limit = float(daily_usd_limit or 0.0)
         reserve = float(reserve_usd_per_call or 0.0)
-        if limit < 0:
-            raise ValueError("daily_usd_limit must be non-negative (0 = unlimited)")
-        if reserve < 0:
-            raise ValueError("reserve_usd_per_call must be non-negative")
+        if not math.isfinite(limit) or limit < 0:
+            raise ValueError("daily_usd_limit must be a finite non-negative number (0 = unlimited)")
+        if not math.isfinite(reserve) or reserve < 0:
+            raise ValueError("reserve_usd_per_call must be a finite non-negative number")
         self._entries: list[dict] = []
+        self._pending_entries: list[dict] = []
         self._total_cost: float = 0.0
         self._flushed_count: int = 0
         #: 全局 USD 日预算上限；0 = 不限（默认，恢复既有行为）。
@@ -252,6 +281,16 @@ class CostLedger:
         self._now_fn = now_fn or time.time
         self._reservations: dict[str, BudgetReservation] = {}
         self._reservation_seq = count(1)
+        #: 持久化 JSONL 路径（CLI/Web 入口传默认 ~/.asterwynd/ledger.jsonl）；
+        #: 配置该路径时 record 自动落盘、日预算操作前增量读取跨进程追加的条目。
+        self.ledger_path = (
+            str(Path(ledger_path).expanduser()) if ledger_path is not None else None
+        )
+        self._disk_offset = 0
+        self._known_seqs: set[int] = set()
+        # 启动即加载（仅预算启用时；limit=0 的既有调用保持零 I/O 兼容）。
+        if self.ledger_path is not None and self.daily_usd_limit > 0:
+            self._refresh_from_disk()
 
     def record(
         self,
@@ -296,8 +335,14 @@ class CostLedger:
             "ts": ts if ts is not None else self._now_datetime().isoformat(),
         }
         self._entries.append(entry)
+        self._pending_entries.append(entry)
         if cost is not None:
             self._total_cost += cost
+        if self.ledger_path is not None:
+            try:
+                self.flush(self.ledger_path)
+            except Exception:  # noqa: BLE001 - 落盘失败不得拖垮 LLM 循环
+                _logger.warning("Failed to persist ledger entry", exc_info=True)
 
     def total(self) -> float:
         return self._total_cost
@@ -355,7 +400,57 @@ class CostLedger:
         )
         return estimate.cost, estimate.known
 
+    def _refresh_from_disk(self) -> None:
+        """Incrementally ingest entries appended by other processes since last read.
+
+        Reads only the bytes after ``_disk_offset`` under the ledger's exclusive
+        lock, so cross-process / cross-invocation daily rollup sees every flushed
+        entry without re-reading the whole history.  Entries already known by
+        ``seq`` (e.g. our own auto-flushed entries) are skipped to avoid double
+        counting.
+        """
+        path = self.ledger_path
+        if not path:
+            return
+        p = Path(path)
+        if not p.exists():
+            return
+        lock = p.with_name(p.name + ".lock")
+        with exclusive_file_lock(lock):
+            if not p.exists():
+                return
+            size = p.stat().st_size
+            if size < self._disk_offset:
+                self._disk_offset = 0
+            if size <= self._disk_offset:
+                return
+            with p.open("rb") as handle:
+                handle.seek(self._disk_offset)
+                data = handle.read()
+                self._disk_offset = handle.tell()
+            for raw_line in data.splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    entry = json.loads(raw_line.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                seq = entry.get("seq")
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    if seq in self._known_seqs:
+                        continue
+                    self._known_seqs.add(seq)
+                self._entries.append(entry)
+                cost = entry.get("cost")
+                if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                    self._total_cost += cost
+                self._flushed_count = len(self._entries)
+
     def entries_for_day(self, day: date | datetime | str | None = None) -> list[dict]:
+        self._refresh_from_disk()
         day_key = self._normalize_day(day)
         return [e for e in self._entries if self._entry_day(e) == day_key]
 
@@ -432,19 +527,22 @@ class CostLedger:
         *,
         day: date | datetime | str | None = None,
         label: str | None = None,
+        requested_usd: float = 0.0,
     ) -> None:
-        """仅检查日预算当前是否已无余额（不预扣）；``0`` 上限 = 不限。"""
+        """检查日预算是否足以覆盖 ``requested_usd``（不预扣）；``0`` 上限 = 不限。"""
         if self.daily_usd_limit <= 0:
             return
         day_key = self._normalize_day(day)
         used = self.daily_cost_usd(day_key)
         reserved = self.reserved_usd(day_key)
-        if self.daily_usd_limit - used - reserved <= 1e-12:
+        requested = max(float(requested_usd or 0.0), 0.0)
+        remaining = self.daily_usd_limit - used - reserved
+        if remaining <= 1e-12 or requested > remaining + 1e-12:
             raise DailyBudgetExceeded(
                 day=day_key,
                 used_usd=used,
                 reserved_usd=reserved,
-                requested_usd=0.0,
+                requested_usd=requested,
                 limit_usd=self.daily_usd_limit,
                 label=label,
             )
@@ -495,9 +593,13 @@ class CostLedger:
         return reservation
 
     def release_daily_reservation(
-        self, reservation: BudgetReservation | str | None
+        self, reservation: BudgetReservation | str | list | tuple | None
     ) -> None:
         if reservation is None:
+            return
+        if isinstance(reservation, (list, tuple)):
+            for item in reservation:
+                self.release_daily_reservation(item)
             return
         rid = (
             reservation.reservation_id
@@ -586,41 +688,79 @@ class CostLedger:
             "unattributed": unattributed,
         }
 
-    def flush(self, path: str | Path) -> None:
+    def flush(self, path: str | Path | None = None) -> None:
         """Append entries recorded since the last flush to ``path`` as JSONL.
 
-        A ledger instance may be shared across loops (parent + subagent), each
-        flushing the same JSONL at run end. Keeping a ``_flushed_count`` cursor
-        ensures the same entry is never appended twice.
+        The append runs under the ledger's exclusive file lock and allocates a
+        monotonic ``seq`` via tail-reading the file (single allocator, issue
+        #339 不可逆点 #2), so concurrent CLI/Web processes never duplicate or
+        reorder sequence numbers.  The per-instance pending cursor ensures the
+        same entry is never appended twice by loops sharing a ledger.
         """
-        import json as _json
-
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        pending = self._entries[self._flushed_count:]
+        target = Path(path) if path is not None else (
+            Path(self.ledger_path) if self.ledger_path is not None else None
+        )
+        if target is None:
+            raise ValueError("flush requires a path")
+        pending = list(self._pending_entries)
         if not pending:
             return
-        with p.open("a", encoding="utf-8") as f:
-            for e in pending:
-                f.write(_json.dumps(e, ensure_ascii=False) + "\n")
-        self._flushed_count = len(self._entries)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock = target.with_name(target.name + ".lock")
+        with exclusive_file_lock(lock):
+            next_seq = last_jsonl_seq(target)
+            for entry in pending:
+                existing = entry.get("seq")
+                if isinstance(existing, int) and not isinstance(existing, bool):
+                    next_seq = max(next_seq, existing)
+                    self._known_seqs.add(existing)
+                else:
+                    next_seq += 1
+                    entry["seq"] = next_seq
+                    self._known_seqs.add(next_seq)
+            with target.open("a", encoding="utf-8") as handle:
+                for entry in pending:
+                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                handle.flush()
+        # Successfully persisted: drop only the flushed snapshot (new records
+        # that raced in during the sync block are impossible under asyncio, but
+        # slicing keeps the invariant explicit for threaded callers).
+        flushed_ids = {id(entry) for entry in pending}
+        self._pending_entries = [
+            entry for entry in self._pending_entries if id(entry) not in flushed_ids
+        ]
+        self._flushed_count = len(self._entries) - len(self._pending_entries)
 
     def load(self, path: str | Path) -> None:
         """Restore entries previously flushed to ``path``.
 
-        Loaded entries are already persisted, so ``_flushed_count`` advances
-        past them — a later flush only writes entries recorded after the load.
+        Loaded entries are already persisted, so they are not queued for a
+        later append (``_flushed_count`` advances past them).
         """
-        import json as _json
-
         p = Path(path)
         if not p.exists():
             return
         for line in p.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            e = _json.loads(line)
-            self._entries.append(e)
-            if e.get("cost") is not None:
-                self._total_cost += e["cost"]
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            seq = entry.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                if seq in self._known_seqs:
+                    continue
+                self._known_seqs.add(seq)
+            self._entries.append(entry)
+            if entry.get("cost") is not None:
+                self._total_cost += entry["cost"]
         self._flushed_count = len(self._entries)
+        if self.ledger_path is not None:
+            try:
+                if p.resolve() == Path(self.ledger_path).resolve():
+                    self._disk_offset = p.stat().st_size
+            except OSError:
+                pass

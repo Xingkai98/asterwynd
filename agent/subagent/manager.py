@@ -35,7 +35,7 @@ from agent.subagent.context import (
 from agent.subagent.snapshot import SubagentSnapshotStore
 from agent.subagent.workflow_store import WorkflowStore
 from agent.subagent.workflow_budget import WorkflowBudgetExceeded
-from agent.cost_tracker import DailyBudgetExceeded
+from agent.cost_tracker import DailyBudgetExceeded, estimate_call_reserve_usd
 
 if TYPE_CHECKING:
     from agent.config import AsterwyndConfig
@@ -218,6 +218,9 @@ class SubagentRunRecord:
     # Internal: set by the time-budget monitor *before* it cancels so the
     # cancelled-task handler records ``budget_exceeded`` instead of ``cancelled``.
     _budget_kill_reason: str | None = field(default=None, repr=False)
+    # Internal: daily-budget reservation held from dispatch until the run's
+    # first LLM call (or terminal cleanup). Not serialized in envelopes.
+    budget_reservation: object | None = field(default=None, repr=False)
 
     def to_result_dict(self) -> dict:
         """Parent/public run envelope（D7 的第三种表示，Q6）。
@@ -531,6 +534,10 @@ class SubAgentManager:
         # ``workflow-result-aggregation``): results live in their own subtree,
         # never in the checkpoint namespace (grill decision 1).
         self._workflow_stores: dict[str, WorkflowStore] = {}
+        #: Per-run daily-budget reservations held between dispatch and run
+        #: cleanup (queued/cancelled runs release them via ``_release_run_budget``).
+        self._run_budget_reservations: dict[str, object] = {}
+        self._dispatch_tool_tokens_cache: dict[AgentMode, int] = {}
 
     @property
     def max_concurrent_runs(self) -> int:
@@ -649,6 +656,134 @@ class SubAgentManager:
         checker = getattr(ledger, "check_daily_budget", None)
         if callable(checker):
             checker(label=label)
+
+    def _tool_schema_tokens(self, mode: AgentMode) -> int:
+        cached = self._dispatch_tool_tokens_cache.get(mode)
+        if cached is not None:
+            return cached
+        tokens = 0
+        try:
+            # Build the same registry surface as the real subagent loop (including
+            # the dynamically registered subagent/todo/background tools) so the
+            # dispatch estimate matches AgentLoop._estimate_call_reserve_usd().
+            loop = self._build_subagent_loop(mode)
+            schemas = loop.tool_registry.get_all_schemas()
+            tokens = len(str(schemas)) // 4
+        except Exception:  # noqa: BLE001 - 估算失败只按消息文本估算
+            tokens = 0
+        self._dispatch_tool_tokens_cache[mode] = tokens
+        return tokens
+
+    def _dispatch_prompt_tokens(
+        self,
+        task: str,
+        *,
+        session: SubagentSessionRecord | None = None,
+        mode: AgentMode | None = None,
+    ) -> int:
+        try:
+            from agent.context.sources import _render_system_prompt
+            from agent.memory.manager import _count_tokens
+        except Exception:  # pragma: no cover - defensive
+            _render_system_prompt = None  # type: ignore[assignment]
+
+            def _count_tokens(text: str) -> int:
+                return len(text) // 4
+        existing_texts: list[str] = []
+        if session is not None:
+            for message in getattr(session, "messages", []) or []:
+                content = getattr(message, "content", "")
+                if isinstance(content, str):
+                    existing_texts.append(content)
+        system_text = (
+            _render_system_prompt(str(self.workspace_policy.workspace_root))
+            if _render_system_prompt is not None
+            else ""
+        )
+        prompt_text = "\n".join([system_text, *existing_texts, str(task or "")])
+        try:
+            tokens = int(_count_tokens(prompt_text or " "))
+        except Exception:  # noqa: BLE001
+            tokens = len(prompt_text) // 4
+        return max(tokens, 1) + self._tool_schema_tokens(mode or self.parent_mode)
+
+    def estimate_dispatch_reserve_usd(
+        self,
+        task: str,
+        *,
+        session: SubagentSessionRecord | None = None,
+        mode: AgentMode | None = None,
+    ) -> float:
+        ledger = self.cost_ledger
+        if ledger is None:
+            return 0.0
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return 0.0
+        model = str(getattr(self.llm, "model", "unknown") or "unknown")
+        return estimate_call_reserve_usd(
+            model,
+            self._dispatch_prompt_tokens(task, session=session, mode=mode),
+            reserve_usd_per_call=float(
+                getattr(ledger, "reserve_usd_per_call", 0.0) or 0.0
+            ),
+        )
+
+    def check_dispatch_affordable(
+        self,
+        task: str,
+        *,
+        session: SubagentSessionRecord | None = None,
+        mode: AgentMode | None = None,
+        label: str | None = None,
+    ) -> None:
+        """Pre-dispatch estimate check (does not hold a reservation)."""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return
+        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode)
+        checker = getattr(ledger, "check_daily_budget", None)
+        if not callable(checker):
+            return
+        try:
+            checker(requested_usd=amount, label=label)
+        except TypeError:  # pragma: no cover - stub ledger compatibility
+            checker(label=label)
+
+    def reserve_dispatch_budget(
+        self,
+        task: str,
+        *,
+        session: SubagentSessionRecord | None = None,
+        mode: AgentMode | None = None,
+        label: str | None = None,
+    ):
+        ledger = self.cost_ledger
+        if ledger is None:
+            return None
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return None
+        reserver = getattr(ledger, "reserve_daily_usd", None)
+        if not callable(reserver):
+            return None
+        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode)
+        return reserver(amount, label=label or "subagent")
+
+    def _remember_run_reservation(self, run_id: str, reservation) -> None:
+        if reservation is not None:
+            self._run_budget_reservations[run_id] = reservation
+
+    def _release_run_budget(self, run_id: str) -> None:
+        reservation = self._run_budget_reservations.pop(run_id, None)
+        if reservation is None:
+            return
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        releaser = getattr(ledger, "release_daily_reservation", None)
+        if callable(releaser):
+            releaser(reservation)
 
     def check_workflow_budget_before_llm(self) -> None:
         """loop 调用 LLM 前的 workflow 四维预算 preflight（无 workflow 身份时无操作）。
@@ -773,23 +908,38 @@ class SubAgentManager:
         if session.active_run_id is not None:
             raise RuntimeError(f"subagent {subagent_id} already has an active run")
         self._check_admission()
+        reservation = self.reserve_dispatch_budget(
+            task,
+            session=session,
+            mode=session.mode,
+            label=f"subagent:{subagent_id}",
+        )
 
         budget_defaults = getattr(self.config, "subagents", None) if self.config else None
-        run = self._new_run(
-            session,
-            task,
-            max_tokens=(
-                max_tokens
-                if max_tokens is not None
-                else getattr(budget_defaults, "default_max_tokens", None)
-            ),
-            max_time_s=(
-                max_time_s
-                if max_time_s is not None
-                else getattr(budget_defaults, "default_max_time_s", None)
-            ),
-            edge=edge,
-        )
+        try:
+            run = self._new_run(
+                session,
+                task,
+                max_tokens=(
+                    max_tokens
+                    if max_tokens is not None
+                    else getattr(budget_defaults, "default_max_tokens", None)
+                ),
+                max_time_s=(
+                    max_time_s
+                    if max_time_s is not None
+                    else getattr(budget_defaults, "default_max_time_s", None)
+                ),
+                edge=edge,
+                budget_reservation=reservation,
+            )
+        except Exception:
+            if reservation is not None and self.cost_ledger is not None:
+                releaser = getattr(self.cost_ledger, "release_daily_reservation", None)
+                if callable(releaser):
+                    releaser(reservation)
+            raise
+        self._remember_run_reservation(run.run_id, reservation)
         await self._enqueue_run(session, run, wait=wait, timeout_s=timeout_s)
         return self._format_run_envelope(session.subagent_id, run)
 
@@ -819,22 +969,37 @@ class SubAgentManager:
         if snapshot is None:
             raise KeyError(f"no checkpoint found for run {run_id}")
         self._check_admission()
+        reservation = self.reserve_dispatch_budget(
+            task,
+            session=session,
+            mode=session.mode,
+            label=f"subagent-resume:{subagent_id}",
+        )
 
         budget_defaults = getattr(self.config, "subagents", None) if self.config else None
-        run = self._new_run(
-            session,
-            task,
-            max_tokens=(
-                max_tokens
-                if max_tokens is not None
-                else getattr(budget_defaults, "default_max_tokens", None)
-            ),
-            max_time_s=(
-                max_time_s
-                if max_time_s is not None
-                else getattr(budget_defaults, "default_max_time_s", None)
-            ),
-        )
+        try:
+            run = self._new_run(
+                session,
+                task,
+                max_tokens=(
+                    max_tokens
+                    if max_tokens is not None
+                    else getattr(budget_defaults, "default_max_tokens", None)
+                ),
+                max_time_s=(
+                    max_time_s
+                    if max_time_s is not None
+                    else getattr(budget_defaults, "default_max_time_s", None)
+                ),
+                budget_reservation=reservation,
+            )
+        except Exception:
+            if reservation is not None and self.cost_ledger is not None:
+                releaser = getattr(self.cost_ledger, "release_daily_reservation", None)
+                if callable(releaser):
+                    releaser(reservation)
+            raise
+        self._remember_run_reservation(run.run_id, reservation)
         # Reset the session transcript to system + the continue prompt; the
         # loop's resume path folds the snapshot history back in from the
         # checkpoint and the run worker appends the continue task.
@@ -858,6 +1023,7 @@ class SubAgentManager:
         max_tokens: int | None,
         max_time_s: float | None,
         edge: str | None = None,
+        budget_reservation: object | None = None,
     ) -> SubagentRunRecord:
         """Create and register a new run record for a session.
 
@@ -883,6 +1049,7 @@ class SubAgentManager:
             # （决策 6：``_new_run`` 时没有「上游节点」contextvar，推不出来）。
             graph_distance=current_graph_distance(),
             edge=edge,
+            budget_reservation=budget_reservation,
         )
         session.runs.append(run)
         return run
@@ -1016,6 +1183,7 @@ class SubAgentManager:
         never executed. Releasing a permit already released by ``_execute_run``
         is a no-op, so both paths are safe.
         """
+        self._release_run_budget(run_id)
         self._active_tasks.pop(run_id, None)
         self._permits.release(run_id)
         waiter = self._run_waiters.pop(run_id, None)
@@ -1076,6 +1244,7 @@ class SubAgentManager:
             and session.messages[-1].content == run.task
         ):
             session.messages.pop()
+        self._release_run_budget(run.run_id)
         waiter = self._run_waiters.pop(run.run_id, None)
         if waiter is not None:
             waiter.set()
@@ -1083,6 +1252,7 @@ class SubAgentManager:
 
     def _cleanup_queued_item(self, item: _QueueItem) -> None:
         """Release a skipped queue item's bookkeeping (waiter already set)."""
+        self._release_run_budget(item.run.run_id)
         waiter = self._run_waiters.pop(item.run.run_id, None)
         if waiter is not None:
             waiter.set()
@@ -1118,6 +1288,7 @@ class SubAgentManager:
         if run.status == "queued":
             # Q7：排队 run 不在 _active_tasks，惰性取消——标记终态 + 唤醒 waiter；
             # 该 run 仍占队列名额，worker 出队时跳过。
+            self._release_run_budget(run.run_id)
             self._mark_cancelled(session, run, TraceRecorder(task_id=session.subagent_id))
             waiter = self._run_waiters.pop(run.run_id, None)
             if waiter is not None:
@@ -1210,6 +1381,7 @@ class SubAgentManager:
             # task was created; the release is idempotent either way.
             await self._run_loop(session, run, trace, resume_snapshot)
         finally:
+            self._release_run_budget(run.run_id)
             self._permits.release(run.run_id)
             waiter = self._run_waiters.pop(run.run_id, None)
             if waiter is not None:
@@ -1239,6 +1411,7 @@ class SubAgentManager:
                 session_id=session.subagent_id,
                 run_id=run.run_id,
                 resume_snapshot=resume_snapshot,
+                budget_reservation=run.budget_reservation,
             )
             self._complete_run(session, run, result, trace)
         except BudgetExceededError as exc:
@@ -1342,6 +1515,7 @@ class SubAgentManager:
             web_search_config=config.tools.web_search if config else None,
             read_output_config=config.tools.read if config else None,
             sandbox=self._resolve_sandbox(),
+            cost_ledger=self.cost_ledger,
         )
         hooks = HookManager([TracingHook()])
         if budget is not None:
@@ -1364,7 +1538,7 @@ class SubAgentManager:
             llm=self.llm,
             tool_registry=registry,
             hooks=hooks,
-            memory=MemoryManager(max_tokens=80_000),
+            memory=MemoryManager(max_tokens=80_000, cost_ledger=self.cost_ledger),
             run_config=AgentRunConfig(mode=mode),
             subagent_manager=self,
             expose_subagent_tools=True,
@@ -1402,6 +1576,7 @@ class SubAgentManager:
         run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
+        self._release_run_budget(run.run_id)
         self._write_result_artifacts(session, run)
 
     def _write_result_artifacts(
@@ -1478,6 +1653,7 @@ class SubAgentManager:
         run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
+        self._release_run_budget(run.run_id)
 
     def _mark_cancelled(
         self,
@@ -1493,6 +1669,7 @@ class SubAgentManager:
         run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
+        self._release_run_budget(run.run_id)
 
     def _mark_budget_exceeded(
         self,
@@ -1534,6 +1711,7 @@ class SubAgentManager:
             )
         session.active_run_id = None
         session.status = "idle"
+        self._release_run_budget(run.run_id)
 
     def _snapshot_store(self) -> SubagentSnapshotStore:
         if self._snapshot_store_impl is None:

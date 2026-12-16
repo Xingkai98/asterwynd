@@ -34,7 +34,7 @@ from agent.openai_llm import OpenAILLM
 from agent.anthropic_llm import AnthropicLLM
 from agent.run_config import AgentMode, AgentRunConfig, ModePolicy, parse_agent_mode
 from agent.result import RunResult, StopReason
-from agent.cost_tracker import CostLedger, DailyBudgetExceeded
+from agent.cost_tracker import CostLedger, DailyBudgetExceeded, default_ledger_path
 from agent.subagent.manager import SubAgentManager
 from benchmarks.agent_runner import DEFAULT_TEMPLATE_PATTERN, WORKFLOW_MODES
 from agent.tools.factory import build_default_tool_registry, build_sandbox_from_config
@@ -269,6 +269,11 @@ def _build_agent_core(
     except RuntimeError as exc:
         raise ConfigError(str(exc)) from exc
 
+    cost_ledger = CostLedger(
+        daily_usd_limit=config.cost_budget.daily_usd,
+        reserve_usd_per_call=config.cost_budget.reserve_usd_per_call,
+        ledger_path=default_ledger_path(),
+    )
     registry = build_default_tool_registry(
         policy=workspace_policy,
         mode_policy=ModePolicy(
@@ -288,6 +293,7 @@ def _build_agent_core(
         read_output_config=config.tools.read,
         llm=llm,
         sandbox=sandbox,
+        cost_ledger=cost_ledger,
     )
 
     hooks = HookManager([
@@ -296,11 +302,7 @@ def _build_agent_core(
         TokenBudgetHook(budget=80_000),
     ])
 
-    memory = MemoryManager(max_tokens=80_000)
-    cost_ledger = CostLedger(
-        daily_usd_limit=config.cost_budget.daily_usd,
-        reserve_usd_per_call=config.cost_budget.reserve_usd_per_call,
-    )
+    memory = MemoryManager(max_tokens=80_000, cost_ledger=cost_ledger)
     subagent_manager = SubAgentManager(
         llm=llm,
         config=config,

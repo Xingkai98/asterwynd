@@ -41,3 +41,14 @@
 - [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s1-cost-gates/`，确认 backlog 不引用已归档 change。
 - [x] 5.4 用归档目录名重建 grill / grill-adversarial / building 三份 witnessloop manifest；同步修复 S0 三份 manifest 在当前 revision 的哈希/绑定漂移。
 - [ ] 5.5 (post-merge) PR 合入后为 issue #352 补完成说明 comment 并关闭，确认本地 master 快进、active change 目录不存在、backlog 干净。
+
+## 6. 独立审阅 findings 修复（2026-12-16）
+
+- [x] 6.1 [H1] CostLedger 持久化 `ledger_path` 启动加载、record 自动落盘、`_refresh_from_disk` 跨进程增量日 rollup、`agent/file_lock.py` 独占锁 + 尾读 `seq` 单一 allocator；`WorkflowStore.append_event` 同步分配 `seq`；CLI/Web 注入默认 ledger 路径；测试覆盖重启加载、跨进程并发 seq、workflow event seq。
+- [x] 6.2 [H2] `WorkflowScheduler` 将 foreach 项与运行中节点的 `DailyBudgetExceeded` / `budget_exceeded` daily reason 统一收敛为 `status="budget_exceeded"` envelope（`budget.exceeded=true`、`exceeded_dimension="daily_usd"`、`budget.reason`），不再落成 `failed` / `all foreach items failed`；含 foreach 与单节点中途触发回归。
+- [x] 6.3 [H3] 修正 S1 grill/review 证据描述为真实 self-review（`review_status=pending-independent-review`，manifest reviewer/author 使用同一真实 worker id）；独立零记忆审阅留待主控执行并绑定真实证据，不伪造。
+- [x] 6.4 [M4] `AgentLoop.run` / Web / `SubAgentManager` 准入 / `WorkflowScheduler._dispatch` 在 run_started、用户消息、run record、节点启动前估算并 `reserve_daily_usd`；不足直接拒绝且无半初始化副作用；run 预扣复用/补扣/释放（含队列取消清理）。
+- [x] 6.5 [M5] 新增 `agent/llm_budget.py::call_chat_with_budget`，将上下文压缩 summarizer、记忆 review `LLMMemoryReviewer`、`MemoryDedupJudge`、workflow aggregator、`PublishBusMessage` 摘要、SaveMemory judge 与 `MemoryManager` 全部接入预算预扣/记账/释放。
+- [x] 6.6 [N6] `_parse_non_negative_float` / `_parse_positive_float` 与 `CostLedger` 拒绝 `.nan`/`.inf` 非有限预算配置并加测试。
+- [x] 6.7 [N7] 补齐上述路径测试（`tests/agent/test_supervisor_s1_cost_gate.py`、`tests/web_tests/test_supervisor_s1_cost_gate.py`、`tests/agent/subagent/test_supervisor_s1_workflow_budget.py`、`tests/agent/test_supervisor_s1_loop_external_budget.py`、`tests/agent/test_config.py`）。
+- [x] 6.8 重跑相关测试、全量 pytest、OpenSpec strict validate、瘦 checker 与 witnessloop check 并如实记录结果（含 pending independent review 导致的预期证据门禁状态）。

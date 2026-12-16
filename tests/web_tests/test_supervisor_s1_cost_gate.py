@@ -200,3 +200,60 @@ async def test_web_daily_budget_is_global_across_runs(tmp_path: Path, monkeypatc
     assert "daily USD budget exceeded" in error["data"]["message"]
     assert llm.call_count == 1
     assert session2.messages == []
+
+
+@pytest.mark.asyncio
+async def test_web_startup_loads_persisted_ledger_and_rejects_over_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    ledger_path = tmp_path / ".asterwynd" / "ledger.jsonl"
+    seed = CostLedger(ledger_path=ledger_path)
+    seed.record("gpt-4o", 1_000_000, 0, session_id="old-cli", phase="building")  # $2.50
+
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.5))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    assert manager.cost_ledger.daily_cost_usd() >= 2.5
+
+    llm = ScriptedLLM([LLMResponse(content="must not run")], model="gpt-4o-mini")
+    session = manager.create_session(llm)
+    events: list[dict] = []
+
+    async def collect(event):
+        events.append(event)
+
+    await manager.run_session(session, "hi", ws_send=collect)
+    error = next(e for e in events if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert llm.call_count == 0
+    assert session.messages == []
+
+
+@pytest.mark.asyncio
+async def test_web_pre_dispatch_estimate_rejects_without_side_effects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """剩余额度 >0 但不足以覆盖估算调用：不得写用户消息/发 run_started/调 LLM。"""
+    _isolate_home(monkeypatch, tmp_path)
+    config = AsterwyndConfig(cost_budget=CostBudgetConfig(daily_usd=0.01))
+    manager = SessionManager(config=config, workspace_root=tmp_path)
+    ledger = manager.cost_ledger
+    # Leave only $0.0001 below the cap (below the ~$0.0018 prompt reserve).
+    ledger.record("gpt-4o-mini", 66_000, 0, session_id="seed", phase="building")
+    assert ledger.available_usd() == pytest.approx(0.0001, abs=1e-9)
+
+    llm = ScriptedLLM([LLMResponse(content="must not run")], model="gpt-4o-mini")
+    session = manager.create_session(llm)
+    events: list[dict] = []
+
+    async def collect(event):
+        events.append(event)
+
+    await manager.run_session(session, "hi", ws_send=collect)
+    error = next(e for e in events if e["type"] == "error")
+    assert error["data"]["code"] == "daily_usd_budget_exceeded"
+    assert events[-1]["data"]["stop_reason"] == "error"
+    assert llm.call_count == 0
+    assert session.messages == []
+    assert not any(e["type"] == "run_started" for e in events)
+    assert ledger.reserved_usd() == 0.0

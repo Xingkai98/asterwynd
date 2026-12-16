@@ -685,7 +685,13 @@ class WorkflowScheduler:
         if llm is None:
             return None
         try:
-            return LLMSummarizer(llm)
+            return LLMSummarizer(
+                llm,
+                cost_ledger=getattr(self.manager, "cost_ledger", None),
+                session_id=f"workflow:{self.workflow_id}",
+                phase="workflow_aggregation",
+                tool_name="WorkflowAggregator",
+            )
         except Exception:  # noqa: BLE001 - 汇聚器构造失败不该拖垮调度
             return None
 
@@ -860,6 +866,8 @@ class WorkflowScheduler:
             # D1/Q4（审阅员修订）：预算超限**不得逃出 run()**——映射为
             # stop_new + drain + envelope，父 agent 拿到的是 envelope 而非异常。
             self._mark_budget_stop(exc.dimension)
+        except DailyBudgetExceeded as exc:
+            self._note_daily_budget(exc)
         finally:
             await self._teardown()
             # 快照必须早于 ``release_workflow_bucket``（Q2/Confirmed Decision 7）：
@@ -1109,18 +1117,60 @@ class WorkflowScheduler:
         """
         self._raise_if_budget_exceeded(now=time.time())
 
+    @staticmethod
+    def _is_daily_budget_reason(reason: object) -> bool:
+        text = str(reason or "")
+        return (
+            "daily USD budget exceeded" in text
+            or "daily_usd_budget_exceeded" in text
+        )
+
+    def _note_daily_budget(self, exc: DailyBudgetExceeded) -> None:
+        self._note_daily_budget_reason(str(exc), detail=exc.to_dict())
+
+    def _note_daily_budget_reason(
+        self, reason: str, *, detail: dict | None = None
+    ) -> None:
+        if self._budget_detail is None:
+            self._budget_detail = reason
+            self._diagnostics["daily_budget"] = detail or {
+                "reason": "daily_usd_budget_exceeded",
+                "message": reason,
+            }
+        self._mark_budget_stop("daily_usd")
+
+    def _dispatch_estimate_task(self, node: WorkflowNode) -> str:
+        """Cheap task text for pre-dispatch budget estimation (no side effects)."""
+        spec = self._spec
+        goal = spec.goal if spec is not None else ""
+        base = node.task or (
+            f"Aggregate the results of {goal or 'the workflow'}."
+            if node.kind == "aggregate"
+            else ""
+        )
+        if goal and goal not in base:
+            return f"{base}\n\nOverall goal: {goal}"
+        return base
+
     def _check_daily_budget_before_dispatch(self, state: NodeState) -> bool:
-        """分派前检查全局 USD 日预算；不足时置 stop_new 并返回 False。"""
-        ledger = getattr(self.manager, "cost_ledger", None)
-        checker = getattr(ledger, "check_daily_budget", None)
-        if not callable(checker):
-            return True
+        """分派前做日预算估算检查；不足时置 stop_new 并返回 False（不启动节点）。"""
+        label = f"workflow:{self.workflow_id}:{state.node.id}"
+        manager = self.manager
+        checker_affordable = getattr(manager, "check_dispatch_affordable", None)
         try:
-            checker(label=f"workflow:{self.workflow_id}:{state.node.id}")
+            if callable(checker_affordable):
+                checker_affordable(
+                    self._dispatch_estimate_task(state.node),
+                    mode=state.node.mode,
+                    label=label,
+                )
+                return True
+            ledger = getattr(manager, "cost_ledger", None)
+            checker = getattr(ledger, "check_daily_budget", None)
+            if callable(checker):
+                checker(label=label)
         except DailyBudgetExceeded as exc:
-            self._budget_detail = str(exc)
-            self._diagnostics["daily_budget"] = exc.to_dict()
-            self._mark_budget_stop("daily_usd")
+            self._note_daily_budget(exc)
             return False
         return True
 
@@ -1781,6 +1831,9 @@ class WorkflowScheduler:
             # 终态（根节点 ``budget_exceeded``、其余 ``blocked``）。
             self._mark_budget_stop(exc.dimension)
             self._apply_budget_exhausted_status(state, reason=str(exc))
+        except DailyBudgetExceeded as exc:
+            self._note_daily_budget(exc)
+            self._apply_budget_exhausted_status(state, reason=str(exc))
         except Exception as exc:  # noqa: BLE001 - 节点失败不 fail-fast（D4）
             state.status = "failed"
             state.error = f"{type(exc).__name__}: {exc}"
@@ -1877,7 +1930,9 @@ class WorkflowScheduler:
         state.summary = envelope.get("summary", "") or ""
         state.reason = envelope.get("reason")
         self._release(1)
-        self._apply_run_status(state, envelope["status"])
+        self._apply_run_status(
+            state, envelope["status"], reason=envelope.get("reason")
+        )
 
     async def _execute_aggregate(self, state: NodeState) -> None:
         node = state.node
@@ -1902,7 +1957,9 @@ class WorkflowScheduler:
             for slot in node.outputs:
                 state.slots[slot] = state.summary or merged
             self._release(1)
-            self._apply_run_status(state, envelope["status"])
+            self._apply_run_status(
+                state, envelope["status"], reason=envelope.get("reason")
+            )
             return
         # collect：纯逻辑聚合，不产生 run（completed 只数真实 run）。没有下游 LLM run
         # 来消化拼接结果，所以 D5 的 workflow 级汇聚器正是这里的压缩点：把多份贡献交给
@@ -1999,21 +2056,38 @@ class WorkflowScheduler:
         envelopes = await asyncio.gather(*tasks, return_exceptions=True)
         summaries: list[str] = []
         failures = 0
+        daily_budget_reason: str | None = None
         for index, envelope in enumerate(envelopes):
             if isinstance(envelope, BaseException):
                 if isinstance(envelope, asyncio.CancelledError):
                     state.status = "cancelled"
                     return
+                if isinstance(envelope, DailyBudgetExceeded):
+                    self._note_daily_budget(envelope)
+                    daily_budget_reason = str(envelope)
+                    summaries.append("")
+                    continue
                 summaries.append("")
                 failures += 1
                 continue
             state.subagent_ids.append(envelope["subagent_id"])
-            state.run_ids.append(envelope["run_id"])
+            state.run_ids.append(envelope.get("run_id") or "")
             summaries.append(envelope.get("summary", "") or "")
+            reason = envelope.get("reason")
+            if envelope.get("status") == "budget_exceeded" and self._is_daily_budget_reason(reason):
+                self._note_daily_budget_reason(reason or "")
+                daily_budget_reason = reason or self._budget_detail
             if envelope["status"] != "completed":
                 failures += 1
         state.runs = len(items)
         state.summary = "\n".join(summaries)
+        if (
+            daily_budget_reason is not None
+            or (self._budget_stop and self._budget_dimension == "daily_usd")
+        ):
+            state.reason = daily_budget_reason or self._budget_detail
+            self._apply_budget_exhausted_status(state, reason=state.reason)
+            return
         if items and failures == len(items):
             state.status = "failed"
             state.reason = "all foreach items failed"
@@ -2087,13 +2161,19 @@ class WorkflowScheduler:
             exc = task.exception()
             if isinstance(exc, asyncio.CancelledError):
                 status = "cancelled"
-            elif isinstance(exc, (GraphRecursionError, WorkflowBudgetExceeded)):
+            elif isinstance(
+                exc, (GraphRecursionError, WorkflowBudgetExceeded, DailyBudgetExceeded)
+            ):
                 status = "cancelled"
             elif exc is not None:
                 status = "failed"
             else:
                 envelope = task.result()
-                if envelope.get("status") != "completed":
+                if envelope.get("status") == "budget_exceeded" and self._is_daily_budget_reason(
+                    envelope.get("reason")
+                ):
+                    status = "cancelled"
+                elif envelope.get("status") != "completed":
                     status = "failed"
         if status == "completed":
             state.items_completed += 1
@@ -2292,8 +2372,27 @@ class WorkflowScheduler:
         # 该 set 与既有 4 个身份 contextvar 同形态（本函数是调度器 task 内被 await 的
         # 普通协程），故带 ``finally reset`` 是安全的；执行点 ``_execute_run_in_context``
         # 则**不能** reset（跨 context teardown 会抛 ``ValueError``）。
-        token_ceiling = set_mode_ceiling(manager.effective_mode(node.mode))
+        effective_mode = manager.effective_mode(node.mode)
+        token_ceiling = set_mode_ceiling(effective_mode)
+        subagent_id: str | None = None
         try:
+            checker_affordable = getattr(manager, "check_dispatch_affordable", None)
+            if callable(checker_affordable):
+                try:
+                    checker_affordable(
+                        task,
+                        mode=effective_mode,
+                        label=f"workflow:{self.workflow_id}:{node.id}",
+                    )
+                except DailyBudgetExceeded as exc:
+                    self._note_daily_budget(exc)
+                    return {
+                        "subagent_id": "",
+                        "run_id": "",
+                        "status": "budget_exceeded",
+                        "summary": "",
+                        "reason": str(exc),
+                    }
             subagent_id = reuse_state.subagent_id if reuse_state and reuse_state.subagent_id else None
             if subagent_id is None:
                 created = manager.create_subagent(
@@ -2304,16 +2403,26 @@ class WorkflowScheduler:
                 subagent_id = created["subagent_id"]
                 if reuse_state is not None:
                     reuse_state.subagent_id = subagent_id
-            launched = await manager.run_subagent(
-                subagent_id=subagent_id,
-                task=task,
-                wait=False,
-                max_tokens=node.max_tokens,
-                max_time_s=node.max_time_s,
-                # edge 在**调度器派发点**算出（决策 6：``_new_run`` 没有「上游节点」
-                # contextvar，推不出来）；foreach 展开项复用容器节点的数据入边。
-                edge=self._edge_for(node.id),
-            )
+            try:
+                launched = await manager.run_subagent(
+                    subagent_id=subagent_id,
+                    task=task,
+                    wait=False,
+                    max_tokens=node.max_tokens,
+                    max_time_s=node.max_time_s,
+                    # edge 在**调度器派发点**算出（决策 6：``_new_run`` 没有「上游节点」
+                    # contextvar，推不出来）；foreach 展开项复用容器节点的数据入边。
+                    edge=self._edge_for(node.id),
+                )
+            except DailyBudgetExceeded as exc:
+                self._note_daily_budget(exc)
+                return {
+                    "subagent_id": subagent_id or "",
+                    "run_id": "",
+                    "status": "budget_exceeded",
+                    "summary": "",
+                    "reason": str(exc),
+                }
         finally:
             reset_mode_ceiling(token_ceiling)
             reset_bus(token_bus)
@@ -2391,16 +2500,21 @@ class WorkflowScheduler:
         if reuse_state is not None and hasattr(reuse_state, "failure_count"):
             reuse_state.failure_count = count
 
-    def _apply_run_status(self, state: NodeState, status: str) -> None:
+    def _apply_run_status(
+        self, state: NodeState, status: str, *, reason: str | None = None
+    ) -> None:
         state.runs += 1
         if status == "completed":
             state.status = "completed"
         elif status == "cancelled":
             state.status = "cancelled"
             state.reason = state.reason or "cancelled"
+        elif status == "budget_exceeded" and self._is_daily_budget_reason(reason):
+            self._note_daily_budget_reason(reason or "")
+            self._apply_budget_exhausted_status(state, reason=reason)
         else:
             state.status = "failed"
-            state.reason = state.reason or status
+            state.reason = state.reason or reason or status
 
     # -- best_effort 截止时间 -------------------------------------------------
 

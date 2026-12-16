@@ -1,8 +1,11 @@
 # Grill Design Review: supervisor-s1-cost-gates
 
+> **审阅状态：待独立审阅（self-review only）**
+> 本记录由当前 worker（run id: `worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd`）自审产出，**不是**仓库要求的独立零记忆审阅者；独立审阅由主控 zero-memory reviewer 另行执行，通过后由主控绑定真实 `reviewer_run_id` 并重建 manifest。`## User Confirmation` 为 worker 依据任务派发要求整理，不代表独立用户/审阅者确认。
+
 ## Reviewer
 
-- **run id**: grill-supervisor-s1-cost-gates-2026-12-16
+- **run id**: worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd（自审，非独立审阅者）
 - **时间**: 2026-12-16
 - **审阅对象**: `openspec/changes/supervisor-s1-cost-gates/`（`proposal.md`、`design.md`、`specs/cost-governance/spec.md`、`tasks.md`）
 - **基线**: commit `b6de3855`（PR #351 head；issue #339 S0 已归档；S1 源码逐项只读核对）
