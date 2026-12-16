@@ -1351,16 +1351,49 @@ class AgentLoop:
         label = f"llm_call:{self.runtime_state.current_mode.value}"
         if existing is None:
             return reserver(amount, label=label)
-        reservations = [existing]
-        covered = (
-            float(getattr(existing, "amount_usd", 0.0) or 0.0)
-            if getattr(existing, "enforced", True)
-            else 0.0
-        )
+        existing_items = existing if isinstance(existing, (list, tuple)) else [existing]
+        active_items: list = []
+        covered = 0.0
+        for item in existing_items:
+            active_amount = self._active_reservation_amount(ledger, item)
+            if active_amount > 0:
+                active_items.append(item)
+                covered += active_amount
         shortfall = max(amount - covered, 0.0)
-        if shortfall > 1e-12:
-            reservations.append(reserver(shortfall, label=label))
-        return reservations
+        if shortfall > 1e-12 or not active_items:
+            active_items.append(
+                reserver(shortfall if active_items else amount, label=label)
+            )
+        return active_items
+
+    @staticmethod
+    def _active_reservation_amount(ledger, reservation) -> float:
+        """Coverage from ``reservation`` only if it is still live in ``ledger``.
+
+        A released/stale token (e.g. after a wait timeout race) has no value;
+        otherwise the loop would skip preflight reserve and bypass the daily cap.
+        """
+        if reservation is None:
+            return 0.0
+        if not bool(getattr(reservation, "enforced", True)):
+            return 0.0
+        amount = float(getattr(reservation, "amount_usd", 0.0) or 0.0)
+        if amount <= 0:
+            return 0.0
+        checker = getattr(ledger, "reservation_active", None)
+        if callable(checker):
+            try:
+                if not checker(reservation):
+                    return 0.0
+            except Exception:  # noqa: BLE001 - conservative fallback
+                return 0.0
+        else:
+            reservations = getattr(ledger, "_reservations", None)
+            if isinstance(reservations, dict):
+                rid = getattr(reservation, "reservation_id", None)
+                if rid is not None and rid not in reservations:
+                    return 0.0
+        return amount
 
     def _estimate_call_reserve_usd(self, messages, tools) -> float:
         """估算一次调用要预扣的 USD：prompt token 成本 + 配置的固定预留额。"""

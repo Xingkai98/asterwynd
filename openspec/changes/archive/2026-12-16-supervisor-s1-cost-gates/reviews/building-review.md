@@ -45,6 +45,15 @@
 | NIT 自定义 memory review usage 不落账 / 默认 SubAgentManager 无 ledger / legacy 尾行与 flush 重试 seq / limit=0 不加载与 bill/total 不刷新 / 测试补齐 | 已修复 | `MemoryReviewService.record_usage` 默认落账 + 内置 `_record_budgeted_usage` 防重复；`AgentLoop` 默认 manager 继承 ledger；`file_lock.py` 跳过 legacy 尾行，`flush` 副本分配 seq 重试安全；`CostLedger` 无条件启动加载且 `total()`/`bill()` refresh；新增 `WorkflowStore` 多进程 seq、多 item foreach、Web resume、ledger refresh/retry/legacy、ephemeral、custom review 等回归测试。 |
 
 
+## 第三轮独立复审 findings 修复（worker 自检记录，仍待独立审阅）
+
+> 以下 loopback 为第三轮独立复审 findings 的 worker 修复记录，仍不是独立审阅结论；`## 闭环出口` 保持「待独立审阅」。
+
+- **MEDIUM wait 超时预扣所有权**：`run_subagent(wait=True, timeout_s)` 超时（`TimeoutError`）不再被通用异常分支释放仍在排队/运行 run 的 reservation；`_handle_enqueue_failure` 依据 run 是否仍被 `_pending`/`_active_tasks` 跟踪决定保留还是回滚。`CostLedger.reservation_active` + `AgentLoop._active_reservation_amount` 让 loop preflight 只把活跃凭证计入 covered，已释放凭证触发重新预扣/拒绝。测试：`test_run_subagent_wait_timeout_keeps_live_reservation_until_run_ends`、`test_loop_does_not_treat_released_reservation_as_covered`。
+- **NIT resume 入队异常回滚**：`resume_subagent` 的 `_enqueue_run` 异常经同一 `_handle_enqueue_failure` 释放 reservation、移除未被跟踪的悬空 run 并复位 session 状态。测试：`test_resume_subagent_enqueue_failure_releases_reservation`。
+- **NIT tasks 5.1 表述**：改为 worker 自审记录且 `## 闭环出口` 如实保持待独立审阅（非 PASS）。
+
+
 ## 遗留 / 未做项（如实登记）
 
 - 独立零记忆审阅（设计 grill / 对抗 / 实现后 building review）尚未由主控执行；本轮只修正真实性与 code findings，不冒充独立审阅。

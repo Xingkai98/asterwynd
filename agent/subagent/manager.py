@@ -798,6 +798,47 @@ class SubAgentManager:
         if callable(releaser):
             releaser(reservation)
 
+    def _run_is_tracked_live(self, run_id: str) -> bool:
+        """True while ``run_id`` is queued or executing in this manager."""
+        if run_id in self._active_tasks:
+            return True
+        return any(item.run.run_id == run_id for item in self._pending)
+
+    def _handle_enqueue_failure(
+        self, session: SubagentSessionRecord, run: SubagentRunRecord
+    ) -> None:
+        """Handle an exception escaping ``_enqueue_run``.
+
+        ``run_subagent(wait=True, timeout_s=...)`` raises ``TimeoutError`` when
+        the caller's wait expires; the run itself keeps queued/running and MUST
+        keep its reservation (ownership transfers to the live run, whose
+        terminal cleanup releases it).  Only a genuinely unqueued/dangling run
+        is rolled back here.
+        """
+        if run.status in TERMINAL_RUN_STATUSES:
+            # Normal terminal cleanup already released its reservation.
+            self._release_run_budget(run.run_id)
+            return
+        if self._run_is_tracked_live(run.run_id):
+            return
+        self._release_run_budget(run.run_id)
+        if session.active_run_id == run.run_id:
+            session.active_run_id = None
+            session.status = "idle"
+        try:
+            session.runs.remove(run)
+        except ValueError:
+            pass
+        if (
+            session.messages
+            and session.messages[-1].role == "user"
+            and session.messages[-1].content == run.task
+        ):
+            session.messages.pop()
+        waiter = self._run_waiters.pop(run.run_id, None)
+        if waiter is not None:
+            waiter.set()
+
     def _discard_empty_subagent(self, subagent_id: str) -> bool:
         """Rollback a just-created session that never got a run.
 
@@ -979,8 +1020,8 @@ class SubAgentManager:
         self._remember_run_reservation(run.run_id, reservation)
         try:
             await self._enqueue_run(session, run, wait=wait, timeout_s=timeout_s)
-        except Exception:
-            self._release_run_budget(run.run_id)
+        except BaseException:
+            self._handle_enqueue_failure(session, run)
             raise
         return self._format_run_envelope(session.subagent_id, run)
 
@@ -1047,13 +1088,17 @@ class SubAgentManager:
         session.messages = [
             system_message("你是一个受限的子 agent。按任务目标完成工作并汇报结果。")
         ]
-        await self._enqueue_run(
-            session,
-            run,
-            wait=wait,
-            timeout_s=timeout_s,
-            resume_snapshot=snapshot,
-        )
+        try:
+            await self._enqueue_run(
+                session,
+                run,
+                wait=wait,
+                timeout_s=timeout_s,
+                resume_snapshot=snapshot,
+            )
+        except BaseException:
+            self._handle_enqueue_failure(session, run)
+            raise
         return self._format_run_envelope(session.subagent_id, run)
 
     def _new_run(

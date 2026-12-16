@@ -142,3 +142,10 @@
   - `AgentLoop` 默认构造的 `SubAgentManager` 继承 `cost_ledger`（显式注入的 manager 自带账本不覆盖）。
   - `agent/file_lock.py` 尾读跳过尾部无 `seq` legacy 行并返回最近正向 seq；`CostLedger.flush` 在副本上分配 seq，写失败重试在锁内按最新尾号重新分配，避免与其他进程冲突。
   - 补回归：`WorkflowStore` 多进程并发 seq、多 item foreach 部分拒绝状态、Web resume 预扣、limit=0 启动加载/bill/total refresh、flush retry、legacy tail、ephemeral 不落 home ledger、默认 manager 继承 ledger、自定义 memory review usage 落账。
+
+
+## Review Fix Round 3（2026-12-16，第三轮独立复审 findings 修复）
+
+- **[MEDIUM] wait 超时不提前释放仍在运行 run 的预扣**：`run_subagent(wait=True, timeout_s)` 的超时只让等待方离开，run 仍可能在排队/运行；`_enqueue_run` 异常走 `_handle_enqueue_failure`，仅当 run 不在 `_pending`/`_active_tasks` 等活跃跟踪集合时才释放预扣并回滚悬空 run。活跃 run 继续持有预扣，首轮 loop 复用它，终止清理负责最终释放。`CostLedger.reservation_active` 校验凭证是否仍在本账本 `_reservations` 中；`AgentLoop._active_reservation_amount` 只把活跃 enforced 凭证计入 covered，已释放/失效凭证会触发完整补扣或 `DailyBudgetExceeded`，不再绕过预扣。
+- **[NIT] `resume_subagent` 入队异常回滚**：与 `run_subagent` 共用 `_handle_enqueue_failure`；入队抛出异常且 run 未被活跃跟踪时释放 reservation、移除悬空 run record 并复位 session 状态，活跃 run 的超时/取消则保留预扣。
+- **[NIT] 任务 5.1 如实表述**：`tasks.md` 5.1 改为 worker 自审记录并明确 `## 闭环出口` 仍为「待独立审阅」而非 PASS；独立审阅证据继续保持 pending，等待主控执行 final 独立复审并按真实审阅者标识/报告绑定。

@@ -314,3 +314,108 @@ async def test_foreach_partial_budget_rejection_counts_only_real_runs(tmp_path) 
     assert all(fan.get("subagent_ids", []))
     assert len(manager._sessions) == 1
     assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_run_subagent_wait_timeout_keeps_live_reservation_until_run_ends(
+    tmp_path,
+) -> None:
+    import asyncio
+
+    ledger = CostLedger(daily_usd_limit=10.0, now_fn=_clock)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedLLM:
+        model = "gpt-4o-mini"
+
+        async def chat(self, messages, tools=None, model="gpt-4o"):
+            started.set()
+            await release.wait()
+            return LLMResponse(
+                content="done",
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=10, output_tokens=10),
+            )
+
+    manager = _manager(tmp_path, GatedLLM(), ledger)
+    first = manager.create_subagent(name="first")
+    first_run = await manager.run_subagent(
+        subagent_id=first["subagent_id"], task="hold slot", wait=False
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    second = manager.create_subagent(name="second")
+    with pytest.raises(TimeoutError):
+        await manager.run_subagent(
+            subagent_id=second["subagent_id"],
+            task="queued run",
+            wait=True,
+            timeout_s=0.05,
+        )
+    queued_run = manager._sessions[second["subagent_id"]].runs[-1]
+    assert queued_run.run_id in manager._run_budget_reservations
+    assert queued_run.budget_reservation is not None
+    assert ledger.reservation_active(queued_run.budget_reservation) is True
+    assert ledger.reserved_usd() > 0
+
+    release.set()
+    await manager.get_subagent_run(
+        subagent_id=first["subagent_id"],
+        run_id=first_run["run_id"],
+        wait=True,
+        timeout_s=3,
+    )
+    await manager.get_subagent_run(
+        subagent_id=second["subagent_id"],
+        run_id=queued_run.run_id,
+        wait=True,
+        timeout_s=3,
+    )
+    assert ledger.reserved_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_resume_subagent_enqueue_failure_releases_reservation(
+    tmp_path, monkeypatch
+) -> None:
+    from agent.message import Message
+    from agent.session import SessionSnapshot
+    from agent.subagent.snapshot import SubagentSnapshotStore
+
+    ledger = CostLedger(daily_usd_limit=10.0, now_fn=_clock)
+    manager = _manager(tmp_path, CountingLLM(), ledger)
+    snapshot = SessionSnapshot(
+        schema_version="1.0",
+        session_id="run-resume1",
+        created_at="",
+        updated_at="",
+        messages=[
+            Message(role="user", content="inspect repo"),
+            Message(role="assistant", content="working"),
+        ],
+        mode=AgentMode.BUILD,
+        todos=[],
+        active_skills=[],
+        run_id="run-resume1",
+        iteration=1,
+    )
+    SubagentSnapshotStore.for_workspace(tmp_path).save(snapshot)
+    created = manager.create_subagent(name="resume-target")
+    session = manager._sessions[created["subagent_id"]]
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("enqueue failed")
+
+    monkeypatch.setattr(manager, "_enqueue_run", boom)
+    with pytest.raises(RuntimeError, match="enqueue failed"):
+        await manager.resume_subagent(
+            subagent_id=created["subagent_id"],
+            task="continue",
+            run_id="run-resume1",
+            wait=False,
+        )
+    assert manager._run_budget_reservations == {}
+    assert ledger.reserved_usd() == 0.0
+    assert session.runs == []
+    assert session.active_run_id is None

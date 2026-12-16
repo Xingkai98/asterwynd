@@ -674,6 +674,28 @@ class CostLedger:
         )
         self._reservations.pop(rid, None)
 
+    def reservation_active(
+        self, reservation: BudgetReservation | str | list | tuple | None
+    ) -> bool:
+        """Whether ``reservation`` still names a live enforced hold in this ledger.
+
+        A caller may keep a stale ``BudgetReservation`` object after timeout /
+        cleanup released it; callers such as AgentLoop preflight must not treat
+        such an object as covered budget.
+        """
+        if reservation is None:
+            return False
+        if isinstance(reservation, (list, tuple)):
+            return all(self.reservation_active(item) for item in reservation)
+        if isinstance(reservation, BudgetReservation):
+            if not reservation.enforced:
+                return False
+            rid = reservation.reservation_id
+        else:
+            rid = str(reservation)
+        active = self._reservations.get(rid)
+        return active is not None and bool(getattr(active, "enforced", True))
+
     def bill(self, *, workflow_id: str | None = None) -> dict:
         """Return per-dimension aggregation.
 

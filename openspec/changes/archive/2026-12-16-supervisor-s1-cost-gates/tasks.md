@@ -36,7 +36,7 @@
 
 ## 5. 审阅与收尾
 
-- [x] 5.1 reviewer 自审修复：记录 `reviews/building-review.md`（逐任务验证、修复项、`## 闭环出口` 为 PASS）。
+- [x] 5.1 worker 自审修复：记录 `reviews/building-review.md`（逐任务验证与修复项）；独立零记忆审阅尚未完成，`## 闭环出口` 如实保持「待独立审阅」而非 PASS，待主控独立复审通过后绑定真实审阅证据。
 - [x] 5.2 同步 `openspec/specs/cost-governance/spec.md` 正式规格并写入 `workflow-events.jsonl` 受保护路径事件。
 - [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s1-cost-gates/`，确认 backlog 不引用已归档 change。
 - [x] 5.4 用归档目录名重建 grill / grill-adversarial / building 三份 witnessloop manifest；同步修复 S0 三份 manifest 在当前 revision 的哈希/绑定漂移。
@@ -62,3 +62,11 @@
 - [x] 7.4 [MEDIUM/LOW] `WorkflowScheduler._launch_run` 将估算+预扣前移到 `create_subagent` 之前并把预扣凭证交 `run_subagent(budget_reservation=...)` 复用；`create_subagent` 后失败经 `_discard_empty_subagent` 回滚孤儿 session/spawn 计数并释放预扣；foreach `state.runs`/`subagent_ids`/`run_ids` 只记真实派发成功的 run，单节点/聚合 llm 不把预派发拒绝计成 run；回归测试覆盖预扣顺序、回滚、部分 foreach 拒绝。
 - [x] 7.5 [NIT] `MemoryReviewService.record_usage` 默认恢复 ledger 记账（自定义/注入 reviewer/judge 的 `on_usage` 落账），内置预算 helper 路径经 `_record_budgeted_usage` 避免重复记账；`AgentLoop` 默认 `SubAgentManager` 继承 `cost_ledger`；`file_lock.py` 尾读跳过无 seq legacy 行，`CostLedger.flush` 写失败重试在锁内重分配 seq；`CostLedger` limit=0 也启动加载且 `total()`/`bill()` 前刷新磁盘；补 `WorkflowStore` 多进程 seq、多 item foreach、Web resume 等测试。
 - [x] 7.6 重跑相关测试、全量 pytest 与仓库检查并如实记录结果；S1 独立审阅证据继续保持 pending 状态，不伪造 PASS（待主控独立复审通过后绑定）。
+
+
+## 8. 第三轮独立复审 findings 修复（2026-12-16）
+
+- [x] 8.1 [MEDIUM] `SubAgentManager.run_subagent(wait=True, timeout_s)` 超时不再释放仍在排队/运行 run 的预算预扣：`_handle_enqueue_failure` 仅在 run 未被队列/活动任务跟踪时回滚释放；仍在运行的 run 保留预扣所有权，由其 loop 首轮复用或终态清理释放；`CostLedger.reservation_active` + `AgentLoop._active_reservation_amount` 确保 loop 不再把已释放/失效凭证当 covered；补超时与 stale 凭证回归测试。
+- [x] 8.2 [NIT] `resume_subagent` 入队异常走同一 `_handle_enqueue_failure` 回滚：非活跃 run 释放预扣、移除悬空 run record 并复位 session 状态；仍在运行/排队的 run 保留预扣；补回归测试。
+- [x] 8.3 [NIT] 修正 `tasks.md` 5.1 的 PASS 表述为与 manifest/报告一致的「待独立审阅（非 PASS）」，不伪造独立审阅。
+- [x] 8.4 重跑相关测试与检查并如实记录结果；manifests 继续保持 pending（主控 final 独立复审 PASS 后再按真实审阅者标识与报告绑定）。

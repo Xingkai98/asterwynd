@@ -685,3 +685,32 @@ async def test_ephemeral_ledger_never_flushes_to_home_ledger(
     assert explicit_path.is_file()
     assert len(explicit_path.read_text(encoding="utf-8").splitlines()) == 1
     assert not (home / ".asterwynd" / "ledger.jsonl").exists()
+
+
+@pytest.mark.asyncio
+async def test_loop_does_not_treat_released_reservation_as_covered() -> None:
+    """回归：已释放/失效的预扣凭证不得在 loop preflight 中被当作 covered。"""
+    ledger = CostLedger(
+        daily_usd_limit=0.01,
+        now_fn=_Clock(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)),
+    )
+    stale = ledger.reserve_daily_usd(0.01, label="timed-out-run")
+    ledger.release_daily_reservation(stale)
+    assert ledger.reservation_active(stale) is False
+    held = ledger.reserve_daily_usd(0.01, label="other-live-run")
+
+    llm = CountingLLM([LLMResponse(content="must not run")])
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    with pytest.raises(DailyBudgetExceeded):
+        await loop.run(
+            [Message(role="user", content="hi")],
+            budget_reservation=stale,
+        )
+    assert llm.call_count == 0
+    assert ledger.reserved_usd() == pytest.approx(0.01)
+    ledger.release_daily_reservation(held)
