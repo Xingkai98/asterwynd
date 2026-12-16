@@ -5,12 +5,12 @@
   "reviewer_run_id": "pending-independent-review",
   "author_run_id": "worker-self-review-e36a5f9d-45cd-4868-8f74-4b3981bffa2c",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "5bfa87e01e6a99e135faac8030e5cff28926d9f7",
-  "tasks_hash": "35352e71a632a27af7a235f1c2588d4d43bfe90c5266c3e1c6369c76f7dfa11a",
-  "spec_hash": "a2bf0f90f0aa06d440353b380cafeeb6efaf426fcd264bc3e2523e92c7301cc5",
-  "diff_hash": "75fa0ce248f29132a1623708c9ab7a8300083214a9e6cb256155298e0bfdf101",
-  "report_hash": "98ba46b53db6383a1960b6c30e56080b27984c98c6018c47630a0fcb50da7d18",
+  "head_sha": "6b518f119eb8e2d2ff748db61dbf90d5c9e9e765",
+  "tasks_hash": "37ae18bb9bd8b23dc09767c0b1bc5efa719cb35e09629342f851ea8d83e510c8",
+  "spec_hash": "2950425aa4d7599ed2be1ed5b3e8ee101ddfde4ffc2375fa328269db6ddb6110",
+  "diff_hash": "7ac6ec31eb743db9905b7caa435b14f7ba7bcd3e77d402fc68d51e922001d200",
+  "report_hash": "2da85378bec4fe5857207f3b70c468542b88946f4060b26c92c843e4b4ec6170",
   "report_path": "reviews/building-review.md",
   "review_status": "pending-independent-review",
-  "review_note": "Section 1 independent review returned CHANGES_REQUESTED; worker review fixes are committed. Final independent zero-memory review by coordinator is pending and must replace reviewer_run_id/review_status/review_note with real independent reviewer evidence."
+  "review_note": "First and second independent reviews returned CHANGES_REQUESTED; worker review fixes are committed. Final independent zero-memory review by coordinator is pending and must replace reviewer_run_id/review_status/review_note with real independent reviewer evidence."
 }
