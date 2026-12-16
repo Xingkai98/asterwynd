@@ -1401,6 +1401,7 @@ def _build_supervisor_service(
     provider: str,
     model: Optional[str],
     need_llm: bool,
+    require_triggers: bool = False,
 ):
     """Construct a SupervisorService for CLI commands (lazy import)."""
     import json as _json
@@ -1411,6 +1412,12 @@ def _build_supervisor_service(
     if not config.supervisor.enabled:
         typer.echo(
             "Error: supervisor is disabled; set supervisor.enabled: true in config",
+            err=True,
+        )
+        raise SystemExit(1)
+    if require_triggers and not config.triggers.enabled:
+        typer.echo(
+            "Error: triggers is disabled; set triggers.enabled: true in config",
             err=True,
         )
         raise SystemExit(1)
@@ -1579,6 +1586,79 @@ def supervisor_thread_show(
         typer.echo(f"Error: unknown thread: {thread_id}", err=True)
         raise SystemExit(1)
     typer.echo(_json.dumps(payload, ensure_ascii=False))
+
+
+triggers_app = typer.Typer(help="只读 Trigger 源（cron/fs；非 daemon）")
+supervisor_app.add_typer(triggers_app, name="triggers")
+
+
+@triggers_app.command("list")
+def supervisor_triggers_list(
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+):
+    """列出 triggers 配置（含未启用与保留源；不需要 LLM/不轮询源）。"""
+    import json as _json
+
+    from agent.triggers.runtime import describe_triggers_config
+
+    config = _load_cli_config(config_path)
+    if not config.supervisor.enabled:
+        typer.echo(
+            "Error: supervisor is disabled; set supervisor.enabled: true in config",
+            err=True,
+        )
+        raise SystemExit(1)
+    payload = describe_triggers_config(config.triggers)
+    if workspace:
+        payload["workspace"] = str(_resolve_workspace(workspace))
+    typer.echo(_json.dumps(payload, ensure_ascii=False))
+
+
+@triggers_app.command("run-once")
+def supervisor_triggers_run_once(
+    now: Optional[str] = typer.Option(
+        None, "--now", help="注入时钟（epoch 秒或 ISO-8601，默认当前 UTC）"
+    ),
+    source: Optional[str] = typer.Option(None, "--source", help="只轮询指定 source id"),
+    wait: bool = typer.Option(True, "--wait/--no-wait", help="等待 Worker 完成并回读"),
+    timeout_s: Optional[float] = typer.Option(None, "--timeout", help="等待/运行超时秒数"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区绝对路径"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="配置文件路径"),
+    provider: str = typer.Option(
+        os.environ.get("ASTERWYND_PROVIDER", "openai"), "--provider", help="LLM 提供商"
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="模型"),
+):
+    """执行一次只读 Trigger 轮询与事件派发（不启动常驻 daemon）。"""
+    import asyncio as _asyncio
+    import json as _json
+
+    from agent.triggers.runtime import TriggerRuntime, coerce_timestamp
+
+    try:
+        timestamp = coerce_timestamp(now) if now is not None else None
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1)
+    service = _build_supervisor_service(
+        config_path=config_path,
+        workspace=workspace,
+        provider=provider,
+        model=model,
+        need_llm=True,
+        require_triggers=True,
+    )
+    runtime = TriggerRuntime(service)
+    result = _asyncio.run(
+        runtime.run_once(
+            now=timestamp,
+            source=source,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+    )
+    typer.echo(_json.dumps(result, ensure_ascii=False))
 
 
 def _get_session_store(config: AsterwyndConfig | None = None,

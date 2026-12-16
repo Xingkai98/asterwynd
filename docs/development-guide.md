@@ -163,6 +163,27 @@ uv run asterwynd benchmark-gate benchmarks/tasks/gate-smoke \
 
 也可以在 `asterwynd.yaml` 中设置默认 benchmark 参数，字段示例见仓库根目录的 `asterwynd.example.yaml`。
 
+### 只读 Trigger（S3，`triggers.enabled` 默认关闭）
+
+只读 Trigger 不做常驻 daemon，通过 `run-once` 执行一次 poll→filter→dispatch；需同时设置 `supervisor.enabled: true` 与 `triggers.enabled: true`，cron/fs 源与 rules 配置样例见 `asterwynd.example.yaml`：
+
+```bash
+# 查看 triggers 配置（源/规则；保留源标 implemented=false；不需要 LLM）
+uv run asterwynd supervisor triggers list --config asterwynd.yaml --workspace /path/to/ws
+
+# 手动/外部调度触发一次（--now 可注入 epoch 或 ISO-8601 UTC；默认等待 Worker 完成）
+uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --workspace /path/to/ws \
+  --now 2026-12-16T12:05:00Z --wait --timeout 60
+
+# 只轮询某个源
+uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --source docs-watch
+```
+
+- `cron` 源：`schedule`（5 字段 UTC 表达式，支持 `*`/`*/n`/范围/列表）与 `every_seconds` 二选一；同一时间桶只产生一次事件。
+- `fs` 源：`paths` 为 workspace 相对路径；默认忽略 `.git/.asterwynd/__pycache__` 等，可配 `ignore_patterns`；首轮建立基线不派发；`Write`/`Edit` 写出的变更由 self-write 抑制并写入 `self_write_suppressed` 证据（`.asterwynd/supervisor/triggers/evidence.jsonl`）。Bash 写文件归因与实时 inotify 为 v1 边界。
+- `rules` 命中唯一 `thread_id` 走 Fast Path（不调 Router）；缺 thread_id/自由文本/规则冲突走 Slow Path；`benchmark/ci/im` 仅保留接口，`enabled: true` 会被配置拒绝。
+- `prompt` 可用占位符：cron 为 `{source}/{source_id}/{scheduled_for}/{schedule}/{every_seconds}/{now}`；fs 为 `{source}/{source_id}/{op}/{path}/{relpath}/{sha256}/{size}`。事件证据/源状态落 `<workspace>/.asterwynd/supervisor/triggers/`（`evidence.jsonl` 单 allocator 追加）。
+
 运行 Claw-SWE-Bench 对比评测前，需要先准备 SWE-bench Docker 镜像、独立 Python、Asterwynd venv 和 API key。完整环境说明见仓库根目录 `CLAW-SWE-BENCH.md`。最小命令形态：
 
 ```bash

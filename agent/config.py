@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -410,6 +411,48 @@ class SupervisorConfig:
 
 
 @dataclass(frozen=True)
+class TriggerRuleConfig:
+    """One Fast Path mapping for read-only trigger events (S3, #339/#354)."""
+    id: str = ""
+    source: str = ""
+    source_id: str = ""
+    event_type: str = ""
+    path_prefix: str = ""
+    bot_id: str = ""
+    thread_id: str = ""
+
+
+@dataclass(frozen=True)
+class TriggerSourceConfig:
+    """One read-only trigger source declaration (cron/fs; reserved kinds exist)."""
+    id: str
+    type: str
+    enabled: bool = True
+    bot_id: str = ""
+    thread_id: str = ""
+    prompt: str = ""
+    schedule: str = ""
+    every_seconds: int = 0
+    paths: tuple[str, ...] = ()
+    ignore_patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TriggersConfig:
+    """Read-only Trigger configuration (S3, #339/#354).
+
+    ``enabled`` defaults to ``False`` (rollback switch): when off no trigger
+    source is constructed, polled or dispatched. Sources are strictly
+    read-only; benchmark/ci/im are reserved interfaces and cannot be enabled.
+    """
+    enabled: bool = False
+    default_bot_id: str = ""
+    max_pending_events: int = 100
+    sources: tuple[TriggerSourceConfig, ...] = ()
+    rules: tuple[TriggerRuleConfig, ...] = ()
+
+
+@dataclass(frozen=True)
 class WorkflowLimitsConfig:
     """Workflow DSL 的三闸默认值（change ``workflow-dsl-scheduler``，D6/Q5）。
 
@@ -601,6 +644,7 @@ class AsterwyndConfig:
     team: TeamConfig = field(default_factory=TeamConfig)
     cost_budget: CostBudgetConfig = field(default_factory=CostBudgetConfig)
     supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
+    triggers: TriggersConfig = field(default_factory=TriggersConfig)
 
     def __post_init__(self) -> None:
         if not self.modes:
@@ -743,6 +787,9 @@ def _load_yaml_config(
         ),
         supervisor=_parse_supervisor_config(
             _require_section(raw, "supervisor", path, "supervisor"), path
+        ),
+        triggers=_parse_triggers_config(
+            _require_section(raw, "triggers", path, "triggers"), path
         ),
     )
 
@@ -1682,6 +1729,243 @@ def _parse_supervisor_config(raw: Any, path: Path) -> SupervisorConfig:
             "supervisor.max_inbox_items",
             path=path,
         ),
+    )
+
+
+_TRIGGER_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_TRIGGER_SOURCE_TYPES = ("cron", "fs", "benchmark", "ci", "im")
+_TRIGGER_RESERVED_TYPES = ("benchmark", "ci", "im")
+
+
+def _trigger_optional_str(
+    mapping: dict[str, Any], key: str, path: Path, field_name: str
+) -> str:
+    if key not in mapping:
+        return ""
+    raw = mapping[key]
+    if not isinstance(raw, str):
+        raise ConfigError(f"{path}: {field_name} must be a string")
+    return raw.strip()
+
+
+def _validate_trigger_id(value: str, path: Path, field_name: str, *, required: bool) -> str:
+    if not value:
+        if required:
+            raise ConfigError(f"{path}: {field_name} must be non-empty")
+        return ""
+    if not _TRIGGER_SOURCE_ID_RE.fullmatch(value):
+        raise ConfigError(
+            f"{path}: {field_name} must match [A-Za-z0-9_-]+ (got {value!r})"
+        )
+    return value
+
+
+def _validate_trigger_watch_path(raw: str, path: Path, field_name: str) -> str:
+    candidate = raw.strip()
+    if not candidate:
+        raise ConfigError(f"{path}: {field_name} must not be empty")
+    if candidate.startswith("~"):
+        raise ConfigError(f"{path}: {field_name} must be workspace-relative: {raw!r}")
+    if candidate.startswith("/") or (len(candidate) > 1 and candidate[1] == ":"):
+        raise ConfigError(f"{path}: {field_name} must be workspace-relative: {raw!r}")
+    if "\\" in candidate:
+        raise ConfigError(f"{path}: {field_name} must use POSIX separators: {raw!r}")
+    parts = [part for part in candidate.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise ConfigError(f"{path}: {field_name} must not contain '..': {raw!r}")
+    return "/".join(parts) if parts else "."
+
+
+def _parse_trigger_source_config(
+    raw: Any, index: int, path: Path
+) -> TriggerSourceConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: triggers.sources[{index}] must be a mapping")
+    prefix = f"triggers.sources[{index}]"
+    source_id = _trigger_optional_str(raw, "id", path, f"{prefix}.id")
+    source_id = _validate_trigger_id(source_id, path, f"{prefix}.id", required=True)
+    source_type = _trigger_optional_str(raw, "type", path, f"{prefix}.type")
+    if source_type not in _TRIGGER_SOURCE_TYPES:
+        raise ConfigError(
+            f"{path}: {prefix}.type must be one of {', '.join(_TRIGGER_SOURCE_TYPES)}"
+        )
+    enabled = (
+        _parse_bool(raw["enabled"], path, f"{prefix}.enabled")
+        if "enabled" in raw
+        else True
+    )
+    if source_type in _TRIGGER_RESERVED_TYPES and enabled:
+        raise ConfigError(
+            f"{path}: {prefix}.type={source_type!r} is a reserved, not-implemented "
+            "read-only source; disable it or omit it"
+        )
+    bot_id = _validate_trigger_id(
+        _trigger_optional_str(raw, "bot_id", path, f"{prefix}.bot_id"),
+        path,
+        f"{prefix}.bot_id",
+        required=False,
+    )
+    thread_id = _validate_trigger_id(
+        _trigger_optional_str(raw, "thread_id", path, f"{prefix}.thread_id"),
+        path,
+        f"{prefix}.thread_id",
+        required=False,
+    )
+    prompt = _trigger_optional_str(raw, "prompt", path, f"{prefix}.prompt")
+    schedule = _trigger_optional_str(raw, "schedule", path, f"{prefix}.schedule")
+    every_raw = raw.get("every_seconds")
+    every_seconds = 0
+    if "every_seconds" in raw:
+        every_seconds = _parse_positive_int_field(
+            every_raw, f"{prefix}.every_seconds", path=path
+        )
+    paths_raw = raw.get("paths", [])
+    paths = _parse_string_list(paths_raw, path, f"{prefix}.paths")
+    ignore_patterns = _parse_string_list(
+        raw.get("ignore_patterns", []), path, f"{prefix}.ignore_patterns"
+    )
+    if source_type == "cron":
+        if bool(schedule) == bool(every_seconds):
+            raise ConfigError(
+                f"{path}: {prefix} cron source requires exactly one of "
+                "schedule or every_seconds"
+            )
+        if paths or ignore_patterns:
+            raise ConfigError(
+                f"{path}: {prefix} paths/ignore_patterns are only valid for fs sources"
+            )
+        if schedule:
+            from agent.triggers.cron_expr import parse_cron
+
+            try:
+                parse_cron(schedule)
+            except ValueError as exc:
+                raise ConfigError(f"{path}: {prefix}.schedule invalid: {exc}") from exc
+        every_seconds = int(every_seconds or 0)
+    elif source_type == "fs":
+        if schedule or every_seconds:
+            raise ConfigError(
+                f"{path}: {prefix} schedule/every_seconds are only valid for cron sources"
+            )
+        if not paths:
+            raise ConfigError(f"{path}: {prefix}.paths must list at least one path")
+        paths = tuple(
+            _validate_trigger_watch_path(item, path, f"{prefix}.paths")
+            for item in paths
+        )
+    else:
+        if schedule or every_seconds or paths or ignore_patterns:
+            raise ConfigError(
+                f"{path}: {prefix} reserved source accepts no source-specific fields"
+            )
+    return TriggerSourceConfig(
+        id=source_id,
+        type=source_type,
+        enabled=enabled,
+        bot_id=bot_id,
+        thread_id=thread_id,
+        prompt=prompt,
+        schedule=schedule,
+        every_seconds=every_seconds,
+        paths=paths,
+        ignore_patterns=ignore_patterns,
+    )
+
+
+def _parse_trigger_rule_config(raw: Any, index: int, path: Path) -> TriggerRuleConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: triggers.rules[{index}] must be a mapping")
+    prefix = f"triggers.rules[{index}]"
+    rule_id = _trigger_optional_str(raw, "id", path, f"{prefix}.id") or f"rule-{index}"
+    rule_id = _validate_trigger_id(rule_id, path, f"{prefix}.id", required=True)
+    source = _trigger_optional_str(raw, "source", path, f"{prefix}.source")
+    if source and source not in _TRIGGER_SOURCE_TYPES:
+        raise ConfigError(
+            f"{path}: {prefix}.source must be one of {', '.join(_TRIGGER_SOURCE_TYPES)}"
+        )
+    source_id = _validate_trigger_id(
+        _trigger_optional_str(raw, "source_id", path, f"{prefix}.source_id"),
+        path,
+        f"{prefix}.source_id",
+        required=False,
+    )
+    event_type = _trigger_optional_str(raw, "event_type", path, f"{prefix}.event_type")
+    path_prefix = _trigger_optional_str(raw, "path_prefix", path, f"{prefix}.path_prefix")
+    if path_prefix:
+        if path_prefix.startswith("/") or ".." in path_prefix.split("/"):
+            raise ConfigError(
+                f"{path}: {prefix}.path_prefix must be workspace-relative without '..'"
+            )
+    bot_id = _validate_trigger_id(
+        _trigger_optional_str(raw, "bot_id", path, f"{prefix}.bot_id"),
+        path,
+        f"{prefix}.bot_id",
+        required=False,
+    )
+    thread_id = _validate_trigger_id(
+        _trigger_optional_str(raw, "thread_id", path, f"{prefix}.thread_id"),
+        path,
+        f"{prefix}.thread_id",
+        required=True,
+    )
+    return TriggerRuleConfig(
+        id=rule_id,
+        source=source,
+        source_id=source_id,
+        event_type=event_type,
+        path_prefix=path_prefix,
+        bot_id=bot_id,
+        thread_id=thread_id,
+    )
+
+
+def _parse_triggers_config(raw: Any, path: Path) -> TriggersConfig:
+    """Parse ``triggers`` (S3 read-only trigger sources/rules + rollback switch)."""
+    mapping = _expect_mapping(raw, path, "triggers")
+    enabled = (
+        _parse_bool(mapping["enabled"], path, "triggers.enabled")
+        if "enabled" in mapping
+        else False
+    )
+    default_bot_id = _validate_trigger_id(
+        _trigger_optional_str(mapping, "default_bot_id", path, "triggers.default_bot_id"),
+        path,
+        "triggers.default_bot_id",
+        required=False,
+    )
+    max_pending_events = _parse_positive_int_field(
+        mapping.get("max_pending_events", 100),
+        "triggers.max_pending_events",
+        path=path,
+    )
+    sources_raw = mapping.get("sources", [])
+    if not isinstance(sources_raw, list):
+        raise ConfigError(f"{path}: triggers.sources must be a list")
+    sources: list[TriggerSourceConfig] = []
+    seen_source_ids: set[str] = set()
+    for index, item in enumerate(sources_raw):
+        source = _parse_trigger_source_config(item, index, path)
+        if source.id in seen_source_ids:
+            raise ConfigError(f"{path}: duplicate trigger source id: {source.id!r}")
+        seen_source_ids.add(source.id)
+        sources.append(source)
+    rules_raw = mapping.get("rules", [])
+    if not isinstance(rules_raw, list):
+        raise ConfigError(f"{path}: triggers.rules must be a list")
+    rules: list[TriggerRuleConfig] = []
+    seen_rule_ids: set[str] = set()
+    for index, item in enumerate(rules_raw):
+        rule = _parse_trigger_rule_config(item, index, path)
+        if rule.id in seen_rule_ids:
+            raise ConfigError(f"{path}: duplicate trigger rule id: {rule.id!r}")
+        seen_rule_ids.add(rule.id)
+        rules.append(rule)
+    return TriggersConfig(
+        enabled=enabled,
+        default_bot_id=default_bot_id,
+        max_pending_events=max_pending_events,
+        sources=tuple(sources),
+        rules=tuple(rules),
     )
 
 
