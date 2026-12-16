@@ -1359,6 +1359,11 @@ class AgentLoop:
             if active_amount > 0:
                 active_items.append(item)
                 covered += active_amount
+            elif item is not None:
+                # Released / cross-UTC-day stale token: it cannot cover this
+                # call; drop any lingering old-day hold (idempotent no-op if
+                # already released) so ownership is not leaked across midnight.
+                self._release_budget_reservation(item)
         shortfall = max(amount - covered, 0.0)
         if shortfall > 1e-12 or not active_items:
             active_items.append(
@@ -1368,10 +1373,11 @@ class AgentLoop:
 
     @staticmethod
     def _active_reservation_amount(ledger, reservation) -> float:
-        """Coverage from ``reservation`` only if it is still live in ``ledger``.
+        """Coverage from ``reservation`` only if it is live for the current UTC day.
 
-        A released/stale token (e.g. after a wait timeout race) has no value;
-        otherwise the loop would skip preflight reserve and bypass the daily cap.
+        A released/stale token (e.g. after a wait timeout race or a hold made
+        on a previous UTC day) has no value; otherwise the loop would skip
+        preflight reserve and bypass today's daily cap until midnight reset.
         """
         if reservation is None:
             return 0.0
@@ -1393,6 +1399,26 @@ class AgentLoop:
                 rid = getattr(reservation, "reservation_id", None)
                 if rid is not None and rid not in reservations:
                     return 0.0
+        # Defense-in-depth for ledgers/stubs: even a still-registered token
+        # must match the ledger's current UTC day to be usable as coverage.
+        res_day = getattr(reservation, "day", None)
+        if res_day is not None:
+            current_day = None
+            day_fn = getattr(ledger, "current_day", None)
+            if callable(day_fn):
+                try:
+                    current_day = day_fn()
+                except Exception:  # noqa: BLE001
+                    current_day = None
+            if current_day is None:
+                normalize = getattr(ledger, "_normalize_day", None)
+                if callable(normalize):
+                    try:
+                        current_day = normalize(None)
+                    except Exception:  # noqa: BLE001
+                        current_day = None
+            if current_day is not None and str(res_day) != str(current_day):
+                return 0.0
         return amount
 
     def _estimate_call_reserve_usd(self, messages, tools) -> float:

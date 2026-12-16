@@ -54,6 +54,14 @@
 - **NIT tasks 5.1 表述**：改为 worker 自审记录且 `## 闭环出口` 如实保持待独立审阅（非 PASS）。
 
 
+## Final 独立复审 finding 修复（worker 自检记录，仍待独立审阅）
+
+> 以下为 Final 独立复审新 MEDIUM 的 worker 修复记录；`## 闭环出口` 继续保持「待独立审阅」，不伪造 PASS。
+
+- **MEDIUM 跨 UTC 午夜旧预扣被当作 covered**：`CostLedger.reservation_active` 增加 `day` 校验（`BudgetReservation` 与 ledger 活跃项都须匹配目标 UTC 日，默认当前日由注入时钟计算）并新增 `current_day()`；`AgentLoop._active_reservation_amount` 同步校验日期，preflight 释放已释放/跨日旧凭证并按当前 UTC 日重新预扣或拒绝。测试覆盖 23:59Z 预扣、00:01Z 当日额度占满时拒绝（llm=0、旧凭证释放）与当日有余额时重新预扣（调用期间新日凭证活跃、结束后释放）。
+- **日期边界自查**：检查 `reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd`、manager/scheduler/Web/`llm_budget` 入口与 release 归属；确认所有新预扣按当前 UTC 日创建，跨日旧凭证不会被计入新日预扣或覆盖新日调用。
+
+
 ## 遗留 / 未做项（如实登记）
 
 - 独立零记忆审阅（设计 grill / 对抗 / 实现后 building review）尚未由主控执行；本轮只修正真实性与 code findings，不冒充独立审阅。

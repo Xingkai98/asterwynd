@@ -714,3 +714,81 @@ async def test_loop_does_not_treat_released_reservation_as_covered() -> None:
     assert llm.call_count == 0
     assert ledger.reserved_usd() == pytest.approx(0.01)
     ledger.release_daily_reservation(held)
+
+
+@pytest.mark.asyncio
+async def test_cross_utc_midnight_stale_reservation_is_not_covered_and_rejects() -> None:
+    """回归：前一 UTC 日凭证跨午夜后不覆盖当日调用；当日额度满时拒绝并释放旧凭证。"""
+    clock = _Clock(datetime(2026, 12, 16, 23, 59, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=0.01, now_fn=clock)
+    stale = ledger.reserve_daily_usd(0.01, label="yesterday")
+    assert stale.day == "2026-12-16"
+    assert ledger.reservation_active(stale) is True
+
+    clock.dt = datetime(2026, 12, 17, 0, 1, tzinfo=timezone.utc)
+    assert ledger.reservation_active(stale) is False
+    assert ledger.reservation_active(stale, day="2026-12-16") is True
+    # New UTC day resets available budget; fill it completely.
+    held_today = ledger.reserve_daily_usd(0.01, label="today-full")
+    assert ledger.available_usd() == pytest.approx(0.0)
+
+    llm = CountingLLM([LLMResponse(content="must not run")])
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    with pytest.raises(DailyBudgetExceeded):
+        await loop.run(
+            [Message(role="user", content="hi")],
+            budget_reservation=stale,
+        )
+    assert llm.call_count == 0
+    assert ledger.reserved_usd() == pytest.approx(0.01)
+    assert stale.reservation_id not in ledger._reservations
+    assert ledger.reservation_active(held_today) is True
+    ledger.release_daily_reservation(held_today)
+
+
+@pytest.mark.asyncio
+async def test_cross_utc_midnight_stale_reservation_is_re_reserved_for_today() -> None:
+    """跨午夜后旧凭证不作为 covered；loop 必须按当前 UTC 日重新预扣，并在结束后释放。"""
+    clock = _Clock(datetime(2026, 12, 16, 23, 59, tzinfo=timezone.utc))
+    ledger = CostLedger(daily_usd_limit=0.01, now_fn=clock)
+    stale = ledger.reserve_daily_usd(0.01, label="yesterday")
+
+    clock.dt = datetime(2026, 12, 17, 0, 1, tzinfo=timezone.utc)
+
+    class ObservingLLM:
+        model = "gpt-4o-mini"
+
+        def __init__(self) -> None:
+            self.call_count = 0
+            self.reserved_during_call = 0.0
+
+        async def chat(self, messages, tools=None, model="gpt-4o"):
+            self.call_count += 1
+            self.reserved_during_call = ledger.reserved_usd()
+            return LLMResponse(
+                content="ok",
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=10, output_tokens=10),
+            )
+
+    llm = ObservingLLM()
+    loop = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        hooks=HookManager(),
+        cost_ledger=ledger,
+    )
+    await loop.run(
+        [Message(role="user", content="hi")],
+        budget_reservation=stale,
+    )
+    assert llm.call_count == 1
+    # Fresh reservation for the new UTC day was held during the provider call.
+    assert llm.reserved_during_call > 0.0
+    assert ledger.reserved_usd() == 0.0
+    assert stale.reservation_id not in ledger._reservations

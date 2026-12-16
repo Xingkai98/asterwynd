@@ -149,3 +149,9 @@
 - **[MEDIUM] wait 超时不提前释放仍在运行 run 的预扣**：`run_subagent(wait=True, timeout_s)` 的超时只让等待方离开，run 仍可能在排队/运行；`_enqueue_run` 异常走 `_handle_enqueue_failure`，仅当 run 不在 `_pending`/`_active_tasks` 等活跃跟踪集合时才释放预扣并回滚悬空 run。活跃 run 继续持有预扣，首轮 loop 复用它，终止清理负责最终释放。`CostLedger.reservation_active` 校验凭证是否仍在本账本 `_reservations` 中；`AgentLoop._active_reservation_amount` 只把活跃 enforced 凭证计入 covered，已释放/失效凭证会触发完整补扣或 `DailyBudgetExceeded`，不再绕过预扣。
 - **[NIT] `resume_subagent` 入队异常回滚**：与 `run_subagent` 共用 `_handle_enqueue_failure`；入队抛出异常且 run 未被活跃跟踪时释放 reservation、移除悬空 run record 并复位 session 状态，活跃 run 的超时/取消则保留预扣。
 - **[NIT] 任务 5.1 如实表述**：`tasks.md` 5.1 改为 worker 自审记录并明确 `## 闭环出口` 仍为「待独立审阅」而非 PASS；独立审阅证据继续保持 pending，等待主控执行 final 独立复审并按真实审阅者标识/报告绑定。
+
+
+## Review Fix Round 4（2026-12-16，Final 独立复审 finding 修复）
+
+- **[MEDIUM] 跨 UTC 午夜的 reservation 不能作为当日 covered**：`BudgetReservation` 的 `day` 是预扣所属 UTC 日；`CostLedger.reservation_active(reservation, *, day=None)` 现在要求凭证仍在 `_reservations`、enforced，且其 `day` 等于目标日（默认由注入时钟 `_now_fn` 计算当前 UTC 日），并新增 `current_day()`。`AgentLoop._active_reservation_amount` 同步校验凭证日期；preflight 遇到已释放或跨日失效凭证时释放其旧 hold（幂等）并清零 covered，随后按当前 UTC 日重新估算预扣；当日额度已满则抛 `DailyBudgetExceeded`，不会调用 provider。回归测试注入时钟跨 `23:59Z → 00:01Z`，分别验证「当日 100% 占满时拒绝」与「当日有余额时重新预扣、调用期间持有新日凭证、结束后释放」。
+- **日期边界自查**：`reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd` 均按当前 UTC 日（或显式 `day`）过滤/记账；旧日凭证不占用新日额度且 release 幂等；manager/scheduler/Web/`llm_budget` 的新预扣都按当前 UTC 日创建，跨日旧凭证在 loop preflight 被识别、释放并按新日重新预算或拒绝。独立审阅证据仍保持 pending（非 PASS）。

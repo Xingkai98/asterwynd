@@ -70,3 +70,9 @@
 - [x] 8.2 [NIT] `resume_subagent` 入队异常走同一 `_handle_enqueue_failure` 回滚：非活跃 run 释放预扣、移除悬空 run record 并复位 session 状态；仍在运行/排队的 run 保留预扣；补回归测试。
 - [x] 8.3 [NIT] 修正 `tasks.md` 5.1 的 PASS 表述为与 manifest/报告一致的「待独立审阅（非 PASS）」，不伪造独立审阅。
 - [x] 8.4 重跑相关测试与检查并如实记录结果；manifests 继续保持 pending（主控 final 独立复审 PASS 后再按真实审阅者标识与报告绑定）。
+
+
+## 9. Final 独立复审 finding 修复（2026-12-16）
+
+- [x] 9.1 [MEDIUM] `CostLedger.reservation_active` 增加当前 UTC 日校验（支持显式 `day=`）与 `current_day()`；`AgentLoop._active_reservation_amount` 同步校验凭证日期，跨 UTC 午夜的旧凭证不再被当作 covered；loop preflight 释放失效/跨日旧凭证并按当前日重新预扣或拒绝；补注入时钟跨 UTC 午夜回归测试（当日额度满拒绝 + 当日有额度重新预扣）。
+- [x] 9.2 自查跨日/日期边界：确认 `reserved_usd`/`available_usd`/`check_daily_budget`/`reserve_daily_usd` 按当前 UTC 日过滤，旧日凭证释放幂等；manager/scheduler/web/llm_budget 预扣入口均按当前 UTC 日创建凭证，跨日旧凭证由 loop preflight 重新预算/拒绝并释放；tasks 5.1 保持如实「待独立审阅（非 PASS）」，manifest 继续 pending。

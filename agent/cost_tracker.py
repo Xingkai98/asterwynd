@@ -674,27 +674,45 @@ class CostLedger:
         )
         self._reservations.pop(rid, None)
 
+    def current_day(self) -> str:
+        """Current UTC day key (``YYYY-MM-DD``) according to this ledger's clock."""
+        return self._normalize_day(None)
+
     def reservation_active(
-        self, reservation: BudgetReservation | str | list | tuple | None
+        self,
+        reservation: BudgetReservation | str | list | tuple | None,
+        *,
+        day: date | datetime | str | None = None,
     ) -> bool:
-        """Whether ``reservation`` still names a live enforced hold in this ledger.
+        """Whether ``reservation`` is a live enforced hold for the target UTC day.
 
         A caller may keep a stale ``BudgetReservation`` object after timeout /
         cleanup released it; callers such as AgentLoop preflight must not treat
-        such an object as covered budget.
+        such an object as covered budget.  Holds are day-scoped: after UTC
+        midnight a previous day's reservation must not cover today's call even
+        if it was never explicitly released (its hold only applied to the old
+        day and today's budget resets).
         """
         if reservation is None:
             return False
         if isinstance(reservation, (list, tuple)):
-            return all(self.reservation_active(item) for item in reservation)
+            return all(self.reservation_active(item, day=day) for item in reservation)
+        day_key = self._normalize_day(day)
         if isinstance(reservation, BudgetReservation):
             if not reservation.enforced:
+                return False
+            if reservation.day != day_key:
                 return False
             rid = reservation.reservation_id
         else:
             rid = str(reservation)
         active = self._reservations.get(rid)
-        return active is not None and bool(getattr(active, "enforced", True))
+        if active is None or not bool(getattr(active, "enforced", True)):
+            return False
+        active_day = getattr(active, "day", None)
+        if active_day != day_key:
+            return False
+        return True
 
     def bill(self, *, workflow_id: str | None = None) -> dict:
         """Return per-dimension aggregation.
