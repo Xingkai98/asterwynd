@@ -2,13 +2,13 @@
   "schema": "witnessloop/review-manifest@v1",
   "change_id": "2026-12-15-supervisor-s0-seams",
   "stage": "grill-adversarial",
-  "reviewer_run_id": "grill-adversarial-reviewer-2026-12-15-supervisor-s0-seams-beeb847a5861",
-  "author_run_id": "grill-adversarial-author-2026-12-15-supervisor-s0-seams-beeb847a5861",
+  "reviewer_run_id": "grill-adversarial-reviewer-2026-12-15-supervisor-s0-seams-54fdea9efde3",
+  "author_run_id": "grill-adversarial-author-2026-12-15-supervisor-s0-seams-54fdea9efde3",
   "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "beeb847a5861be3fc4d17b5f5531ef4ca923e2dd",
+  "head_sha": "54fdea9efde3642b2f109a1e2cafb7ab735cb623",
   "tasks_hash": "9c2d3656925879eb24799d917b9bb5d5d732f0c3fa2c92b44df855b8cf48d4a2",
   "spec_hash": "9359a262739dc8b2ff4095c4eae0f5c9d50ed4242a01b98452bc0637c5d99a47",
-  "diff_hash": "c98cd13743505567eb95a7edfe3c0f9cb2a94efeca49664d85939b2e5ea85f70",
+  "diff_hash": "c1dba1a510ce94243eccdd115ec78a0b72b9a5836811be22eca3288b019564f6",
   "report_hash": "e01059c2720ae84fb3229fd5d3448a4eaeacd554a5c5bad55800d71b5ff164b7",
   "report_path": "reviews/grill-adversarial.md"
 }
