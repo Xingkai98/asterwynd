@@ -100,6 +100,13 @@ S0 补齐了会话 follow-up 排队与 Web run trace 落盘；S1 补齐了 ledge
 | 安全与失败隔离 | Router 只读且无文件写/命令工具；Worker 派发临时清 mode ceiling 但不绕过既有权限；trace/result/trace 文件写失败只记 warning 不影响 run；Thread entry 摘要 ≤100 字且不复制全文；`actor_run_id` 自激抑制；dedupe 持久避免重复派单；Worker inbox 有界返回 `queue_full`；日预算超限不调 provider。 |
 | 不影响 | S3 Trigger bus/cron/fs/CI 源、S4 Watchdog、S5 写事件/审批/WorkflowSpec 编译、daemon/云端/BYOM/IM、Room/Persona 群聊语义、benchmark runner/report、session snapshot schema（仅新增 kind/bot 前缀和可选 source 字段）。 |
 
+## 审阅修复（S2 独立审阅 CHANGES_REQUESTED）
+
+- **[HIGH] 忙时 inbox 在无下一轮 iteration 时丢失**：`SubAgentManager._execute_run` 终态收尾在唤醒 waiter 前确定性 drain inbox 并自动创建同 session 后续 run（`Message(source="inbox")`，保序、沿用原 depth/parent/预算准入）；准入/预留失败或队列满形成明确终态 run 并通知 listener；`wait_for_thread` 循环等待被提升的后续 run。`end_turn` 回归测试替代原 `max_tokens` 掩盖性测试。
+- **[MEDIUM] Router 工具缺 Bot 归属校验**：9 工具按 `RouterContext.bot_id` 鉴权（`forbidden_bot`/`thread_not_owned`/`artifact_not_owned`/`workflow_not_owned`），越权不读/不改/不取消；补跨 Bot 拒绝测试。
+- **[MEDIUM] BotSession 无并发锁**：per-Bot `asyncio.Lock` 串行化同进程 `bot_chat`；并发测试验证 LLM 不交错且 SessionStore 快照完整；跨进程风险文档化为非目标。
+- **[NIT]**：Thread 日志条目 `text` 统一 `THREAD_LOG_TEXT_LIMIT=240` 有界摘要（完整任务保留在 Worker transcript）；`explicit_action` 仅 `dispatch/steer/cancel`（未知动作 `unknown_action`、缺 `thread_id` `missing_thread_id`）；`cancel`/`steer` 写日志并附加 dedupe；`/thread <id>`/`@thread:<id>` 无正文返回 `empty_message` 不泄漏命令前缀。
+
 ## Non-Goals
 
 - 不做 S3：Trigger bus / cron / fs / CI 源、inbox drain 事件源、self-write 抑制、Trigger 驱动的常驻 Router。

@@ -20,14 +20,25 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from agent.artifact_store import AgentArtifactStore, ArtifactResolver, DEFAULT_READ_LIMIT
+from agent.artifact_store import (
+    AGENT_KIND,
+    WORKFLOW_KIND,
+    AgentArtifactStore,
+    ArtifactRef,
+    ArtifactResolver,
+    DEFAULT_READ_LIMIT,
+)
 from agent.config import AsterwyndConfig
 from agent.cost_tracker import CostLedger, DailyBudgetExceeded, default_ledger_path
 from agent.question import FailClosedQuestionHandler, Question
 from agent.run_config import AgentMode
 from agent.run_identity import new_run_id
 from agent.subagent.context import reset_mode_ceiling, set_mode_ceiling
-from agent.subagent.manager import SubagentRunRecord, SubagentSessionRecord, SubAgentManager
+from agent.subagent.manager import (
+    SubagentRunRecord,
+    SubagentSessionRecord,
+    SubAgentManager,
+)
 from agent.supervisor import paths
 from agent.supervisor.bot import BotSession, bot_home_memory
 from agent.supervisor.models import Bot, SupervisorRequest, Thread
@@ -38,6 +49,9 @@ from agent.trace_recorder import bound_text
 from agent.workspace_policy import WorkspacePolicy
 
 logger = logging.getLogger("asterwynd.supervisor.service")
+
+#: Fast Path explicit actions (unknown values are rejected, never silently dispatched).
+ALLOWED_FAST_ACTIONS = ("dispatch", "steer", "cancel")
 
 
 class SupervisorDisabledError(RuntimeError):
@@ -178,7 +192,116 @@ class SupervisorService:
     def read_thread_payload(self, thread_id: str, *, limit: int = 24) -> dict:
         return self.threads.read_thread(thread_id, limit=limit)
 
-    def read_artifact(self, ref: str, *, offset: int = 0, limit: int = DEFAULT_READ_LIMIT) -> dict:
+    def get_owned_thread(self, thread_id: str | None, bot_id: str):
+        """Return ``(thread, error_payload)`` with Bot ownership enforced."""
+        if not thread_id:
+            return None, {"status": "error", "error": "missing_thread_id", "bot_id": bot_id}
+        thread = self.threads.get_thread(thread_id)
+        if thread is None:
+            return None, {
+                "status": "error",
+                "error": "unknown_thread",
+                "thread_id": thread_id,
+                "bot_id": bot_id,
+            }
+        if thread.bot_id != bot_id:
+            return None, {
+                "status": "error",
+                "error": "thread_not_owned",
+                "thread_id": thread_id,
+                "bot_id": bot_id,
+            }
+        return thread, None
+
+    def run_owned_by_bot(self, run_id: str, bot_id: str) -> bool:
+        for thread in self.threads.list_threads(bot_id=bot_id):
+            worker = thread.worker or {}
+            if run_id == worker.get("run_id") or run_id in (worker.get("run_ids") or []):
+                return True
+        return False
+
+    def workflow_access_error(self, workflow_id: str, bot_id: str) -> dict | None:
+        """Reject Router GetWorkflow access to a workflow owned by another Bot.
+
+        Workflows themselves carry no bot field; ownership is inferred from the
+        Threads of the subagent ids recorded in the scheduler's node states.
+        Unstarted/unknown workflows have no owner evidence and fall through to
+        the normal existence/unknown response.
+        """
+        if not workflow_id:
+            return None
+        scheduler = self.subagent_manager.get_workflow(workflow_id)
+        if scheduler is None:
+            return None
+        states = getattr(scheduler, "_states", None) or {}
+        subagent_ids: set[str] = set()
+        for state in states.values():
+            if getattr(state, "subagent_id", None):
+                subagent_ids.add(state.subagent_id)
+            for sid in getattr(state, "subagent_ids", ()) or ():
+                if sid:
+                    subagent_ids.add(sid)
+            for slot in getattr(state, "item_runs", ()) or ():
+                sid = getattr(slot, "subagent_id", None)
+                if sid:
+                    subagent_ids.add(sid)
+        if not subagent_ids:
+            return None
+        owners: set[str] = set()
+        for sid in subagent_ids:
+            thread = self.store.find_thread_for_worker(sid)
+            if thread is None and sid in self._subagent_threads:
+                thread = self.threads.get_thread(self._subagent_threads[sid])
+            if thread is not None:
+                owners.add(thread.bot_id)
+        if owners and owners != {bot_id}:
+            return {
+                "error": "workflow_not_owned",
+                "workflow_id": workflow_id,
+                "bot_id": bot_id,
+            }
+        return None
+
+    def artifact_owned_by_bot(self, scope_id: str, bot_id: str) -> bool:
+        if scope_id == f"bot-{bot_id}":
+            return True
+        if scope_id.startswith("worker-"):
+            return self.run_owned_by_bot(scope_id[len("worker-"):], bot_id)
+        return False
+
+    def read_artifact(
+        self,
+        ref: str,
+        *,
+        offset: int = 0,
+        limit: int = DEFAULT_READ_LIMIT,
+        bot_id: str | None = None,
+    ) -> dict:
+        if bot_id is not None:
+            try:
+                parsed = ArtifactRef.parse(ref)
+            except ValueError:
+                parsed = None
+            forbidden = False
+            if parsed is not None and parsed.kind == AGENT_KIND:
+                forbidden = not self.artifact_owned_by_bot(parsed.scope_id, bot_id)
+            elif parsed is not None and parsed.kind == WORKFLOW_KIND:
+                forbidden = (
+                    self.workflow_access_error(parsed.scope_id, bot_id) is not None
+                )
+            if parsed is not None and forbidden:
+                return {
+                    "ref": ref,
+                    "missing": True,
+                    "forbidden": True,
+                    "error": "artifact_not_owned",
+                    "offset": max(int(offset), 0),
+                    "limit": limit,
+                    "total_chars": 0,
+                    "truncated": False,
+                    "content": "",
+                    "reason": "artifact_not_owned",
+                }
         resolver = ArtifactResolver(
             self.workspace_root,
             workflow_store=lambda wid: self.subagent_manager.workflow_store(wid),
@@ -207,25 +330,25 @@ class SupervisorService:
         if thread_id:
             return thread_id, text
         stripped = text.strip()
-        if stripped.startswith("/thread "):
+        if stripped.startswith("/thread"):
             parts = stripped.split(None, 2)
-            if len(parts) >= 3:
-                return parts[1], parts[2]
-            if len(parts) == 2:
-                return parts[1], text
+            if parts and parts[0] == "/thread":
+                if len(parts) < 2:
+                    return None, text
+                target = parts[1]
+                body = parts[2] if len(parts) >= 3 else ""
+                return target, body
         if stripped.startswith("@thread:"):
-            parts = stripped.split(None, 1)
-            target = parts[0][len("@thread:"):]
-            rest = parts[1] if len(parts) > 1 else text
+            rest = stripped[len("@thread:"):]
+            parts = rest.split(None, 1)
+            target = parts[0] if parts else ""
+            body = parts[1] if len(parts) > 1 else ""
             if target:
-                return target, rest
+                return target, body
         return None, text
 
     def _append_incoming(self, thread_id: str, text: str, source: str) -> None:
-        if source == "user":
-            self.threads.append_user(thread_id, text, source="user")
-        else:
-            self.threads.append_user(thread_id, text, source=source)
+        self.threads.append_user(thread_id, text, source=source)
 
     def _attach_dedupe(self, thread: Thread, canonical: str | None) -> None:
         if not canonical:
@@ -262,7 +385,31 @@ class SupervisorService:
             raise ValueError("message must be non-empty")
         if self.store.get_bot(bot_id) is None:
             raise KeyError(f"unknown bot: {bot_id}")
+        if explicit_action is not None and explicit_action not in ALLOWED_FAST_ACTIONS:
+            return {
+                "status": "error",
+                "error": "unknown_action",
+                "action": explicit_action,
+                "route": "fast",
+                "bot_id": bot_id,
+            }
         routed_thread_id, routed_text = self._parse_rule_route(text, thread_id)
+        if routed_thread_id is not None and not routed_text.strip():
+            return {
+                "status": "error",
+                "error": "empty_message",
+                "route": "rule",
+                "bot_id": bot_id,
+                "thread_id": routed_thread_id,
+            }
+        if explicit_action is not None and not routed_thread_id:
+            return {
+                "status": "error",
+                "error": "missing_thread_id",
+                "action": explicit_action,
+                "route": "fast",
+                "bot_id": bot_id,
+            }
         request = SupervisorRequest(
             bot_id=bot_id,
             text=routed_text,
@@ -299,9 +446,17 @@ class SupervisorService:
         # 3) Fast Path: thread hit / explicit mapping / rule route.
         if request.thread_id:
             thread = self.threads.get_thread(request.thread_id)
-            if thread is None or thread.bot_id != bot_id:
+            if thread is None:
                 return {
                     "status": "unknown_thread",
+                    "route": "fast",
+                    "bot_id": bot_id,
+                    "thread_id": request.thread_id,
+                }
+            if thread.bot_id != bot_id:
+                return {
+                    "status": "error",
+                    "error": "thread_not_owned",
                     "route": "fast",
                     "bot_id": bot_id,
                     "thread_id": request.thread_id,
@@ -339,15 +494,33 @@ class SupervisorService:
         timeout_s: float | None = None,
     ) -> dict:
         action = request.explicit_action or "dispatch"
+        if action not in ALLOWED_FAST_ACTIONS:
+            return {
+                "status": "error",
+                "error": "unknown_action",
+                "action": action,
+                "route": "fast",
+                "bot_id": request.bot_id,
+                "thread_id": thread.id,
+            }
         if action == "steer":
             self._append_incoming(thread.id, request.text, request.source)
             self._attach_dedupe(thread, canonical)
             self.threads.save_thread(thread)
-            result = self.steer_worker(thread_id=thread.id, message=request.text)
+            result = self.steer_worker(
+                thread_id=thread.id,
+                message=request.text,
+                bot_id=request.bot_id,
+            )
             result["route"] = "fast"
             return result
         if action == "cancel":
-            result = await self.cancel_run(thread_id=thread.id)
+            self._append_incoming(thread.id, request.text, request.source)
+            self._attach_dedupe(thread, canonical)
+            self.threads.save_thread(thread)
+            result = await self.cancel_run(
+                thread_id=thread.id, bot_id=request.bot_id
+            )
             result["route"] = "fast"
             return result
         self._append_incoming(thread.id, request.text, request.source)
@@ -377,9 +550,9 @@ class SupervisorService:
             return {"status": "error", "error": "empty_task"}
         canonical = ThreadManager.canonical_dedupe_key(context.source, context.dedupe_key)
         if thread_id:
-            thread = self.threads.get_thread(thread_id)
-            if thread is None or thread.bot_id != context.bot_id:
-                return {"status": "error", "error": "unknown_thread", "thread_id": thread_id}
+            thread, error = self.get_owned_thread(thread_id, context.bot_id)
+            if error is not None:
+                return error
         else:
             thread = self.threads.find_by_dedupe(context.bot_id, canonical)
             if thread is None:
@@ -506,11 +679,16 @@ class SupervisorService:
             self._run_threads[(subagent_id, run_id)] = thread.id
         queued = bool(result.get("queued") or status in {"queued", "inbox_queued"})
         if status not in {"running", "queued", "inbox_queued"}:
-            if status == "queue_full" and created_new_worker:
-                if self.subagent_manager._discard_empty_subagent(subagent_id):
-                    worker["subagent_id"] = None
-                    worker["run_id"] = None
-                    self._subagent_threads.pop(subagent_id, None)
+            if status == "queue_full":
+                self.threads.append_system(
+                    thread.id,
+                    f"[queue_full] {bounded_worker_summary(str(result.get('reason') or 'queue full'), 200)}",
+                )
+                if created_new_worker:
+                    if self.subagent_manager._discard_empty_subagent(subagent_id):
+                        worker["subagent_id"] = None
+                        worker["run_id"] = None
+                        self._subagent_threads.pop(subagent_id, None)
             thread.status = "idle"
         self.threads.save_thread(thread)
         active_worker = self.subagent_manager.active_run(subagent_id)
@@ -536,15 +714,27 @@ class SupervisorService:
             raise KeyError(f"unknown thread: {thread_id}")
         worker = thread.worker or {}
         subagent_id = worker.get("subagent_id")
-        run_id = worker.get("run_id")
         status = thread.status
-        if subagent_id and run_id:
-            active_worker = self.subagent_manager.active_run(subagent_id)
-            target_run = run_id
-            if active_worker is not None:
-                target_run = active_worker.run_id
-            try:
-                if self.subagent_manager.get_subagent(subagent_id) is not None:
+        waited: set[str] = set()
+        if (
+            subagent_id
+            and self.subagent_manager.get_subagent(subagent_id) is not None
+        ):
+            while True:
+                active = self.subagent_manager.active_run(subagent_id)
+                if active is not None:
+                    target_run = active.run_id
+                else:
+                    refreshed = self.threads.get_thread(thread_id)
+                    target_run = (
+                        (refreshed.worker or {}).get("run_id") if refreshed else None
+                    )
+                    if not target_run or target_run in waited:
+                        break
+                if target_run in waited:
+                    break
+                waited.add(target_run)
+                try:
                     envelope = await self.subagent_manager.get_subagent_run(
                         subagent_id=subagent_id,
                         run_id=target_run,
@@ -552,8 +742,10 @@ class SupervisorService:
                         timeout_s=timeout_s,
                     )
                     status = envelope.get("status")
-            except (KeyError, TimeoutError, ValueError):
-                pass
+                except (KeyError, TimeoutError, ValueError):
+                    break
+                # If a terminal run promoted queued inbox items into a
+                # follow-up run, loop to wait for that run as well.
         payload = self.read_thread_payload(thread_id)
         payload["thread_id"] = thread_id
         payload["status"] = status
@@ -569,6 +761,7 @@ class SupervisorService:
         thread_id: str | None = None,
         subagent_id: str | None = None,
         message: str,
+        bot_id: str | None = None,
     ) -> dict:
         if not (message or "").strip():
             return {"status": "error", "error": "empty_message"}
@@ -577,8 +770,31 @@ class SupervisorService:
             thread = self.threads.get_thread(thread_id)
             if thread is None:
                 return {"status": "error", "error": "unknown_thread", "thread_id": thread_id}
+            if bot_id is not None and thread.bot_id != bot_id:
+                return {
+                    "status": "error",
+                    "error": "thread_not_owned",
+                    "thread_id": thread.id,
+                    "bot_id": bot_id,
+                }
         elif subagent_id:
             thread = self.store.find_thread_for_worker(subagent_id)
+            if thread is not None and bot_id is not None and thread.bot_id != bot_id:
+                return {
+                    "status": "error",
+                    "error": "thread_not_owned",
+                    "thread_id": thread.id,
+                    "bot_id": bot_id,
+                }
+            if thread is None and bot_id is not None:
+                return {
+                    "status": "error",
+                    "error": "unknown_worker",
+                    "subagent_id": subagent_id,
+                    "bot_id": bot_id,
+                }
+        if not thread_id and not subagent_id:
+            return {"status": "error", "error": "missing_target", "bot_id": bot_id}
         target = subagent_id or (thread.worker.get("subagent_id") if thread else None)
         if not target:
             return {"status": "error", "error": "unknown_worker"}
@@ -620,12 +836,20 @@ class SupervisorService:
         thread_id: str | None = None,
         subagent_id: str | None = None,
         run_id: str | None = None,
+        bot_id: str | None = None,
     ) -> dict:
         thread = None
         if thread_id:
             thread = self.threads.get_thread(thread_id)
             if thread is None:
                 return {"status": "error", "error": "unknown_thread", "thread_id": thread_id}
+            if bot_id is not None and thread.bot_id != bot_id:
+                return {
+                    "status": "error",
+                    "error": "thread_not_owned",
+                    "thread_id": thread.id,
+                    "bot_id": bot_id,
+                }
         if subagent_id is None and thread is not None:
             subagent_id = thread.worker.get("subagent_id")
             if run_id is None:
@@ -637,6 +861,20 @@ class SupervisorService:
                 run_id = active.run_id if active is not None else thread.worker.get("run_id")
         elif subagent_id is not None and thread is None:
             thread = self.store.find_thread_for_worker(subagent_id)
+            if thread is not None and bot_id is not None and thread.bot_id != bot_id:
+                return {
+                    "status": "error",
+                    "error": "thread_not_owned",
+                    "thread_id": thread.id,
+                    "bot_id": bot_id,
+                }
+            if thread is None and bot_id is not None:
+                return {
+                    "status": "error",
+                    "error": "unknown_worker",
+                    "subagent_id": subagent_id,
+                    "bot_id": bot_id,
+                }
         if not subagent_id:
             return {"status": "error", "error": "unknown_worker"}
         if self.subagent_manager.get_subagent(subagent_id) is None:

@@ -182,3 +182,67 @@ async def test_bot_context_injects_bounded_thread_digest(tmp_path):
     assert "fix test_x" in prompt
     assert "fixed test_x" in prompt
     assert ".asterwynd/traces/run-9.json" in prompt
+
+
+class _GatedBotLLM:
+    def __init__(self):
+        self.calls: list[list] = []
+        self.started = __import__("asyncio").Event()
+        self.gate = __import__("asyncio").Event()
+        self._first = True
+
+    async def chat(self, messages, tools=None, model="gpt-4"):
+        self.calls.append(list(messages))
+        if self._first:
+            self._first = False
+            self.started.set()
+            await self.gate.wait()
+        user_text = next(
+            (str(m.content) for m in reversed(messages) if m.role == "user"), ""
+        )
+        if "first" in user_text:
+            content = "reply first"
+        elif "second" in user_text:
+            content = "reply second"
+        else:
+            content = "reply"
+        return LLMResponse(
+            content=content, stop_reason="end_turn", usage=Usage(2, 1)
+        )
+
+
+@pytest.mark.asyncio
+async def test_bot_concurrent_chat_is_serialized_and_snapshot_is_complete(tmp_path):
+    """Regression (S2 review MEDIUM): concurrent Bot chat must not interleave."""
+    import asyncio
+
+    llm = _GatedBotLLM()
+    service = _service(tmp_path, llm)
+    bot = service.create_bot(name="Aster")
+
+    first_task = asyncio.create_task(service.bot_chat(bot.id, "first question"))
+    await asyncio.wait_for(llm.started.wait(), timeout=2)
+    second_task = asyncio.create_task(service.bot_chat(bot.id, "second question"))
+    await asyncio.sleep(0.05)
+    # Second chat must wait behind the per-Bot lock; no interleaved second LLM call.
+    assert len(llm.calls) == 1
+
+    llm.gate.set()
+    first_result, second_result = await asyncio.gather(first_task, second_task)
+    assert len(llm.calls) == 2
+    assert first_result["content"] == "reply first"
+    assert second_result["content"] == "reply second"
+
+    second_call = llm.calls[1]
+    user_contents = [m.content for m in second_call if m.role == "user"]
+    assert "first question" in user_contents
+    assert "second question" in user_contents
+    assert user_contents.index("first question") < user_contents.index("second question")
+
+    store = SessionStore(first_result["session_dir"])
+    snapshot = store.load(first_result["session_id"])
+    assert snapshot is not None
+    user_msgs = [m.content for m in snapshot.messages if m.role == "user"]
+    assert user_msgs == ["first question", "second question"]
+    assistant_msgs = [m.content for m in snapshot.messages if m.role == "assistant"]
+    assert "reply first" in assistant_msgs and "reply second" in assistant_msgs

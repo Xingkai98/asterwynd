@@ -212,11 +212,12 @@ async def test_fast_path_second_message_and_rule_route_skip_router(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_same_bot_fast_path_busy_worker_queues_to_inbox_and_drains(tmp_path):
+async def test_same_bot_fast_path_busy_worker_end_turn_promotes_inbox(tmp_path):
+    """Regression (S2 review HIGH): end_turn + busy inbox must not lose the message."""
     router_llm = ScriptedLLM([], model="router-unused")
     worker_llm = _GatedWorkerLLM(
         [
-            LLMResponse(content="partial", stop_reason="max_tokens", usage=Usage(5, 2)),
+            LLMResponse(content="first done", stop_reason="end_turn", usage=Usage(5, 2)),
             LLMResponse(content="finished with inbox", stop_reason="end_turn", usage=Usage(5, 2)),
         ]
     )
@@ -242,13 +243,19 @@ async def test_same_bot_fast_path_busy_worker_queues_to_inbox_and_drains(tmp_pat
     assert service.subagent_manager.inbox_size(first["subagent_id"]) == 0
     assert router_llm.call_count == 0  # Fast Path thread hit never calls Router
 
+    assert worker_llm.call_count == 2
     second_call = worker_llm.calls[1].messages
     injected = [m for m in second_call if m.role == "user" and m.source == "inbox"]
     assert [m.content for m in injected] == ["follow up while busy"]
     entries = service.threads.entries(thread.id)
     texts = [e.text for e in entries]
     assert "first long task" in texts and "follow up while busy" in texts
+    assert any(t.startswith("[completed] first done") for t in texts)
     assert any(t.startswith("[completed] finished with inbox") for t in texts)
+    meta = service.threads.get_thread(thread.id)
+    assert len(meta.worker["run_ids"]) == 2
+    assert len(meta.worker["trace_refs"]) == 2
+    assert meta.budget["used"]["runs"] == 2
 
 
 @pytest.mark.asyncio
@@ -416,7 +423,7 @@ async def test_worker_dispatch_respects_daily_budget_gate(tmp_path):
 async def test_steer_worker_tool_queues_to_active_inbox(tmp_path):
     llm = _GatedWorkerLLM(
         [
-            LLMResponse(content="part", stop_reason="max_tokens", usage=Usage(2, 1)),
+            LLMResponse(content="part done", stop_reason="end_turn", usage=Usage(2, 1)),
             LLMResponse(content="steered done", stop_reason="end_turn", usage=Usage(2, 1)),
         ]
     )
@@ -431,10 +438,14 @@ async def test_steer_worker_tool_queues_to_active_inbox(tmp_path):
     llm.gate.set()
     waited = await service.wait_for_thread(thread.id, timeout_s=5)
     assert waited["status"] == "completed"
+    assert llm.call_count == 2
     injected = [
         m for m in llm.calls[1].messages if m.role == "user" and m.source == "inbox"
     ]
     assert [m.content for m in injected] == ["change approach"]
+    texts = [e.text for e in service.threads.entries(thread.id)]
+    assert any(t.startswith("[completed] part done") for t in texts)
+    assert any(t.startswith("[completed] steered done") for t in texts)
 
 
 def test_supervisor_reuses_standard_subagent_licenses(tmp_path):

@@ -38,6 +38,15 @@
 - [x] 4.6 运行 `witnessloop check --base origin/master --head HEAD`（self-review/pending manifest 时的预期红因如实记录，不伪造独立审阅）。
 - [x] 4.7 运行 benchmark smoke（gate-smoke，`--skip-p95`）确认 coding-agent 主路径不受影响。
 
+## 6. S2 独立审阅 CHANGES_REQUESTED 修复（2026-12-16）
+
+- [x] 6.1 [HIGH] `SubAgentManager` 终态收尾确定性 drain inbox 并创建同 session 后续 run（`Message(source="inbox")`、保持 depth/parent、预算准入失败落明确终态并通知 listener）；`SupervisorService.wait_for_thread` 循环等待提升出的后续 run；新增 `end_turn` 回归测试并移除依赖 `max_tokens` 的掩盖性测试（`tests/supervisor/test_s2_message_and_inbox.py`、`test_s2_e2e.py`）。
+- [x] 6.2 [MEDIUM] Router 9 工具按 `RouterContext.bot_id` 做 Thread/Worker/Artifact/Workflow 归属鉴权（`get_owned_thread` + service 层 bot_id 校验 + artifact/workflow ownership），越权返回明确错误且不读/改/取消；补跨 Bot 拒绝测试（`tests/supervisor/test_s2_router.py`）。
+- [x] 6.3 [MEDIUM] `BotSession` 增加 per-Bot `asyncio.Lock` 串行化同进程并发 `bot_chat`；补并发保序/快照完整测试；跨进程风险写入 design/docs 非目标。
+- [x] 6.4 [NIT] Thread 日志 `text` 加 `THREAD_LOG_TEXT_LIMIT=240` 有界摘要（完整任务保留在 Worker transcript）；`explicit_action` 仅允许 dispatch/steer/cancel（未知 `unknown_action`、缺 thread_id `missing_thread_id`）；`cancel` 写日志并附加 dedupe；`/thread <id>`/`@thread:<id>` 无正文返回 `empty_message` 不派发命令前缀；补 `tests/supervisor/test_s2_routing_nit.py`。
+- [x] 6.5 同步 `openspec/specs/supervisor/spec.md`、design/proposal/architecture 与 `workflow-events.jsonl` 受保护路径事件；按最终 head 重建三份 S2 manifest，保持如实 `pending-independent-review`（不伪造独立审阅）。
+- [x] 6.6 重跑新增/核心/Web/S1 回归、全量 pytest、OpenSpec strict validate、瘦 checker（pending exit 预期红因）与 witnessloop check 并如实记录。
+
 ## 5. 审阅与收尾
 
 - [x] 5.1 worker 自审修复并记录 `reviews/building-review.md`（逐任务验证与自审）；独立零记忆审阅由主控执行，先如实标注 self-review / pending-independent-review，不伪造独立审阅结论。

@@ -166,11 +166,16 @@ class _PausableScriptedLLM(ScriptedLLM):
 
 
 @pytest.mark.asyncio
-async def test_worker_busy_writes_inbox_and_loop_drains_with_source():
+async def test_worker_busy_end_turn_inbox_is_promoted_to_followup_run():
+    """Regression (S2 review HIGH): end_turn leaves no next iteration to drain.
+
+    The queued message must still be handled deterministically after the active
+    run terminates (not stranded in inbox with a completed Thread).
+    """
     llm = _PausableScriptedLLM(
         [
-            LLMResponse(content="partial", stop_reason="max_tokens"),
-            LLMResponse(content="finished", stop_reason="end_turn", usage=Usage(4, 2)),
+            LLMResponse(content="first done", stop_reason="end_turn", usage=Usage(5, 2)),
+            LLMResponse(content="followup done", stop_reason="end_turn", usage=Usage(4, 2)),
         ]
     )
     manager = SubAgentManager(
@@ -204,11 +209,22 @@ async def test_worker_busy_writes_inbox_and_loop_drains_with_source():
         timeout_s=5,
     )
     assert done["status"] == "completed"
+    session = manager._sessions[subagent_id]
+    assert len(session.runs) == 2
+    assert llm.call_count == 2
+    followup = await manager.get_subagent_run(
+        subagent_id=subagent_id,
+        run_id=session.runs[-1].run_id,
+        wait=True,
+        timeout_s=5,
+    )
+    assert followup["status"] == "completed"
+    assert followup["summary"] == "followup done"
     assert manager.inbox_size(subagent_id) == 0
     second_call = llm.calls[1].messages
     injected = [m for m in second_call if m.role == "user" and m.source == "inbox"]
-    assert len(injected) == 1
-    assert injected[0].content == "follow-up while busy"
+    assert [m.content for m in injected] == ["follow-up while busy"]
+    assert session.runs[0].depth == session.runs[1].depth == 1
     history = manager.drained_inbox_history()
     assert history and history[0]["source"] == "inbox"
     assert history[0]["thread_id"] == "t-1"
@@ -234,8 +250,18 @@ async def test_worker_inbox_full_returns_queue_full_without_raising():
     assert "worker inbox is full" in third["reason"]
     llm.gate.set()
     await manager.get_subagent_run(
-        subagent_id=subagent_id, run_id=third["run_id"], wait=True, timeout_s=5
+        subagent_id=subagent_id, run_id=second["run_id"], wait=True, timeout_s=5
     )
+    # ... and let the promoted follow-up run for the queued "second" finish.
+    session = manager._sessions[subagent_id]
+    if len(session.runs) > 1:
+        await manager.get_subagent_run(
+            subagent_id=subagent_id,
+            run_id=session.runs[-1].run_id,
+            wait=True,
+            timeout_s=5,
+        )
+    assert manager.inbox_size(subagent_id) == 0
 
 
 @pytest.mark.asyncio

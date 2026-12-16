@@ -1099,6 +1099,104 @@ class SubAgentManager:
     def drained_inbox_history(self) -> list[dict]:
         return list(self._drained_inbox)
 
+    def _promote_inbox_after_run(
+        self,
+        session: SubagentSessionRecord,
+        finished_run: SubagentRunRecord,
+    ) -> SubagentRunRecord | None:
+        """Deterministically process inbox items left when a run terminates.
+
+        A busy-worker message can be queued during the active run's *final*
+        LLM call; an ``end_turn`` response ends the loop without another
+        iteration, so an iteration-top-only drain would strand the item
+        forever.  On every terminal state, drain the bounded inbox and start
+        one follow-up run on the same worker session (preserving order, depth
+        and parent identity) with ``Message(source="inbox")``.  If the
+        follow-up cannot be admitted/reserved, record a terminal run so
+        listeners/Thread receive an explicit failure instead of a silently
+        lost queued message.  Returns the follow-up run when created.
+        """
+        if not self.worker_inbox_enabled:
+            return None
+        if session.active_run_id is not None:
+            return None
+        items = self.drain_worker_inbox(session.subagent_id)
+        if not items:
+            return None
+        task = "\n\n".join(item.content for item in items if item.content).strip()
+        if not task:
+            return None
+        budget_defaults = getattr(self.config, "subagents", None) if self.config else None
+        max_tokens = (
+            finished_run.max_tokens
+            if finished_run.max_tokens is not None
+            else getattr(budget_defaults, "default_max_tokens", None)
+        )
+        max_time_s = (
+            finished_run.max_time_s
+            if finished_run.max_time_s is not None
+            else getattr(budget_defaults, "default_max_time_s", None)
+        )
+        followup = SubagentRunRecord(
+            run_id=new_run_id(),
+            task=task,
+            status="queued",
+            max_tokens=max_tokens,
+            max_time_s=max_time_s,
+            parent_run_id=finished_run.parent_run_id,
+            workflow_id=finished_run.workflow_id,
+            node_id=finished_run.node_id,
+            depth=finished_run.depth,
+            edge=finished_run.edge,
+            graph_distance=finished_run.graph_distance,
+        )
+        try:
+            reservation = self.reserve_dispatch_budget(
+                task,
+                session=session,
+                mode=session.mode,
+                label=f"subagent-inbox:{session.subagent_id}",
+            )
+        except DailyBudgetExceeded as exc:
+            session.runs.append(followup)
+            self._mark_budget_exceeded(
+                session, followup, "daily_usd", None, reason=str(exc)
+            )
+            return followup
+        except Exception as exc:  # noqa: BLE001 - surface failure, never swallow
+            session.runs.append(followup)
+            self._mark_failed(
+                session,
+                followup,
+                str(exc),
+                TraceRecorder(task_id=session.subagent_id),
+            )
+            return followup
+        followup.budget_reservation = reservation
+        session.runs.append(followup)
+        self._remember_run_reservation(followup.run_id, reservation)
+        session.active_run_id = followup.run_id
+        session.status = "running"
+        session.messages.append(
+            Message(role="user", content=task, source="inbox")
+        )
+        waiter = asyncio.Event()
+        self._run_waiters[followup.run_id] = waiter
+        self._pending.append(
+            _QueueItem(
+                session=session,
+                run=followup,
+                context=copy_context(),
+                resume_snapshot=None,
+            )
+        )
+        self._pump_queue()
+        if self._take_back_if_queue_full(session, followup):
+            # ``_take_back_if_queue_full`` removed the run/released its budget;
+            # notify listeners so Supervisor Threads record an explicit failure.
+            self._notify_run_terminal(session, followup)
+        return followup
+
     async def run_subagent(
         self,
         *,
@@ -1645,13 +1743,25 @@ class SubAgentManager:
             # task was created; the release is idempotent either way.
             await self._run_loop(session, run, trace, resume_snapshot)
         finally:
-            self._release_run_budget(run.run_id)
-            self._permits.release(run.run_id)
-            waiter = self._run_waiters.pop(run.run_id, None)
-            if waiter is not None:
-                waiter.set()
-            # A permit just freed up: start the next queued run.
-            self._pump_queue()
+            try:
+                # Terminal inbox handoff MUST happen before the waiter wakes:
+                # a queued busy-worker message must never be stranded when the
+                # active run ended with no further iteration (e.g. end_turn).
+                self._promote_inbox_after_run(session, run)
+            except Exception:  # noqa: BLE001 - never break terminal cleanup
+                logger.warning(
+                    "Failed to promote worker inbox after run_id=%s",
+                    run.run_id,
+                    exc_info=True,
+                )
+            finally:
+                self._release_run_budget(run.run_id)
+                self._permits.release(run.run_id)
+                waiter = self._run_waiters.pop(run.run_id, None)
+                if waiter is not None:
+                    waiter.set()
+                # A permit just freed up: start the next queued run.
+                self._pump_queue()
 
     async def _run_loop(
         self,
@@ -1852,6 +1962,7 @@ class SubAgentManager:
         self._release_run_budget(run.run_id)
         self._write_result_artifacts(session, run)
         self._notify_run_terminal(session, run)
+        self._promote_inbox_after_run(session, run)
 
     def _write_result_artifacts(
         self,
@@ -1929,6 +2040,7 @@ class SubAgentManager:
         session.status = "idle"
         self._release_run_budget(run.run_id)
         self._notify_run_terminal(session, run)
+        self._promote_inbox_after_run(session, run)
 
     def _mark_cancelled(
         self,
@@ -1946,6 +2058,7 @@ class SubAgentManager:
         session.status = "idle"
         self._release_run_budget(run.run_id)
         self._notify_run_terminal(session, run)
+        self._promote_inbox_after_run(session, run)
 
     def _mark_budget_exceeded(
         self,
@@ -1989,6 +2102,7 @@ class SubAgentManager:
         session.status = "idle"
         self._release_run_budget(run.run_id)
         self._notify_run_terminal(session, run)
+        self._promote_inbox_after_run(session, run)
 
     def _snapshot_store(self) -> SubagentSnapshotStore:
         if self._snapshot_store_impl is None:

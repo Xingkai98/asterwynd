@@ -14,6 +14,7 @@ Memory injection uses the existing ``ContextBuilder``:
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from agent.config import AsterwyndConfig
@@ -146,6 +147,11 @@ class BotSession:
         self.store = SessionStore(str(paths.bot_sessions_dir(service.workspace_root, bot.id)))
         self.messages: list[Message] = []
         self.resume_snapshot = None
+        # Per-Bot in-process serialization: concurrent chat calls on the same
+        # Bot share ``messages``/``resume_snapshot`` and the on-disk SessionStore
+        # snapshot, so runs must not interleave. Cross-process concurrency is
+        # documented as a non-goal (single-writer snapshot last-write-wins).
+        self._lock: asyncio.Lock | None = None
         snapshot = self.store.load(self.session_id)
         if snapshot is not None:
             self.resume_snapshot = snapshot
@@ -198,31 +204,34 @@ class BotSession:
         )
 
     async def run(self, text: str, *, source: str = "user") -> dict:
-        loop = self.build_loop()
-        run_id = new_run_id()
-        if self.resume_snapshot is not None:
-            messages = [Message(role="user", content=text, source=source)]
-            result = await loop.run(
-                messages,
-                session_id=self.session_id,
-                run_id=run_id,
-                resume_snapshot=self.resume_snapshot,
-            )
-            self.resume_snapshot = None
-            self.messages = messages
-        else:
-            self.messages.append(Message(role="user", content=text, source=source))
-            result = await loop.run(
-                self.messages,
-                session_id=self.session_id,
-                run_id=run_id,
-            )
-        return {
-            "bot_id": self.bot.id,
-            "session_id": self.session_id,
-            "run_id": run_id,
-            "content": result.content,
-            "stop_reason": result.stop_reason.value,
-            "message_count": len(self.messages),
-            "session_dir": str(paths.bot_sessions_dir(self.service.workspace_root, self.bot.id)),
-        }
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            loop = self.build_loop()
+            run_id = new_run_id()
+            if self.resume_snapshot is not None:
+                messages = [Message(role="user", content=text, source=source)]
+                result = await loop.run(
+                    messages,
+                    session_id=self.session_id,
+                    run_id=run_id,
+                    resume_snapshot=self.resume_snapshot,
+                )
+                self.resume_snapshot = None
+                self.messages = messages
+            else:
+                self.messages.append(Message(role="user", content=text, source=source))
+                result = await loop.run(
+                    self.messages,
+                    session_id=self.session_id,
+                    run_id=run_id,
+                )
+            return {
+                "bot_id": self.bot.id,
+                "session_id": self.session_id,
+                "run_id": run_id,
+                "content": result.content,
+                "stop_reason": result.stop_reason.value,
+                "message_count": len(self.messages),
+                "session_dir": str(paths.bot_sessions_dir(self.service.workspace_root, self.bot.id)),
+            }

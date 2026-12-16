@@ -67,8 +67,16 @@ class ListThreadsTool(Tool):
         self.context = context
 
     async def execute(self, bot_id: str | None = None, limit: int = 20, **kwargs) -> str:
+        if bot_id is not None and bot_id != self.context.bot_id:
+            payload = {
+                "error": "forbidden_bot",
+                "bot_id": self.context.bot_id,
+                "requested_bot_id": bot_id,
+            }
+            self.context.record("ListThreads", rejected="forbidden_bot")
+            return json.dumps(payload, ensure_ascii=False)
         payload = self.service.list_threads_payload(
-            bot_id=bot_id or self.context.bot_id, limit=limit
+            bot_id=self.context.bot_id, limit=limit
         )
         self.context.record("ListThreads", count=len(payload["threads"]))
         return json.dumps(payload, ensure_ascii=False)
@@ -95,12 +103,16 @@ class ReadThreadTool(Tool):
         self.context = context
 
     async def execute(self, thread_id: str, limit: int = 24, **kwargs) -> str:
+        thread, error = self.service.get_owned_thread(thread_id, self.context.bot_id)
+        if error is not None:
+            self.context.record("ReadThread", rejected=error.get("error"))
+            return json.dumps(error, ensure_ascii=False)
         try:
-            payload = self.service.read_thread_payload(thread_id, limit=limit)
+            payload = self.service.read_thread_payload(thread.id, limit=limit)
         except KeyError:
             return json.dumps({"error": "unknown_thread", "thread_id": thread_id})
-        self.context.thread_id = thread_id
-        self.context.record("ReadThread", thread_id=thread_id)
+        self.context.thread_id = thread.id
+        self.context.record("ReadThread", thread_id=thread.id)
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -188,6 +200,7 @@ class SteerWorkerTool(Tool):
             thread_id=thread_id or self.context.thread_id,
             subagent_id=subagent_id,
             message=message,
+            bot_id=self.context.bot_id,
         )
         self.context.record("SteerWorker", status=result.get("status"))
         return json.dumps(result, ensure_ascii=False)
@@ -225,6 +238,7 @@ class CancelRunTool(Tool):
             thread_id=thread_id or self.context.thread_id,
             subagent_id=subagent_id,
             run_id=run_id,
+            bot_id=self.context.bot_id,
         )
         self.context.record("CancelRun", status=result.get("status"))
         return json.dumps(result, ensure_ascii=False)
@@ -294,18 +308,37 @@ class UpdateThreadTool(Tool):
             for key in ("goal", "gate", "subscriber_mode", "dedupe_key")
             if kwargs.get(key) is not None
         }
+        thread, error = self.service.get_owned_thread(thread_id, self.context.bot_id)
+        if error is not None:
+            self.context.record("UpdateThread", rejected=error.get("error"))
+            return json.dumps(error, ensure_ascii=False)
         try:
-            thread = self.service.threads.update_thread(thread_id, **fields)
+            thread = self.service.threads.update_thread(thread.id, **fields)
         except (KeyError, ValueError) as exc:
             return json.dumps({"error": str(exc), "thread_id": thread_id})
-        self.context.record("UpdateThread", thread_id=thread_id, fields=sorted(fields))
-        return json.dumps({"thread_id": thread_id, "thread": thread.to_dict()}, ensure_ascii=False)
+        self.context.record("UpdateThread", thread_id=thread.id, fields=sorted(fields))
+        return json.dumps({"thread_id": thread.id, "thread": thread.to_dict()}, ensure_ascii=False)
 
 
 class GetWorkflowRouterTool(GetWorkflowTool):
     """Reuse the existing GetWorkflow implementation under the router whitelist."""
 
     permission = AGENT_STATE_PERMISSION
+
+    def __init__(self, manager, service=None, context: RouterContext | None = None):
+        super().__init__(manager)
+        self.service = service
+        self.context = context
+
+    async def execute(self, **kwargs) -> str:
+        if self.service is not None and self.context is not None:
+            workflow_id = str(kwargs.get("workflow_id") or "")
+            error = self.service.workflow_access_error(
+                workflow_id, self.context.bot_id
+            )
+            if error is not None:
+                return json.dumps(error, ensure_ascii=False)
+        return await super().execute(**kwargs)
 
 
 @tool_parameters(
@@ -339,7 +372,9 @@ class ReadArtifactTool(Tool):
         limit: int = 4000,
         **kwargs,
     ) -> str:
-        payload = self.service.read_artifact(ref, offset=offset, limit=limit)
+        payload = self.service.read_artifact(
+            ref, offset=offset, limit=limit, bot_id=self.context.bot_id
+        )
         self.context.record("ReadArtifact", ref=ref)
         return json.dumps(payload, ensure_ascii=False)
 
@@ -354,6 +389,6 @@ def build_router_tools(service, context: RouterContext) -> list[Tool]:
         CancelRunTool(service, context),
         AskUserTool(service, context),
         UpdateThreadTool(service, context),
-        GetWorkflowRouterTool(service.subagent_manager),
+        GetWorkflowRouterTool(service.subagent_manager, service, context),
         ReadArtifactTool(service, context),
     ]

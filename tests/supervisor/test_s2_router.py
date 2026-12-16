@@ -136,3 +136,117 @@ async def test_router_tools_metadata_and_ask_user(tmp_path):
 
     workflow = json.loads(await tools["GetWorkflow"].execute(workflow_id="missing-wf"))
     assert isinstance(workflow, dict)
+
+
+@pytest.mark.asyncio
+async def test_router_tools_enforce_bot_ownership(tmp_path):
+    """Regression (S2 review MEDIUM): cross-Bot List/Read/Update/Steer/Cancel/Artifact denied."""
+    from agent.artifact_store import AgentArtifactStore
+    from agent.supervisor.tools import build_router_tools
+
+    service = _service(tmp_path, router_llm=ScriptedLLM(model="r"))
+    bot_a = service.create_bot(name="A")
+    bot_b = service.create_bot(name="B")
+    thread_a = service.threads.create_thread(bot_a.id, goal="a")
+    thread_b = service.threads.create_thread(bot_b.id, goal="secret-b")
+    service.threads.append_user(thread_b.id, "secret log line")
+    # Wire a worker run + artifact owned by Bot B.
+    artifact_store = AgentArtifactStore.for_workspace(tmp_path, "worker-runb")
+    result_ref_b = artifact_store.save_result("result", "secret B result")
+    service.threads.append_worker_result(
+        thread_b.id,
+        subagent_id="sa-b",
+        run_id="runb",
+        status="completed",
+        summary="secret B result",
+        result_ref=result_ref_b,
+    )
+    # Minimal workflow owner evidence for Bot B.
+    class _State:
+        subagent_id = "sa-b"
+        subagent_ids = []
+        item_runs = []
+
+    class _Scheduler:
+        workflow_id = "wf-b"
+        _states = {"n": _State()}
+
+    service.subagent_manager.register_workflow(_Scheduler())
+
+    ctx_a = RouterContext(bot_id=bot_a.id)
+    tools_a = {tool.name: tool for tool in build_router_tools(service, ctx_a)}
+
+    cross_list = json.loads(await tools_a["ListThreads"].execute(bot_id=bot_b.id))
+    assert cross_list["error"] == "forbidden_bot"
+    assert "threads" not in cross_list
+
+    own_list = json.loads(await tools_a["ListThreads"].execute())
+    assert [t["id"] for t in own_list["threads"]] == [thread_a.id]
+
+    cross_read = json.loads(
+        await tools_a["ReadThread"].execute(thread_id=thread_b.id)
+    )
+    assert cross_read["error"] == "thread_not_owned"
+    assert "entries" not in cross_read
+    assert ctx_a.thread_id is None
+
+    cross_update = json.loads(
+        await tools_a["UpdateThread"].execute(
+            thread_id=thread_b.id, goal="hacked", gate="passed"
+        )
+    )
+    assert cross_update["error"] == "thread_not_owned"
+    assert service.threads.get_thread(thread_b.id).goal == "secret-b"
+    assert service.threads.get_thread(thread_b.id).gate == "open"
+
+    cross_dispatch = json.loads(
+        await tools_a["DispatchWorker"].execute(
+            thread_id=thread_b.id, task="hijack"
+        )
+    )
+    assert cross_dispatch["error"] == "thread_not_owned"
+    assert len(service.threads.entries(thread_b.id)) == 2  # user + worker, unchanged
+
+    cross_steer = json.loads(
+        await tools_a["SteerWorker"].execute(
+            thread_id=thread_b.id, message="steer hijack"
+        )
+    )
+    assert cross_steer["status"] == "error"
+    assert cross_steer["error"] == "thread_not_owned"
+
+    cross_cancel = json.loads(
+        await tools_a["CancelRun"].execute(thread_id=thread_b.id)
+    )
+    assert cross_cancel["status"] == "error"
+    assert cross_cancel["error"] == "thread_not_owned"
+
+    cross_artifact = json.loads(
+        await tools_a["ReadArtifact"].execute(ref=result_ref_b)
+    )
+    assert cross_artifact["forbidden"] is True
+    assert cross_artifact["error"] == "artifact_not_owned"
+    assert cross_artifact["content"] == ""
+
+    own_artifact = json.loads(
+        await tools_a["ReadArtifact"].execute(ref=result_ref_b)
+    )
+    assert own_artifact["forbidden"] is True
+
+    cross_workflow = json.loads(
+        await tools_a["GetWorkflow"].execute(workflow_id="wf-b")
+    )
+    assert cross_workflow["error"] == "workflow_not_owned"
+
+    # Bot B can still read its own thread and artifact.
+    ctx_b = RouterContext(bot_id=bot_b.id)
+    tools_b = {tool.name: tool for tool in build_router_tools(service, ctx_b)}
+    own_read = json.loads(
+        await tools_b["ReadThread"].execute(thread_id=thread_b.id)
+    )
+    assert own_read["thread"]["id"] == thread_b.id
+    b_artifact = json.loads(
+        await tools_b["ReadArtifact"].execute(ref=result_ref_b)
+    )
+    assert b_artifact["content"] == "secret B result"
+    assert not b_artifact.get("forbidden")

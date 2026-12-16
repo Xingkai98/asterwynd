@@ -17,6 +17,19 @@ from agent.team.models import RoomEntry
 from agent.team.roomlog import RoomLog, render_lines
 
 DEFAULT_WORKER_SUMMARY_CHARS = 100
+#: Hard upper bound for any non-worker text written into a Thread log entry.
+#: Thread logs keep bounded excerpts/summaries + refs only (never full
+#: transcripts); the full task stays in the Worker/AgentLoop transcript.
+THREAD_LOG_TEXT_LIMIT = 240
+
+
+def bounded_thread_text(text: str, limit: int = THREAD_LOG_TEXT_LIMIT) -> str:
+    text = "" if text is None else str(text)
+    if limit <= 0 or len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    return text[: limit - 1] + "…"
 
 
 def bounded_worker_summary(text: str, limit: int = DEFAULT_WORKER_SUMMARY_CHARS) -> str:
@@ -126,12 +139,13 @@ class ThreadManager:
 
     def append_user(self, thread_id: str, text: str, *, source: str = "user") -> RoomEntry:
         log = self.log(thread_id)
+        bounded = bounded_thread_text(text)
         if source == "user":
-            return log.append_user(text)
-        return log.append(speaker=source, kind="post", text=text)
+            return log.append_user(bounded)
+        return log.append(speaker=source, kind="post", text=bounded)
 
     def append_system(self, thread_id: str, text: str) -> RoomEntry:
-        return self.log(thread_id).append_system(text)
+        return self.log(thread_id).append_system(bounded_thread_text(text))
 
     def append_worker_result(
         self,
