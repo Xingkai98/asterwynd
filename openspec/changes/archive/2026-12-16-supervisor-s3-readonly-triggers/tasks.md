@@ -34,10 +34,10 @@
 
 ## 5. 审阅与收尾
 
-- [x] 5.1 记录 `reviews/building-review.md`（逐任务验证、真实测试结果、self-review findings 与修复、遗留/未做项、`## 闭环出口` 如实标待独立审阅非 PASS）。
+- [x] 5.1 记录 `reviews/building-review.md`（逐任务验证、真实测试结果、self-review findings 与修复、遗留/未做项）；Final 独立零记忆审阅（reviewer terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`，与实现 worker 不同）已对 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`）判定 PASS，`## 闭环出口` 为 PASS，三份 manifest 已绑定真实独立审阅证据（`review_status=PASS`）。
 - [x] 5.2 同步正式规格并写 `workflow-events.jsonl` 受保护路径事件。
 - [x] 5.3 归档 change 到 `openspec/changes/archive/2026-12-16-supervisor-s3-readonly-triggers/`，确认 backlog 不引用。
-- [x] 5.4 用归档目录名生成 grill / grill-adversarial / building 三份 witnessloop 形态 manifest（如实 pending-independent-review）。
+- [x] 5.4 用归档目录名生成 grill / grill-adversarial / building 三份 witnessloop 形态 manifest；Final 独立审阅 PASS 后绑定真实 reviewer id（`structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`）、实现 worker author id（`worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）与 `review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`。
 - [x] 5.5 推送分支并汇报 commit/改动/设计取舍/测试结果/遗留风险。
 - [ ] 5.6 (post-merge) PR 合入后为 issue #354 补完成说明 comment 并关闭，确认 master 与归档状态。
 
@@ -47,3 +47,10 @@
 - [x] 6.2 [MEDIUM] self-write 观察者由 `SupervisorService` 构造时挂载到共享 Worker `WorkspacePolicy`（`SelfWriteRegistry.observe` + `self_write_registry()`，独立于 TriggerRuntime 生命周期，TriggerRuntime 复用共享 registry；record/consume 前刷新磁盘），覆盖 Web/CLI supervisor send 与 Worker Write/Edit；补 `test_supervisor_worker_self_write_recorded_without_trigger_runtime`、`tests/web_tests/test_supervisor_s3_web.py::test_web_supervisor_worker_write_suppressed_by_later_fs_poll`。
 - [x] 6.3 [LOW/NIT] self-write suppressed 事件顶层 `actor_run_id` 填 matched actor；fs 扫描 OSError（文件指纹失败/目录 walk 失败/root stat 失败）保留上一轮指纹不误报 deleted/created；cron 补发错过分钟/区间且 pending 桶未 ack 可跨 poll/重启重试，运行时/bus 按 ack/release 提交或重试；example 去除重复 `sources` 键并修正保留源注释；修复 remove observer 单测；CLI 未知 `--source` 非零退出；补对应测试。
 - [x] 6.4 同步正式规格/design/proposal/docs/README/example 与 `workflow-events.jsonl`；重跑 S3 定向、相关回归、全量 pytest、OpenSpec strict validate、benchmark-gate、checker 与 witnessloop（保持 manifest 如实 pending，不伪造独立审阅）。
+
+## 8. Final 独立审阅证据绑定（2026-12-16）
+
+- [x] 8.1 Final 独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`，与实现 worker `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6` 不同）对 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）完成 Final 独立审阅并判定 **PASS**，可作 v1 收尾基线。
+- [x] 8.2 三份 review 文档（`grill-design.md` / `grill-adversarial.md` / `building-review.md`）如实记录真实审阅者、审阅对象、复核范围与 PASS 结论；`building-review.md` 的 `## 闭环出口` 改为 `PASS`；三份 manifest 绑定真实 reviewer/author/`review_status=PASS`/`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`（本次不改代码逻辑）。
+- [x] 8.3 如实登记已知遗留：72 任务配对基准未跑（仅 gate-smoke）；fs 派发失败无重试为 v1 边界；确认 2 项 MEDIUM 与全部 LOW/NIT 已真实落地、无新 medium/high；审阅者实跑 S3 定向（含 Web 回归）85 passed、相关回归 2026 passed、OpenSpec strict validate 30 passed、witnessloop check 通过。
+- [x] 8.4 运行 `uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` 与 `witnessloop check --base origin/master --head HEAD` 均 exit 0。

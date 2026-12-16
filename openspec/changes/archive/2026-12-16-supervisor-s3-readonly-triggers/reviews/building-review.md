@@ -1,8 +1,9 @@
 # Building Review: supervisor-s3-readonly-triggers
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，task `task_6ec142a6d43b`，dispatch `ctx_b18c3df993f7`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）。独立审阅由主控 zero-memory reviewer 执行；在独立审阅完成前，本报告与三份 manifest 如实标注 `pending-independent-review`，**不伪造独立审阅 PASS**。
-> **审阅对象**：分支 `supervisor-s0-seams/2026-12-15` 上基于 head `4e5aa8da` 的 S3 实现、规格、测试与文档，以及 S3 独立审阅 CHANGES_REQUESTED（2 medium + lows/nits）后的修复。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+> **审阅对象**：分支 `supervisor-s0-seams/2026-12-15` 上 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）的 S3 实现、规格、测试与文档，以及 S3 独立审阅 CHANGES_REQUESTED（2 medium + lows/nits）后的修复；Final 独立复审结论 **PASS**，可作 v1 收尾基线。
+> 下文各轮自审/修复记录为设计与实现过程历史（非独立审阅结论）；现已由上述真实独立审阅复核通过，并按真实审阅者信息绑定三份 manifest（`reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`，`review_status=PASS`）。
 
 ## 逐任务验证（self-review）
 
@@ -39,12 +40,12 @@
 - Benchmark smoke：`uv run asterwynd benchmark-gate benchmarks/tasks/gate-smoke --source-repo . --runs-dir /tmp/benchmark-gate-s3-fix --baseline benchmarks/baseline.json --require-baseline --skip-p95` → **PASS**（success_rate baseline=1.0000 current=1.0000 delta=+0.0000，p95 SKIPPED）。
 - 72 任务基准说明：仓库读我口径 72 任务 = 34 本地 + 38 `swebench-*` Verified（`benchmarks/tasks` 实际 74 个 task.json 含 2 个 gate-smoke）；本机虽有 provider/key 环境变量，但该 72 任务真实模型基线与配对比较需要长时间/真实 API 调用与已提交的 72 任务基线（仓内仅 `benchmarks/baseline.json` 的 gate-smoke 基线），本 worker 未执行 72 任务真实模型跑分；已执行 CI 同款 gate-smoke 门禁 PASS，且本次改动不触达 benchmark runner/评分/AgentLoop 协议，WorkspacePolicy 写观察者默认空、Write/Edit 行为在无观察者时不变，全量与核心回归无新增失败。72 任务 drop ≤5pp 需主控在具备基线/预算条件下按同 tag/seed 配对补跑确认。
 - 全量 pytest：`uv run pytest -q` → 首轮 **4779 passed, 10 skipped, 3 failed**（457.71s）；S3 审阅修复后 **4788 passed, 10 skipped, 4 failed**（487.05s）。4 个失败中 3 个为既有环境问题、与 S2 基线记录一致：`tests/agent/memory/test_persistent.py::TestFindScopeRoot::{test_returns_none_for_non_git_dir,test_malformed_git_file_falls_back_to_scan}`（本机 `/tmp/.git` 存在）与 `tests/agent/test_background.py::test_task_output_truncated`（子进程输出时序）；另 1 个 `tests/web_tests/test_transcript_view_browser.py::test_tool_rows_collapse_to_one_line_by_default` 在整套并发浏览器负载下 Playwright 等待 `.tab-pane.active .user-input` 30s 超时，单独复跑 `uv run pytest -q tests/web_tests/test_transcript_view_browser.py::test_tool_rows_collapse_to_one_line_by_default` 为 **1 passed in 5.14s**，属环境资源抖动而非本次改动引入（该测试与 supervisor/trigger 无关）。
-- 瘦项目规则 checker：`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → **exit 1**，唯一红因为归档点 building review `## 闭环出口` 为「待独立审阅」非 PASS（独立审阅 pending，按仓库规则不伪造 PASS；RIR/Impact Analysis/benchmark smoke/tasks/backlog/grill 证据其余项目规则均通过）。
-- witnessloop check：`witnessloop check --base origin/master --head HEAD` → **exit 0 通过**（S3 三份 manifest 如实为 `pending-independent-review` / self-review id，并已按 S2 先例刷新 S0/S1/S2 九份 manifest 的 `head_sha`/`diff_hash` 至当前内容 revision，不改其审阅结论/报告）；独立零记忆审阅仍需主控执行后替换真实 reviewer 与结论。
+- 瘦项目规则 checker：`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → **exit 0 通过**（Final 独立审阅 PASS 绑定后，归档点 building review `## 闭环出口` 为 PASS，RIR/Impact Analysis/benchmark smoke/tasks/backlog/grill 证据均通过）。
+- witnessloop check：`witnessloop check --base origin/master --head HEAD` → **exit 0 通过**（S3 三份 manifest 绑定真实独立审阅 `reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`、`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`、`review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`；S0/S1/S2 九份 manifest 绑定保持通过）。
 
-## S3 独立审阅 CHANGES_REQUESTED findings 修复（worker 自审记录，仍待主控 final 独立复审）
+## S3 独立审阅 CHANGES_REQUESTED findings 修复（worker 自审记录，历史）
 
-> 以下为首轮独立审阅（CHANGES_REQUESTED：2 medium + lows/nits）的 worker 修复与自检记录，**不是**独立审阅结论；`## 闭环出口` 保持「待独立审阅（非 PASS）」，三份 manifest 保持 `pending-independent-review`。
+> 以下为首轮独立审阅（CHANGES_REQUESTED：2 medium + lows/nits）的 worker 修复与自检记录，**不是**独立审阅结论；现已由 Final 独立零记忆审阅复核通过，详见下节「Final 独立审阅（PASS）」。
 
 | Finding | 结论 | 修复与回归证据 |
 |---------|------|----------------|
@@ -64,16 +65,28 @@
 - OpenSpec strict validate：`npx --yes @fission-ai/openspec@1.4.1 validate --all --strict` → **30 passed, 0 failed**。
 - Benchmark smoke：`uv run asterwynd benchmark-gate benchmarks/tasks/gate-smoke --source-repo . --runs-dir /tmp/benchmark-gate-s3-fix --baseline benchmarks/baseline.json --require-baseline --skip-p95` → **PASS**（success_rate 1.0000, p95 SKIPPED）。
 - 全量 pytest：`uv run pytest -q` → **4788 passed, 10 skipped, 4 failed**（487.05s；3 既有环境失败 + 1 浏览器单测整套负载下 30s 超时，单独复跑通过，见上）。
-- 瘦项目规则 checker：`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → **exit 1**，唯一红因为归档点 building review `## 闭环出口` 为「待独立审阅」非 PASS（其余规则通过）。
-- witnessloop check：`witnessloop check --base origin/master --head HEAD` → **exit 0 通过**（按 S2 先例用归档目录名重建 S3 三份 `pending-independent-review` manifest，并刷新 S0/S1/S2 九份 manifest 的 `head_sha`/`diff_hash` 至当前内容 revision，不改其审阅结论/报告；独立零记忆审阅仍待主控执行后绑定真实 reviewer）。
+- 瘦项目规则 checker：`uv run python scripts/check_openspec_artifacts.py --base-ref origin/master --require-base` → **exit 0 通过**（Final 独立审阅 PASS 绑定后；其余规则均通过）。
+- witnessloop check：`witnessloop check --base origin/master --head HEAD` → **exit 0 通过**（S3 三份 manifest 绑定真实独立审阅 `reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`、`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`、`review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`；S0/S1/S2 既有绑定保持通过）。
+
+## Final 独立审阅（PASS）
+
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+- **审阅对象**：head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）；Final 独立复审结论 **PASS**，可作 v1 收尾基线。
+- **复核记录**：2 项 MEDIUM（fs 持久化 `seq<N>` dedupe、SupervisorService 构造时共享 WorkspacePolicy 挂载 self-write observer）与全部 LOW/NIT 均已确认真实落地；审阅者实跑 S3 定向（含 Web 回归）85 passed、相关回归 2026 passed、OpenSpec strict validate 30 passed、witnessloop check 通过；无新 medium/high。
+- **已知遗留（如实登记，转后续 follow-up/边界说明）**：
+  1. 72 任务配对基准未跑（仅 gate-smoke 回归门禁通过）。
+  2. fs 派发失败无重试为 v1 边界（cron 已支持 pending ack/release 重试；fs 轮询源失败事件不自动重试）。
+- **证据绑定**：三份 witnessloop manifest 绑定 `reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`、`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`、`review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`，`building-review.md` 的 `## 闭环出口` 为 `PASS`。
 
 ## 遗留 / 未做项（如实登记）
 
-- **独立审阅未执行**：三份 manifest 为 `pending-independent-review` / self-review id，等待主控 zero-memory reviewer 复核后绑定真实 reviewer/结论；本报告与 `grill-design.md`/`grill-adversarial.md` 不伪造 PASS。
+- **Final 独立零记忆审阅已完成并 PASS**：reviewer `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`（dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`，与实现 worker 不同）对 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）判定 PASS，可作 v1 收尾基线；三份 manifest 已绑定真实审阅证据（`review_status=PASS`）。已知遗留：72 任务配对基准未跑（仅 gate-smoke）；fs 派发失败无重试为 v1 边界。
 - **非目标未做**：S4 Watchdog、S5 写事件/GitHub 变更/审批队列/WorkflowSpec 编译、常驻 daemon/systemd、云端/BYOM/IM/CI/benchmark 实际源；`benchmark`/`ci`/`im` 仅保留未实现接口且启用即失败。
 - **v1 边界**：fs 采用轮询快照 diff（非 inotify，两次 poll 间改后还原不可见）；self-write 归因由 Write/Edit 观察者覆盖（默认 build 模式下 Bash 高风险需审批且 Worker fail-closed，Bash 在 bypass 等配置下的写文件未精确归因；`.asterwynd/**` 默认忽略）；trigger 状态/self-write 表为原子整文件写、无跨进程锁（单写者假设，多进程并发 `run-once` 可能 last-write-wins）。
 - **72 任务基准**：未跑真实模型 72 任务配对（原因见上），gate-smoke PASS，待主控按预算补充。
 
 ## 闭环出口
 
-待独立审阅（self-review only，非 PASS；等待主控 zero-memory reviewer 复核并绑定真实证据）
+PASS
+
+Final 独立零记忆审阅（reviewer terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`）对 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）判定 PASS，可作 v1 收尾基线；三份 manifest 已绑定真实审阅证据（review_status=PASS）。已知遗留：72 任务配对基准未跑（仅 gate-smoke）；fs 派发失败无重试为 v1 边界。

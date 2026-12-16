@@ -1,8 +1,8 @@
 # Grill Design Review: supervisor-s3-readonly-triggers
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，task `task_6ec142a6d43b`，dispatch `ctx_b18c3df993f7`）。独立零记忆审阅由主控执行；在独立审阅完成前，本文件与三份 manifest 如实标注 `pending-independent-review`，不伪造独立审阅结论。
-> **审阅对象**：`openspec/changes/supervisor-s3-readonly-triggers/`（`proposal.md`、`design.md`、`specs/`、`tasks.md`）
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+> **审阅对象**：`openspec/changes/supervisor-s3-readonly-triggers/`（`proposal.md`、`design.md`、`specs/`、`tasks.md`）与 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）；Final 独立审阅结论 **PASS**，可作 v1 收尾基线。
 > **基线**：分支 `supervisor-s0-seams/2026-12-15` head `4e5aa8da`（S0/S1/S2 已完成并独立审阅 PASS）
 
 ## Confirmed Decisions
@@ -22,7 +22,14 @@
 
 无（本 change 设计边界由主控任务书、issue #339/#354 与上列 Confirmed Decisions 明确；无额外停轮裁决项。）
 
-## 自审说明（非独立审阅）
+## Final 独立审阅（PASS）
 
-- 本记录是 worker 按 grilling 等价标准完成的 design 自审，**不是**独立零记忆审阅结论。
-- 独立审阅由主控 zero-memory reviewer 执行；完成后需在 `reviews/grill-design.md` / `grill-adversarial.md` / `building-review.md` 与三份 manifest 中绑定真实独立审阅证据并替换 `pending-independent-review`。
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+- **审阅对象**：head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）；结论 **PASS**，可作 v1 收尾基线。
+- **复核记录**：设计决策与实现一致；确认 2 项 MEDIUM（fs 持久化 `seq<N>` dedupe、SupervisorService 构造时共享 WorkspacePolicy 挂载 self-write observer）与全部 LOW/NIT 已真实落地；审阅者实跑 S3 定向（含 Web 回归）85 passed、相关回归 2026 passed、OpenSpec strict validate 30 passed、witnessloop check 通过；无新 medium/high。
+- **已知遗留（如实登记）**：72 任务配对基准未跑（仅 gate-smoke）；fs 派发失败无重试为 v1 边界。
+- **证据绑定**：三份 manifest 绑定 `reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`、`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`、`review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`。
+
+## 自审说明（历史，非独立审阅）
+
+- 上述 `Confirmed Decisions` 为 worker 按 grilling 等价标准完成的 design 自审准备记录；现已由 Final 独立零记忆审阅复核通过并绑定真实独立审阅证据。

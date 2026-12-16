@@ -1,10 +1,11 @@
 # Grill Adversarial Review: supervisor-s3-readonly-triggers
 
-> **审阅状态：待独立零记忆审阅（self-review only，非 PASS）**
-> **自审者**：实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，task `task_6ec142a6d43b`，dispatch `ctx_b18c3df993f7`）。独立审阅由主控 zero-memory reviewer 执行；本文件如实记录设计级自审与后续修复，**不伪造独立审阅 PASS**。
-> **审阅对象**：`design.md` / `specs/` / `tasks.md` 与 S3 实现。
+> **审阅状态：PASS（Final 独立零记忆审阅通过）**
+> **独立审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+> **审阅对象**：`design.md` / `specs/` / `tasks.md` 与 head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）；Final 独立审阅结论 **PASS**，可作 v1 收尾基线。
+> **执行方式**：worker 先按对抗清单完成设计自审与后续独立审阅修复；Final 独立零记忆审阅复核通过（详见末节）。
 
-## 自审对抗项（设计级，待独立审阅复核）
+## 自审对抗项（设计级自审，历史）
 
 - **A1 [medium] fs self-write 抑制若只做内存态，CLI 进程重启后会自激**：Write/Edit 写盘后同一进程 poll 可抑制，但 `run-once` 每次进程退出后再 poll 时指纹丢失会再次触发。**修正**：`SelfWriteRegistry` 持久化到 `.asterwynd/supervisor/triggers/self_writes.json`（原子写、有界、匹配消费），TriggerRuntime 观察者写入、fs 源读取，跨进程仍抑制；补测试。
 - **A2 [medium] 只依赖 fs 忽略列表无法阻止 Watched 目录内 worker 写文件触发自身**：默认忽略 `.asterwynd` 只保护内部状态，用户监控 `docs`/`src` 时 Worker 的 Write/Edit 仍会触发。**修正**：`WorkspacePolicy` 写观察者 + Write/Edit `record_write` + 指纹匹配抑制 + `self_write_suppressed` 证据；测试验证 Worker 写文件后 fs poll 不派发并记录 actor_run_id。
@@ -17,9 +18,9 @@
 - **A9 [low] 新增顶层模块/配置加载会影响懒导入或既有测试**：**修正**：`agent/triggers/__init__.py` 最小导入；CLI 命令内懒导入 `TriggerRuntime`；`agent.config` 仅在解析时轻量校验 cron（局部导入纯解析模块），不加载 `SupervisorService`；`triggers` 缺省 disabled；WorkspacePolicy 观察者默认空；S2 懒导入子进程断言保持通过。
 - **A10 [low] 触发事件去重命名空间跨源冲突**：**修正**：runtime 把事件 dedupe_key 规范为 `f"{event.source}:{event.source_id}:{event.dedupe_key}"` 再传 S2 `send_message`（S2 再加 `trigger:` 前缀持久到 Thread metadata），不同源同名 key 不互相吞掉；重复事件返回 duplicate 并记录证据。
 
-## 结论（自审批次，待独立审阅）
+## 结论（自审批次，历史）
 
-以上设计级自审项将在实现与测试中逐项落实并由 worker 自检；独立零记忆审阅尚未执行，待主控 reviewer 复核后绑定真实结论。
+以上设计级自审项已在实现与测试中逐项落实并由 worker 自检，后续经独立审阅 CHANGES_REQUESTED 修复与 Final 独立零记忆审阅复核通过。
 
 ## 实现自审核对（非独立审阅）
 
@@ -28,4 +29,12 @@
 - A4 已落地：只读源注册/保留源/禁用动作/只读标记拒绝；测试 `test_bus_rejects_non_readonly_and_reserved_sources`、`test_trigger_readonly_boundaries_and_disabled_rollback`、`test_build_sources_rejects_reserved_when_enabled`、`test_triggers_config_rejects_invalid_values`。
 - A5 已落地：规则冲突走 Slow Path（`test_trigger_rule_conflict_goes_slow_path`），缺失 bot/空文本拒绝并写证据；Worker 首条消息 `source="trigger"`、Router 输入 `source="trigger"` 在 cron/fs/slow-then-fast e2e 中断言。
 - A6/A7/A8/A9/A10 已落地：cron 时间桶跨实例幂等（`test_cron_source_buckets_idempotent_and_persisted`）、fs 基线/diff/ignore/删除（`test_fs_source_baseline_diff_created_modified_deleted_and_ignores`）、bus/source 错误隔离与 queue_full 证据（`test_bus_queue_limit_preserves_existing_and_records_evidence`、`test_bus_source_poll_error_is_isolated`）、懒导入子进程断言（`test_s3_cli.py::test_web_server_does_not_import_triggers_at_module_load`）、dedupe canonical 含 `trigger:<source>:<source_id>:` 断言（`test_trigger_dedupe_and_actor_self_stimulus_suppression`）。
-- 仍未独立审阅；以上仅为 worker 自审核对，待主控 zero-memory reviewer 复核。
+- 以上为 worker 自审核对记录（历史）；现已由 Final 独立零记忆审阅复核通过（reviewer `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，head `7a4d089d78bf3faca32450fe3e22691f3168289b`，结论 PASS），见下节。
+
+## Final 独立审阅（PASS）
+
+- **审阅者**：独立零记忆 Orca worker（terminal `structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`，dispatch `ctx_9f1acb9f050d`，task `task_299c3c1e77c9`），与实现 worker（Orca session `orca_session_id:f5419f1d-4776-49af-9527-f4f3e33ec9e6`，manifest author id `worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`）不同。
+- **审阅对象**：head `7a4d089d78bf3faca32450fe3e22691f3168289b`（内容 `051700c533b90f70c1336a7aab1211d0c97a5fba`，基线 `4e5aa8da`）；结论 **PASS**，可作 v1 收尾基线。
+- **复核记录**：确认此前 2 项 MEDIUM（fs 持久化 `seq<N>` dedupe、SupervisorService 构造时共享 WorkspacePolicy 挂载 self-write observer）与全部 LOW/NIT 已真实落地；审阅者实跑 S3 定向（含 Web 回归）85 passed、相关回归 2026 passed、OpenSpec strict validate 30 passed、witnessloop check 通过；无新 medium/high。
+- **已知遗留（如实登记）**：72 任务配对基准未跑（仅 gate-smoke）；fs 派发失败无重试为 v1 边界。
+- **证据绑定**：三份 manifest 绑定 `reviewer_run_id=structworker_8c6af466-7793-44b0-b7e2-6e4ac7bda994`、`author_run_id=worker-self-review-f5419f1d-4776-49af-9527-f4f3e33ec9e6`、`review_status=PASS`、`head_sha=7a4d089d78bf3faca32450fe3e22691f3168289b`。
