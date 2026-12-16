@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-16-supervisor-s1-cost-gates",
+  "stage": "building",
+  "reviewer_run_id": "building-reviewer-2026-12-16-supervisor-s1-cost-gates-f6a24ce417fc",
+  "author_run_id": "building-author-2026-12-16-supervisor-s1-cost-gates-f6a24ce417fc",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "f6a24ce417fc593db31e6f0873c06742b0f3fadc",
+  "tasks_hash": "bc5e8a38bb32e51e06c568a6682b13ce3b68c7a89db62f460599708831b9e224",
+  "spec_hash": "ebee8d1f8dfa13fcc5c9cf265906a93dd7d8579ea2cf2fd136d3e6f0e6c73dec",
+  "diff_hash": "3b472070a55b5092ae8293963d3bb15e5eb1c51b2ee80957ddaad8872d1afbea",
+  "report_hash": "54db6344b686a2a0ed7c00395023288ae318686b2c5cfb2196bb26667428c767",
+  "report_path": "reviews/building-review.md"
+}
