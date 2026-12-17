@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-17-web-supervisor-bots-tab",
+  "stage": "grill",
+  "reviewer_run_id": "explore-grill-reviewer-web-supervisor-bots-tab-20261217",
+  "author_run_id": "orca-session-32131f7f-e156-45b8-a419-1f28a2af6c6c",
+  "base_sha": "2ac915d0999b255a4e4fe25ace45692037fb572f",
+  "head_sha": "476a75477cb83c31850e17aaeb88952f59d9bcb5",
+  "tasks_hash": "1d86eb61c17edf9cfec32a89a6f94577ca4f206aea3fb780efc4e6c5dc50c96d",
+  "spec_hash": "cded925d59381ad6eaad18d032c257f452425d620b5d7af5f489463eabe68938",
+  "diff_hash": "0e4062ab6f6c316f0407995aadca0d87ce65d1e379ca5ae96e62afba72b01981",
+  "report_hash": "7a86858c89b012e304a1fd45112be28ccf6dd73e54525dc56b70ba2199814b75",
+  "report_path": "reviews/grill-design.md"
+}
