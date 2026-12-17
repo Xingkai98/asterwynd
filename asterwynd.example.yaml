@@ -116,6 +116,13 @@ benchmark:
   parallel: 1
   timeout_seconds: 600
 
+# 全局成本闸（change supervisor-s1-cost-gates）：跨 run / workflow 的 USD 日预算。
+# 按 ledger entry 的 UTC 日期（ts）归集；0 = 不限（默认，置 0 即回退到既有行为）。
+cost_budget:
+  daily_usd: 0
+  # 每次 LLM 调用前在 prompt 估算之外额外预扣的 USD 金额（0 = 只按 prompt 估算预扣）。
+  reserve_usd_per_call: 0
+
 web:
   # Web UI（asterwynd web）允许操作的额外工作区路径（必须是绝对路径，~ 可展开）。
   # 主 workspace（启动目录或 --workspace）始终有效，不在这里重复列；列出的路径
@@ -123,3 +130,65 @@ web:
   workspaces: []
   # 说明：hub 的「Workspace → + 添加」写入 <本配置文件目录>/.asterwynd/workspaces.yaml，
   # 启动时与上面的 workspaces 合并生效；该文件由程序独占写入，不会改写本文件。
+  # 运行中到达的后续用户消息是否进入 session 级 FIFO 队列（默认开启）。
+  # 关闭后恢复旧行为：并发 run 回 run_in_progress，同连接运行中 chat 帧被忽略。
+  followup_queue_enabled: true
+  # 等待中的 follow-up 队列上限（普通 follow-up 最多 max_size；满时返回 queue_full）。
+  # 锁空闲 run_session 的本次调用消息可临时占用硬上界 max_size + 1 的第 +1 槽位。
+  followup_queue_max_size: 20
+
+# Supervisor / Personal Agent v1（change supervisor-s2-bot-thread-worker，S2）。
+# enabled 默认 false 是回退开关：关闭时不构造 supervisor 模块、不改变既有入口行为。
+supervisor:
+  enabled: false
+  # Slow Path Router 使用的轻量模型（留空 = 复用基础模型）；每请求构造，不落 router_state.json。
+  router_model: ""
+  router_max_iterations: 8
+  # Worker 结果回写 Thread 的摘要上限（字/字符）；结果详情走 result_ref，trace 落盘。
+  # 注意：Thread 日志中用户/系统条目摘要有固定常量上限 THREAD_LOG_TEXT_LIMIT=240，
+  # 不随本项变化（本项只影响 Worker 终态结果摘要）。
+  summary_chars: 100
+  # 忙 Worker 的 inbox 上限（超限返回 queue_full），默认与 subagents.max_queued_runs 对齐。
+  max_inbox_items: 20
+
+
+# 只读 Trigger（change supervisor-s3-readonly-triggers，S3 / issue #339/#354）。
+# enabled 默认 false 是回退开关：关闭时不构造 TriggerRuntime、不轮询任何源。
+# 不做常驻 daemon；由外部调度（如 shell 循环/systemd timer）或手工执行：
+#   uv run asterwynd supervisor triggers run-once --config asterwynd.yaml
+# 注意：需同时开启 supervisor.enabled: true。
+triggers:
+  enabled: false
+  # 未指定 bot_id 的事件默认投给此 Bot。
+  default_bot_id: ""
+  # TriggerBus 待派发事件队列上限（超限记录 queue_full 证据并保留已有队列项）。
+  max_pending_events: 100
+  # 源配置列表。示例：
+  #   sources:
+  #     - id: daily-check
+  #       type: cron
+  #       enabled: true
+  #       bot_id: b0123456789ab
+  #       schedule: "*/5 * * * *"   # 也可写 every_seconds: 300（与 schedule 二选一）
+  #       prompt: "定时检查工作区状态并汇报"
+  #       thread_id: ""             # 可选：固定 Thread id 时走 Fast Path，不调 Router
+  #     - id: docs-watch
+  #       type: fs
+  #       enabled: true
+  #       bot_id: b0123456789ab
+  #       paths: ["docs"]
+  #       ignore_patterns: []       # 叠加默认忽略 .git/.asterwynd/__pycache__ 等
+  #       prompt: "文件变化 {op}: {path}（来源 {source}/{source_id}），请检查并汇报"
+  #       thread_id: ""
+  # 保留接口 benchmark / ci / im 未实现，不可启用：若声明必须显式 enabled: false
+  # （默认 enabled=true 会被配置解析拒绝）。
+  sources: []
+  # Fast Path 规则映射：命中唯一目标且 thread_id 非空时直投该 Thread；多条冲突走 Slow Path。
+  # rules:
+  #   - id: docs-thread
+  #     source: fs
+  #     source_id: docs-watch
+  #     path_prefix: docs/
+  #     bot_id: b0123456789ab
+  #     thread_id: t0123456789ab
+  rules: []

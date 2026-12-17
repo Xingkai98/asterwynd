@@ -1,7 +1,7 @@
 # Asterwynd 面试总讲稿（整合版）—— 面试前快速过一遍
 
 > 本讲稿基于完整代码走读整理，所有数字均已核实到源码。与 `agent-internals.md` 有出入时**以代码为准**。
-> 配套：[questions/](questions/) 下 Q01-Q15 单问题讲稿（本文件是它们之上的总纲 + 速查）。
+> 配套：[questions/](questions/) 下 Q01-Q16 单问题讲稿（Q16 为 Supervisor v1 / Personal Agent S0–S3；本文件是它们之上的总纲 + 速查）。
 > 最后更新：2026-08-08，基于 7 条简历 bullet 逐条走读。
 
 ---

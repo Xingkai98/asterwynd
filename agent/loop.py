@@ -168,17 +168,28 @@ class AgentLoop:
         artifact_scope_is_run: bool = False,
         expose_question_tool: bool = True,
         session_kind: str = "chat",
+        runtime_tool_defaults: bool = True,
+        inbox_drainer: Optional[Callable[[], list]] = None,
     ):
         self.llm = llm
         self.tool_registry = tool_registry
         self.cost_ledger = cost_ledger
         self.ledger_tool_name = ledger_tool_name
         self.hooks = hooks or HookManager()
-        self.memory = memory or MemoryManager(llm=llm)
+        self.memory = memory or MemoryManager(llm=llm, cost_ledger=cost_ledger)
+        if cost_ledger is not None:
+            self.memory.cost_ledger = cost_ledger
         self.persistent_memory = persistent_memory
         self._planning = planning_manager or PlanningManager()
         self.subagent_manager = subagent_manager or SubAgentManager()
         self.subagent_manager.configure_runtime(llm=llm)
+        # 默认 SubAgentManager 与 root loop 共享同一个成本账本（显式注入的
+        # manager 若自带账本则尊重其配置，不覆盖）。
+        if (
+            cost_ledger is not None
+            and getattr(self.subagent_manager, "cost_ledger", None) is None
+        ):
+            self.subagent_manager.cost_ledger = cost_ledger
         self.max_iterations = max_iterations
         self.run_config = run_config or AgentRunConfig()
         policy_state = getattr(self.tool_registry.mode_policy, "runtime_state", None)
@@ -195,6 +206,13 @@ class AgentLoop:
         self.expose_question_tool = expose_question_tool
         # 会话种类，写进 ``SessionSnapshot.kind``（Decision 8）。
         self.session_kind = session_kind
+        # 是否自动注册运行时附加工具（TodoWrite/Plan/Subagent/Question 等）。
+        # Router（Supervisor S2）的 9 工具白名单必须保持精确，故传 False；
+        # 默认 True 保持所有既有构造点行为不变。
+        self.runtime_tool_defaults = runtime_tool_defaults
+        # Worker inbox 注入源（Supervisor S2）：仅允许在每轮 iteration 顶部调用，
+        # 返回带 source 的条目并追加为 role=user 消息；绝不从 on_event 回调注入。
+        self.inbox_drainer = inbox_drainer
         # D4 artifact scope identity: a subagent keys by run_id (its session_id is
         # the non-durable subagent_id); a root loop keys by session_id (stable
         # across resume). A construction-time fact — the loop cannot tell root
@@ -241,14 +259,15 @@ class AgentLoop:
         self._iteration = 0
         self._retry = RetryHook(max_retries=3, base_delay=1.0)
         self._user_system_prompt = ""
-        if self.runtime_state.current_mode is AgentMode.PLAN:
-            self._ensure_plan_tools_registered()
-        if expose_subagent_tools:
-            self._ensure_subagent_tools_registered(unregistered=unregistered_subagent_tools)
-        self._ensure_todo_tool_registered()
-        self._ensure_background_task_tools_registered()
-        if self.expose_question_tool:
-            self._ensure_question_tool_registered()
+        if self.runtime_tool_defaults:
+            if self.runtime_state.current_mode is AgentMode.PLAN:
+                self._ensure_plan_tools_registered()
+            if expose_subagent_tools:
+                self._ensure_subagent_tools_registered(unregistered=unregistered_subagent_tools)
+            self._ensure_todo_tool_registered()
+            self._ensure_background_task_tools_registered()
+            if self.expose_question_tool:
+                self._ensure_question_tool_registered()
         if self.skill_runtime is not None:
             self.tool_registry.register(ActivateSkillTool(self.skill_runtime))
 
@@ -604,8 +623,10 @@ class AgentLoop:
         session_id: str | None = None,
         run_id: str | None = None,
         resume_snapshot: SessionSnapshot | None = None,
+        budget_reservation=None,
     ) -> RunResult:
         resolved_run_id = run_id or new_run_id()
+        owned_reservation = budget_reservation
         if trace_recorder:
             trace_recorder.set_run_identity(
                 session_id=session_id,
@@ -656,6 +677,16 @@ class AgentLoop:
             # runs and recorder-less runs do not cross-talk.
             sink_token = set_sandbox_sink(TraceRecorderSandboxSink(trace_recorder))
         try:
+            # Pre-dispatch budget estimate + reserve happens before ``_run``
+            # emits ``run_started`` / calls the provider.  A caller (Web run,
+            # subagent dispatch, workflow node) may pass an already-reserved
+            # token; the first LLM call reuses/tops it up and releases it.
+            if owned_reservation is None:
+                owned_reservation = await self.reserve_run_budget(
+                    messages,
+                    resume_snapshot=resume_snapshot,
+                    label=f"agent_run:{self.runtime_state.current_mode.value}",
+                )
             return await self._run(
                 messages,
                 on_event,
@@ -663,8 +694,10 @@ class AgentLoop:
                 session_id=session_id,
                 run_id=resolved_run_id,
                 resume_snapshot=resume_snapshot,
+                budget_reservation=owned_reservation,
             )
         finally:
+            self._release_budget_reservation(owned_reservation)
             # Best-effort: cancellation/exception unwinding still executes this
             # finally. Repair before cleanup/save so a cancelled mid-tool run
             # persists a paired chain. Sync on purpose: awaiting here could be
@@ -705,10 +738,16 @@ class AgentLoop:
                 # would clobber a later run's bound, so skip.
                 pass
             if self.cost_ledger is not None:
-                try:
-                    self.cost_ledger.flush(_default_ledger_path())
-                except Exception:
-                    logger.warning("Failed to flush cost ledger", exc_info=True)
+                # 只写显式配置了 ledger_path 的账本（CLI/Web 默认注入
+                # ~/.asterwynd/ledger.jsonl）。ephemeral / benchmark / 测试用的
+                # ``CostLedger()`` 没有路径，绝不能经此处回落到真实 home ledger
+                # 污染用户日预算。
+                ledger_path = getattr(self.cost_ledger, "ledger_path", None)
+                if ledger_path:
+                    try:
+                        self.cost_ledger.flush(ledger_path)
+                    except Exception:
+                        logger.warning("Failed to flush cost ledger", exc_info=True)
 
     async def _run(
         self,
@@ -718,6 +757,7 @@ class AgentLoop:
         session_id: str | None = None,
         run_id: str | None = None,
         resume_snapshot: SessionSnapshot | None = None,
+        budget_reservation=None,
     ) -> RunResult:
         tool_calls_made: list[ToolCallMade] = []
         token_counters: dict[str, int] = {
@@ -820,22 +860,71 @@ class AgentLoop:
                         observation += "\n[output truncated]"
                     messages.append(Message(role="user", content=observation))
 
+            # Worker inbox drain（Supervisor S2）：与 background 注入同址，只在
+            # iteration 顶部追加 role=user 的带 source 消息；此处上一轮 tool_calls
+            # 已全部配对，禁止在 on_event 回调里注入（会破坏 tool_call 配对）。
+            if self.inbox_drainer is not None:
+                injected_trace: list[dict] = []
+                for item in self.inbox_drainer() or ():
+                    if isinstance(item, Message):
+                        if item.role == "user":
+                            messages.append(item)
+                            injected_trace.append(
+                                {"content": extract_text(item.content)[:4000], "source": item.source}
+                            )
+                        continue
+                    if isinstance(item, dict):
+                        content = item.get("content", "")
+                        source = item.get("source") or "inbox"
+                    else:
+                        content = getattr(item, "content", "")
+                        source = getattr(item, "source", None) or "inbox"
+                    if not content:
+                        continue
+                    messages.append(
+                        Message(role="user", content=content, source=str(source))
+                    )
+                    injected_trace.append(
+                        {"content": str(content)[:4000], "source": str(source)}
+                    )
+                if injected_trace and trace_recorder is not None:
+                    trace_recorder.record("inbox_injection", items=injected_trace)
+
             tool_schemas = self._select_tool_schemas(messages)
 
             contextualized = await self._messages_with_run_context(messages)
             await self.hooks.before_iteration(iteration, contextualized)
-            response, streamed = await self._call_llm(
-                messages=contextualized,
-                tools=tool_schemas if tool_schemas else None,
-                on_event=on_event,
-            )
-            await self.hooks.after_llm_call(response)
-            if response.usage:
-                token_counters["input"] += response.usage.input_tokens
-                token_counters["output"] += response.usage.output_tokens
-                token_counters["cache_read"] += response.usage.cache_read_input_tokens
-                token_counters["cache_creation"] += response.usage.cache_creation_input_tokens
-                self._record_llm_cost(session_id, response)
+            # 预算 preflight 在真正调用 provider 之前（change supervisor-s1-cost-gates）：
+            # - workflow 四维预算已超限则不再发起下一次 LLM 调用；
+            # - 全局 USD 日预算按 prompt 估算先预扣（reserve），调用后按实际 usage 记账，
+            #   finally 释放预扣（成功/异常/Cancelled 都不泄漏预扣额）。
+            existing_reservation = budget_reservation
+            budget_reservation = None
+            try:
+                budget_reservation = self._preflight_budget_before_llm(
+                    contextualized,
+                    tool_schemas if tool_schemas else None,
+                    existing=existing_reservation,
+                )
+            except BaseException:
+                self._release_budget_reservation(existing_reservation)
+                raise
+            try:
+                response, streamed = await self._call_llm(
+                    messages=contextualized,
+                    tools=tool_schemas if tool_schemas else None,
+                    on_event=on_event,
+                )
+                await self.hooks.after_llm_call(response)
+                if response.usage:
+                    token_counters["input"] += response.usage.input_tokens
+                    token_counters["output"] += response.usage.output_tokens
+                    token_counters["cache_read"] += response.usage.cache_read_input_tokens
+                    token_counters["cache_creation"] += response.usage.cache_creation_input_tokens
+                    self._record_llm_cost(session_id, response)
+            finally:
+                self._release_budget_reservation(budget_reservation)
+                budget_reservation = None
             if trace_recorder:
                 trace_recorder.record_iteration(
                     iteration,
@@ -1235,6 +1324,174 @@ class AgentLoop:
             query_parts.append("recently used: " + ", ".join(tool_hints))
         query = " ".join(query_parts)
         return self.tool_registry.select_schemas(query, k=5)
+
+    async def reserve_run_budget(
+        self,
+        messages: list[Message],
+        *,
+        resume_snapshot: SessionSnapshot | None = None,
+        label: str = "run",
+    ):
+        """Pre-dispatch estimate + reserve for one run (before run_started)."""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return None
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return None
+        reserver = getattr(ledger, "reserve_daily_usd", None)
+        if not callable(reserver):
+            return None
+        probe_messages = list(messages)
+        if resume_snapshot is not None and getattr(resume_snapshot, "messages", None):
+            probe_messages = [*resume_snapshot.messages, *probe_messages]
+        try:
+            contextualized = await self._messages_with_run_context(list(probe_messages))
+        except Exception:  # noqa: BLE001 - 估算失败按原始消息估算
+            contextualized = probe_messages
+        try:
+            tool_schemas = self._select_tool_schemas(probe_messages)
+        except Exception:  # noqa: BLE001
+            tool_schemas = []
+        amount = self._estimate_call_reserve_usd(
+            contextualized, tool_schemas if tool_schemas else None
+        )
+        return reserver(amount, label=label)
+
+    def _preflight_run_budget(self) -> None:
+        """兼容旧入口：仅检查日预算是否已无余额。"""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        checker = getattr(ledger, "check_daily_budget", None)
+        if callable(checker):
+            checker(label=f"agent_run:{self.runtime_state.current_mode.value}")
+
+    def _preflight_budget_before_llm(self, messages, tools, *, existing=None):
+        """在 ``_call_llm`` 之前做预算 preflight 并预扣日预算。
+
+        顺序：先检查 workflow 四维预算（已超限直接抛 ``WorkflowBudgetExceeded``，
+        不发起调用），再为全局 USD 日预算按 prompt 估算预扣 ``reserve_daily_usd``；
+        日预算不足/超限时在 provider 调用前抛 ``DailyBudgetExceeded``。日预算上限为 0
+        （不限）时不预扣、不改变旧行为。
+        """
+        manager = self.subagent_manager
+        if manager is not None:
+            checker = getattr(manager, "check_workflow_budget_before_llm", None)
+            if callable(checker):
+                checker()
+        ledger = self.cost_ledger
+        if ledger is None:
+            return None
+        if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
+            return existing
+        reserver = getattr(ledger, "reserve_daily_usd", None)
+        if not callable(reserver):
+            return existing
+        amount = self._estimate_call_reserve_usd(messages, tools)
+        label = f"llm_call:{self.runtime_state.current_mode.value}"
+        if existing is None:
+            return reserver(amount, label=label)
+        existing_items = existing if isinstance(existing, (list, tuple)) else [existing]
+        active_items: list = []
+        covered = 0.0
+        for item in existing_items:
+            active_amount = self._active_reservation_amount(ledger, item)
+            if active_amount > 0:
+                active_items.append(item)
+                covered += active_amount
+            elif item is not None:
+                # Released / cross-UTC-day stale token: it cannot cover this
+                # call; drop any lingering old-day hold (idempotent no-op if
+                # already released) so ownership is not leaked across midnight.
+                self._release_budget_reservation(item)
+        shortfall = max(amount - covered, 0.0)
+        if shortfall > 1e-12 or not active_items:
+            active_items.append(
+                reserver(shortfall if active_items else amount, label=label)
+            )
+        return active_items
+
+    @staticmethod
+    def _active_reservation_amount(ledger, reservation) -> float:
+        """Coverage from ``reservation`` only if it is live for the current UTC day.
+
+        A released/stale token (e.g. after a wait timeout race or a hold made
+        on a previous UTC day) has no value; otherwise the loop would skip
+        preflight reserve and bypass today's daily cap until midnight reset.
+        """
+        if reservation is None:
+            return 0.0
+        if not bool(getattr(reservation, "enforced", True)):
+            return 0.0
+        amount = float(getattr(reservation, "amount_usd", 0.0) or 0.0)
+        if amount <= 0:
+            return 0.0
+        checker = getattr(ledger, "reservation_active", None)
+        if callable(checker):
+            try:
+                if not checker(reservation):
+                    return 0.0
+            except Exception:  # noqa: BLE001 - conservative fallback
+                return 0.0
+        else:
+            reservations = getattr(ledger, "_reservations", None)
+            if isinstance(reservations, dict):
+                rid = getattr(reservation, "reservation_id", None)
+                if rid is not None and rid not in reservations:
+                    return 0.0
+        # Defense-in-depth for ledgers/stubs: even a still-registered token
+        # must match the ledger's current UTC day to be usable as coverage.
+        res_day = getattr(reservation, "day", None)
+        if res_day is not None:
+            current_day = None
+            day_fn = getattr(ledger, "current_day", None)
+            if callable(day_fn):
+                try:
+                    current_day = day_fn()
+                except Exception:  # noqa: BLE001
+                    current_day = None
+            if current_day is None:
+                normalize = getattr(ledger, "_normalize_day", None)
+                if callable(normalize):
+                    try:
+                        current_day = normalize(None)
+                    except Exception:  # noqa: BLE001
+                        current_day = None
+            if current_day is not None and str(res_day) != str(current_day):
+                return 0.0
+        return amount
+
+    def _estimate_call_reserve_usd(self, messages, tools) -> float:
+        """估算一次调用要预扣的 USD：prompt token 成本 + 配置的固定预留额。"""
+        from agent.cost_tracker import compute_cost_cached
+
+        try:
+            prompt_tokens = self.memory.count_tokens(messages)
+        except Exception:  # noqa: BLE001 - 估算失败退化为未计 prompt
+            prompt_tokens = 0
+        if tools:
+            try:
+                prompt_tokens += max(1, len(str(tools)) // 4)
+            except Exception:  # noqa: BLE001
+                pass
+        model = str(getattr(self.llm, "model", "unknown") or "unknown")
+        estimate = compute_cost_cached(model, prompt_tokens, 0, 0, 0).cost
+        extra = float(getattr(self.cost_ledger, "reserve_usd_per_call", 0.0) or 0.0)
+        return max(estimate, 0.0) + extra
+
+    def _release_budget_reservation(self, reservation) -> None:
+        if reservation is None:
+            return
+        if isinstance(reservation, (list, tuple)):
+            for item in reservation:
+                self._release_budget_reservation(item)
+            return
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        releaser = getattr(ledger, "release_daily_reservation", None)
+        if callable(releaser):
+            releaser(reservation)
 
     def _record_llm_cost(self, session_id: str | None, response: LLMResponse) -> None:
         """记一次 LLM 调用的成本：CostLedger 四维归因 + workflow 四维预算。

@@ -290,7 +290,11 @@ class TeamService:
         self.manager = manager
         self.llm = llm
         self.config = config or manager.config
-        self.cost_ledger = cost_ledger
+        self.cost_ledger = (
+            cost_ledger
+            if cost_ledger is not None
+            else getattr(manager, "cost_ledger", None)
+        )
         self.event_sink = event_sink
         self._reviewer = reviewer
         self._teams: dict[str, _WorkspaceTeam] = {}

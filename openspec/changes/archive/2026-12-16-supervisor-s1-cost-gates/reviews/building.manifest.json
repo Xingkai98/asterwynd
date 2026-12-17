@@ -1,0 +1,16 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-16-supervisor-s1-cost-gates",
+  "stage": "building",
+  "reviewer_run_id": "structworker_9b20c0ee-4131-483c-b246-f340fa7057dd",
+  "author_run_id": "worker-self-review-6cfb5447-ee84-4bda-bbe9-d5671cec08fd",
+  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
+  "head_sha": "e7ad3af21d00acfddbbcd69f5085805bf7af2082",
+  "tasks_hash": "8325d4e5c789b0983384bf654f24aa8a4542d62ce0ced5b64605e17187736a18",
+  "spec_hash": "9f2d53728356c5b74f074bde47e9b7909ad7cc1b5d6c74ffa620874f2ceda7a9",
+  "diff_hash": "823536f7121ec190a5198426f4280a8c152af4abc30688342001e965764bdf39",
+  "report_hash": "e776e7262efb60834c985c05996890fa047061a9911984439a901af38d87b9b1",
+  "report_path": "reviews/building-review.md",
+  "review_status": "PASS",
+  "review_note": "Final independent zero-memory Orca review PASS; reviewer terminal structworker_9b20c0ee-4131-483c-b246-f340fa7057dd (dispatch ctx_326d6215e8cd, task task_9f62b864b6e7), distinct from implementation worker; reviewed head 7ceaa11b0d88f9959c412c1b521e8f34748b0b3a incl. 2c9bb4b5 pending manifests; approved as S2 baseline."
+}

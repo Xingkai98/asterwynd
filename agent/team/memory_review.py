@@ -155,7 +155,8 @@ class MemoryReviewService:
         if self._reviewer is None:
             self._reviewer = LLMMemoryReviewer(
                 llm, model=model or self._config.review_model,
-                on_usage=self.record_usage,
+                on_usage=self._record_budgeted_usage,
+                cost_ledger=self._cost_ledger,
             )
         if self._judge is None:
             from agent.memory.dedup import MemoryDedupJudge
@@ -163,15 +164,26 @@ class MemoryReviewService:
             self._judge = MemoryDedupJudge(
                 llm=llm,
                 recall_threshold=self._config.dedup_recall_threshold,
-                on_usage=self.record_usage,
+                on_usage=self._record_budgeted_usage,
+                cost_ledger=self._cost_ledger,
+                tool_name="MemoryDedupJudge",
             )
 
-    def record_usage(self, model, usage) -> None:
-        """记录一次 loop 之外的模型调用（review 本身或去重判官）。"""
+    def _record_budgeted_usage(self, model, usage) -> None:
+        """内置预算 helper 已把 usage 记入 ledger；回调只补计数/on_cost。"""
+        self.record_usage(model, usage, record_ledger=False)
+
+    def record_usage(self, model, usage, *, record_ledger: bool = True) -> None:
+        """记录一次 loop 之外的模型调用计数（默认同时补记 ledger）。
+
+        内置 reviewer/judge 经 ``call_chat_with_budget`` 已由 helper 落账，故用
+        ``_record_budgeted_usage`` 避免重复；自定义/注入的 reviewer 或 judge
+        通过 ``on_usage`` 报用量时仍需落账（兼容回归）。
+        """
         self.cost_counter["llm_calls"] += 1
         if self._on_cost is not None:
             self._on_cost(model, usage)
-        if self._cost_ledger is None:
+        if not record_ledger or self._cost_ledger is None:
             return
         self._cost_ledger.record(
             model=str(model or "unknown"),
@@ -513,10 +525,17 @@ _REVIEW_SYSTEM_PROMPT = (
 class LLMMemoryReviewer:
     """缺省 review 实现：一次 ``llm.chat`` 调用（可指定小模型）。"""
 
-    def __init__(self, llm, model: str | None = None, on_usage=None) -> None:
+    def __init__(
+        self,
+        llm,
+        model: str | None = None,
+        on_usage=None,
+        cost_ledger=None,
+    ) -> None:
         self._llm = llm
         self._model = model
         self._on_usage = on_usage
+        self._cost_ledger = cost_ledger
 
     async def review(
         self, *, scope_label: str, new_content: list[str], existing: list[str]
@@ -530,13 +549,20 @@ class LLMMemoryReviewer:
             + "\n\nNew transcript since the last review:\n"
             + "\n".join(new_content)
         )
-        response = await self._llm.chat(
+        from agent.llm_budget import call_chat_with_budget
+
+        response = await call_chat_with_budget(
+            self._llm,
             messages=[
                 Message(role="system", content=_REVIEW_SYSTEM_PROMPT),
                 Message(role="user", content=user),
             ],
             tools=None,
             model=self._model,
+            cost_ledger=self._cost_ledger,
+            session_id="memory-review",
+            phase="memory_review",
+            tool_name="MemoryReview",
         )
         if self._on_usage is not None:
             usage = getattr(response, "usage", None)

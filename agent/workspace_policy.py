@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+
+logger = logging.getLogger("asterwynd.workspace_policy")
 
 
 DEFAULT_DENIED_PATTERNS = (
@@ -324,6 +328,45 @@ class WorkspacePolicy:
         if command_denylist:
             denylist.extend(command_denylist)
         self._denylist = tuple(denylist)
+        # Optional post-write observers (S3 read-only triggers): called only
+        # after Write/Edit tools succeed. Empty by default so existing callers
+        # observe zero behaviour change.
+        self._write_observers: list[Callable[[Path, dict], None]] = []
+
+    def add_write_observer(self, observer: Callable[[Path, dict], None]) -> None:
+        if observer not in self._write_observers:
+            self._write_observers.append(observer)
+
+    def remove_write_observer(self, observer: Callable[[Path, dict], None]) -> None:
+        try:
+            self._write_observers.remove(observer)
+        except ValueError:
+            pass
+
+    def record_write(self, path: str | Path, *, tool: str = "") -> dict:
+        """Notify optional observers after an agent tool wrote ``path``.
+
+        Observer failures are isolated: a broken trigger/evidence observer
+        must never break Write/Edit tool execution.
+        """
+        resolved = self.resolve(path)
+        info: dict = {"path": str(resolved), "tool": tool}
+        try:
+            info["relative_path"] = self.relative_path(resolved)
+        except Exception:  # noqa: BLE001 - out-of-workspace info is best-effort
+            info["relative_path"] = resolved.as_posix()
+        try:
+            stat = resolved.stat()
+            info["size"] = int(stat.st_size)
+            info["mtime_ns"] = int(stat.st_mtime_ns)
+        except OSError:
+            pass
+        for observer in list(self._write_observers):
+            try:
+                observer(resolved, dict(info))
+            except Exception:  # noqa: BLE001 - never break write tools
+                logger.warning("workspace write observer failed", exc_info=True)
+        return info
 
     @staticmethod
     def _is_within(parent: Path, child: Path) -> bool:

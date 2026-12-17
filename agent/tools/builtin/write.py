@@ -55,6 +55,7 @@ class WriteTool(Tool):
                 )
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, errors="replace", encoding="utf-8")
+            self.policy.record_write(p, tool="Write")
             base = f"已写入 {len(content)} 字符到 {path}"
             diagnostics = await collect_diagnostics_feedback(self.lsp_manager, p)
             if diagnostics:

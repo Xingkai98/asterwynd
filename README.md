@@ -42,6 +42,9 @@
 - **树状分层汇聚**：模型显式声明 aggregate 树（leaf→shard→domain→root），单汇聚直接上游 >10 时调度器自动插入分层 aggregate，每层受 token 预算约束（leaf 300 / shard 800 / domain 1500 / root 3000）——**上百个叶子也不会撑爆父 agent 上下文**。
 - **父 agent 永远 bounded**：父只收 bounded envelope（`workflow_id`/`status`/`completed`/`failed`/`pending`/`root_result_ref`），子级结果落盘 `result_ref`，按需显式 inspect，不默认展开。
 - **零成本试错**：`DryRunWorkflow` 不真跑，就能看到图会怎么走、文本会怎么流——模型不必写一次性真 workflow 探路。
+- **会话级 follow-up 队列（Super-agent S0）**：同一 Web session 运行中到达的后续用户消息进入有界 FIFO 队列（turn 边界 later 语义），当前 run 结束后按序启动独立 run；容量硬上界、`queue_full` 显式拒绝、`message_queued` 回执、`reset` 清空，配置可关闭回退旧行为。
+- **Personal Agent v1（Super-agent S2）**：持久 Bot 身份/会话/home 记忆 + 复用 `RoomLog` 的 Thread 元数据（goal/gate/budget.used/dedupe/subscriber_mode，只存摘要与 ref）+ 每请求构造的 `read_only` Supervisor Router（恰好 9 工具白名单、`supervisor.router_model`、不落 `router_state.json`）+ 复用 `SubAgentManager` 的单 Worker（忙时写有界 inbox、iteration 顶部 drain、`Message.source` 区分注入来源）+ Worker 结果 ≤100 字摘要 + trace 链接回写 Thread（详情走 `result_ref`）；Fast Path 覆盖 thread 命中/规则路由/去重/自激抑制/排队，CLI `asterwynd supervisor` 与 `/api/supervisor/*` 可用，默认 `supervisor.enabled=false` 回退。
+- **只读 Trigger（Super-agent S3）**：`agent/triggers/` 只读事件框架（bus/filter/有界队列/证据）+ `cron`（5 字段 UTC 表达式或 `every_seconds`，错过分钟补发 + pending ack/retry）与 `fs`（快照 diff + 单调变更序号 dedupe + 扫描错误保留 + SupervisorService 共享挂载的 Write/Edit self-write 抑制、跨进程持久化、事件证据）源，`benchmark/ci/im` 仅保留未实现接口；事件以 `Message(source="trigger")` 走 S2 Fast Path（thread/规则映射，不调 Router）或 Slow Path Router，支持 `(source, dedupe_key)` 去重、`actor_run_id` 自激抑制、Worker inbox 排队与下一轮 iteration 顶部注入；非 daemon 入口 `asterwynd supervisor triggers list|run-once`，`triggers.enabled` 默认 false 回退。
 
 <p align="center">
   <img src="./docs/assets/readme/workflow-orchestration.svg" alt="Workflow 编排：声明 → 调度 → 预算/账本/可见" width="1000" />
@@ -122,8 +125,9 @@
 
 不是「看起来对」，而是留下一条证据链：
 
-- **TraceRecorder**：全链路 step 流（`run_started` → `llm_iteration` → `tool_call` → `approval` → `sandbox` → `compaction` → `completion`）。
+- **TraceRecorder**：全链路 step 流（`run_started` → `user_message` → `llm_iteration` → `tool_call` → `approval` → `sandbox` → `compaction` → `completion`）；Web 每次 run 原子落盘 `.asterwynd/traces/<run_id>.json`（错误/取消有终态、`done` 前写完、写失败不反噬 run）。
 - **CostLedger 成本归因**：在既有 `by_session` / `by_phase` / `by_tool` 三维之外，增 workflow 四维归因 `by_workflow` / `by_node` / `by_depth` / `by_edge`——能回答「哪个节点最贵、哪层重复 token 最多、动态 vs 固定 pattern 差多少」。
+- **全局 USD 日预算与边界**：每条 ledger 记录带 UTC `ts` 并按日 rollup（无可归因键的调用进 `unattributed` 桶）；`cost_budget.daily_usd` 启用全局日上限，CLI/Web 入口共享的 `CostLedger` 在调用/派发前按估算预扣、超限返回明确拒绝原因，已落盘成本通过文件锁 + 单调 `seq` 跨进程增量汇总。**非目标与风险**：预扣（reservation）状态是单进程内存态，只保证共享同一 `CostLedger` 实例的调用间一致；CLI 与 Web 等独立进程同时并发发起新调用时可能各自按同一剩余额度预扣，超卖窗口最多为各进程在途预扣额之和。需要严格跨进程上限时应串行化入口或接入外部配额服务。
 - **ErrorClassifier**：结构化错误分类（4 类业务错误 + `unknown` 兜底，审批拒绝归到 `permission_denied`）。
 - **运行态图可视化**：Web 端实时 DAG（节点八档状态、边六档状态，route 控制边单列，桌面/手机双布局）。
 - **Benchmark 闭环**：**72 个任务**（34 本地 + 38 SWE-bench Verified）在 git worktree / Docker 隔离执行，隐藏评测文件防作弊，产出 pass@k / pass^k / cost@pass / bootstrap 95% CI / `fault_owner` 归因；CI 回归门禁对比 baseline（成功率 drop > 5pp 或 p95 超基线 → FAIL）。
