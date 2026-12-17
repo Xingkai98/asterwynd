@@ -6,6 +6,7 @@ import binascii
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.commands import CommandContext, build_default_slash_command_registry
@@ -481,6 +482,10 @@ def create_app(
     # ------------------------------------------------------------------
     supervisor_services: dict[str, object] = {}
     app.state.supervisor_services = supervisor_services
+    trigger_runtimes: dict[str, object] = {}
+    trigger_locks: dict[str, asyncio.Lock] = {}
+    app.state.trigger_runtimes = trigger_runtimes
+    app.state.trigger_locks = trigger_locks
 
     def _supervisor_enabled() -> bool:
         settings = getattr(config, "supervisor", None)
@@ -509,8 +514,8 @@ def create_app(
             status_code=403,
         )
 
-    def _bot_payload(bot) -> dict:
-        return {
+    def _bot_payload(bot, service=None) -> dict:
+        payload = {
             "id": bot.id,
             "name": bot.name,
             "persona": bot.persona,
@@ -518,6 +523,203 @@ def create_app(
             "created_at": bot.created_at,
             "updated_at": bot.updated_at,
             "session_id": f"bot-{bot.id}",
+            "status": "idle",
+            "thread_count": 0,
+            "active_threads": 0,
+            "queued_threads": 0,
+            "latest_thread": None,
+            "memory_count": 0,
+        }
+        if service is None:
+            return payload
+        try:
+            threads = service.threads.list_threads(bot_id=bot.id)
+            activities = [service.thread_activity(t) for t in threads]
+            active_threads = sum(1 for item in activities if item.get("running"))
+            queued_threads = sum(
+                1 for item in activities if int(item.get("inbox_size") or 0) > 0
+            )
+            if active_threads:
+                status = "working"
+            elif queued_threads:
+                status = "queued"
+            else:
+                status = "idle"
+            latest_thread = None
+            if threads:
+                latest_thread = {
+                    "id": threads[0].id,
+                    "goal": threads[0].goal,
+                    "status": threads[0].status,
+                    "updated_at": threads[0].updated_at,
+                }
+            payload.update(
+                {
+                    "status": status,
+                    "thread_count": len(threads),
+                    "active_threads": active_threads,
+                    "queued_threads": queued_threads,
+                    "latest_thread": latest_thread,
+                }
+            )
+        except Exception:  # noqa: BLE001 - derived display fields must not break bots API
+            logger.warning("Derived bot thread fields failed bot_id=%s", bot.id, exc_info=True)
+        try:
+            payload["memory_count"] = len(service.bot_memory(bot.id).load_entries())
+        except Exception:  # noqa: BLE001 - memory count is display-only
+            logger.warning("Derived bot memory_count failed bot_id=%s", bot.id, exc_info=True)
+        return payload
+
+    def _bot_memory_payload(service, bot_id: str) -> dict:
+        entries = []
+        total = 0
+        truncated = False
+        try:
+            raw_entries = sorted(
+                service.bot_memory(bot_id).load_entries(), key=lambda e: e.name
+            )
+            total = len(raw_entries)
+            truncated = total > 100
+            for entry in raw_entries[:100]:
+                body = entry.body or ""
+                preview = body[:400] + ("…" if len(body) > 400 else "")
+                entries.append(
+                    {
+                        "name": entry.name,
+                        "description": entry.description,
+                        "type": entry.type,
+                        "importance": entry.importance,
+                        "created_at": (
+                            entry.created_at.isoformat() if entry.created_at else None
+                        ),
+                        "last_accessed_at": (
+                            entry.last_accessed_at.isoformat()
+                            if entry.last_accessed_at
+                            else None
+                        ),
+                        "body_preview": preview,
+                    }
+                )
+        except Exception:  # noqa: BLE001 - memory read is display-only
+            logger.warning("Bot memory payload failed bot_id=%s", bot_id, exc_info=True)
+        return {
+            "dir": f".asterwynd/supervisor/bots/{bot_id}/memory",
+            "count": total,
+            "entries": entries,
+            "entries_truncated": truncated,
+            "context_sources": ["BotIdentity", "MemoryIndex", "ThreadDigest"],
+            "injection": {
+                "context_builder": True,
+                "memory_index": True,
+                "scope": "bot_session_only",
+            },
+            "note": (
+                "Bot home memory 注入 Bot 级会话（/chat）；"
+                "Thread/Worker 派发不注入 Bot home memory"
+            ),
+        }
+
+    def _supervisor_overview_payload(service=None) -> dict:
+        from agent.supervisor.tools import ROUTER_TOOL_NAMES
+
+        settings = getattr(config, "supervisor", None)
+        subagents = getattr(config, "subagents", None)
+        agent_cfg = getattr(config, "agent", None)
+        default_mode = getattr(agent_cfg, "default_mode", None)
+        worker_mode = getattr(default_mode, "value", default_mode) or "build"
+        return {
+            "enabled": True,
+            "read_only": True,
+            "router_model": getattr(settings, "router_model", "") if settings else "",
+            "router_max_iterations": getattr(settings, "router_max_iterations", 8)
+            if settings
+            else 8,
+            "summary_chars": getattr(settings, "summary_chars", 100) if settings else 100,
+            "max_inbox_items": getattr(settings, "max_inbox_items", 20)
+            if settings
+            else 20,
+            "tool_whitelist": list(ROUTER_TOOL_NAMES),
+            "fast_path": [
+                "thread_id",
+                "/thread <id>",
+                "@thread:<id>",
+                "rule",
+                "dedupe",
+                "actor_suppression",
+            ],
+            "worker_license": {
+                "max_active": getattr(subagents, "max_active", 5),
+                "max_queued_runs": getattr(subagents, "max_queued_runs", 20),
+                "max_depth": getattr(subagents, "max_depth", 3),
+            },
+            "worker_inbox_enabled": bool(
+                getattr(
+                    getattr(service, "subagent_manager", None),
+                    "worker_inbox_enabled",
+                    True,
+                )
+            ),
+            "worker_mode": worker_mode,
+        }
+
+    def _utc_iso_from_epoch(value) -> str | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            try:
+                return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                return None
+        return str(value) if value not in (None, "") else None
+
+    def _traces_dir(ws_path: Path) -> Path | None:
+        base = Path(ws_path).resolve()
+        asterwynd_dir = base / ".asterwynd"
+        traces_dir = asterwynd_dir / "traces"
+        if asterwynd_dir.is_symlink() or traces_dir.is_symlink():
+            return None
+        try:
+            resolved = traces_dir.resolve()
+            resolved.relative_to(base)
+        except (OSError, ValueError):
+            return None
+        if not resolved.is_dir():
+            return None
+        return resolved
+
+    def _trace_summary_from_data(run_id: str, data: dict, path: Path) -> dict:
+        steps = data.get("steps") if isinstance(data.get("steps"), list) else []
+        status = "unknown"
+        duration = data.get("duration_seconds")
+        for step in reversed(steps):
+            if isinstance(step, dict) and step.get("type") == "completion":
+                step_data = step.get("data") if isinstance(step.get("data"), dict) else {}
+                status = str(step_data.get("status") or "unknown")
+                if not isinstance(duration, (int, float)) and isinstance(
+                    step_data.get("duration_seconds"), (int, float)
+                ):
+                    duration = step_data.get("duration_seconds")
+                break
+        if not isinstance(duration, (int, float)):
+            duration = 0
+        try:
+            stat = path.stat()
+            mtime = stat.st_mtime
+            size_bytes = stat.st_size
+        except OSError:
+            mtime = 0.0
+            size_bytes = 0
+        return {
+            "run_id": run_id,
+            "trace_ref": f".asterwynd/traces/{run_id}.json",
+            "task_id": data.get("task_id"),
+            "session_id": data.get("session_id"),
+            "mode": data.get("mode"),
+            "status": status,
+            "duration_seconds": duration,
+            "step_count": len(steps),
+            "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+            "size_bytes": size_bytes,
         }
 
     @app.get("/api/supervisor/bots")
@@ -529,7 +731,10 @@ def create_app(
         except ValueError:
             return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
         service = _supervisor_service(ws_path)
-        return {"workspace": str(ws_path), "bots": [_bot_payload(b) for b in service.list_bots()]}
+        return {
+            "workspace": str(ws_path),
+            "bots": [_bot_payload(b, service) for b in service.list_bots()],
+        }
 
     @app.post("/api/supervisor/bots")
     async def api_supervisor_create_bot(payload: dict):
@@ -548,7 +753,7 @@ def create_app(
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        return {"bot": _bot_payload(bot), "workspace": str(ws_path)}
+        return {"bot": _bot_payload(bot, service), "workspace": str(ws_path)}
 
     @app.get("/api/supervisor/bots/{bot_id}")
     async def api_supervisor_get_bot(bot_id: str, workspace: str | None = None):
@@ -562,7 +767,12 @@ def create_app(
         bot = service.get_bot(bot_id)
         if bot is None:
             return JSONResponse({"error": "unknown_bot", "bot_id": bot_id}, status_code=404)
-        return {"bot": _bot_payload(bot), "workspace": str(ws_path)}
+        return {
+            "bot": _bot_payload(bot, service),
+            "workspace": str(ws_path),
+            "memory": _bot_memory_payload(service, bot_id),
+            "supervisor": _supervisor_overview_payload(service),
+        }
 
     @app.post("/api/supervisor/bots/{bot_id}/chat")
     async def api_supervisor_bot_chat(bot_id: str, payload: dict):
@@ -652,6 +862,355 @@ def create_app(
             return service.read_thread_payload(thread_id, limit=limit)
         except KeyError:
             return JSONResponse({"error": "unknown_thread", "thread_id": thread_id}, status_code=404)
+
+    @app.get("/api/supervisor/cost")
+    async def api_supervisor_cost(workspace: str | None = None):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        ledger = service.cost_ledger
+        snapshot = ledger.daily_budget_snapshot()
+        remaining = snapshot.get("remaining_usd")
+        budget_exceeded = bool(
+            snapshot.get("enforced")
+            and remaining is not None
+            and float(remaining) <= 0
+        )
+        entries = list(ledger.entries_for_day(snapshot.get("date")))
+        recent = []
+        for entry in reversed(entries[-10:]):
+            if not isinstance(entry, dict):
+                continue
+            recent.append(
+                {
+                    "ts": entry.get("ts"),
+                    "model": entry.get("model"),
+                    "session_id": entry.get("session_id"),
+                    "phase": entry.get("phase"),
+                    "tool_name": entry.get("tool_name"),
+                    "input_tokens": entry.get("input_tokens", 0),
+                    "output_tokens": entry.get("output_tokens", 0),
+                    "cost": entry.get("cost"),
+                    "cost_cached": entry.get("cost_cached"),
+                    "cost_known": entry.get("cost_known", True),
+                    "cache_read_tokens": entry.get("cache_read_tokens", 0),
+                    "cache_write_tokens": entry.get("cache_write_tokens", 0),
+                }
+            )
+        return {
+            "workspace": str(ws_path),
+            "snapshot": snapshot,
+            "budget_exceeded": budget_exceeded,
+            "recent": recent,
+        }
+
+    @app.get("/api/supervisor/triggers/status")
+    async def api_supervisor_triggers_status(workspace: str | None = None):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        from agent.triggers.self_write import SelfWriteRegistry
+        from agent.triggers.sources import describe_triggers_config
+        from agent.triggers.store import TriggerStateStore
+
+        triggers_cfg = getattr(config, "triggers", None)
+        described = describe_triggers_config(triggers_cfg) if triggers_cfg else {}
+        store = TriggerStateStore(ws_path)
+        evidence = store.read_evidence()
+        evidence_total = len(evidence)
+        error_statuses = {"error", "router_error", "queue_full", "budget_exceeded"}
+        error_summaries = {"error", "queue_full", "rejected"}
+        error_count = sum(
+            1
+            for record in evidence
+            if isinstance(record, dict)
+            and (
+                record.get("summary") in error_summaries
+                or record.get("status") in error_statuses
+            )
+        )
+        sources = []
+        for src in described.get("sources", []):
+            item = dict(src)
+            source_id = str(item.get("id") or "")
+            state = store.read_source_state(source_id) if source_id else {}
+            kind = item.get("type")
+            if kind == "cron":
+                pending_raw = state.get("pending")
+                pending_list = (
+                    [str(x) for x in pending_raw]
+                    if isinstance(pending_raw, list)
+                    else []
+                )
+                state_summary = {
+                    "version": state.get("version"),
+                    "mode": state.get("mode"),
+                    "last_evaluated": state.get("last_evaluated")
+                    or state.get("last_bucket"),
+                    "last_bucket": state.get("last_bucket"),
+                    "pending": len(pending_list),
+                    "pending_buckets": pending_list[:20],
+                }
+                pending_count = len(pending_list)
+            elif kind == "fs":
+                files = state.get("files")
+                try:
+                    seq_value = int(state.get("seq") or 0)
+                except (TypeError, ValueError):
+                    seq_value = 0
+                state_summary = {
+                    "initialized": bool(state.get("initialized")),
+                    "tracked_files": len(files) if isinstance(files, dict) else 0,
+                    "seq": seq_value,
+                }
+                pending_count = 0
+            else:
+                state_summary = {}
+                pending_count = 0
+            last_ts = None
+            for record in evidence:
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("source_id") or "") != source_id:
+                    continue
+                ts = record.get("ts")
+                if ts and (last_ts is None or str(ts) > str(last_ts)):
+                    last_ts = str(ts)
+            item["state"] = state_summary
+            item["last_triggered_at"] = last_ts
+            item["pending"] = pending_count
+            sources.append(item)
+        registry = SelfWriteRegistry(ws_path)
+        raw_writes = registry.entries()
+        normalized_writes = []
+        for entry in raw_writes:
+            if not isinstance(entry, dict):
+                continue
+            normalized_writes.append(
+                {
+                    "relative_path": entry.get("relative_path"),
+                    "sha256": entry.get("sha256"),
+                    "size": entry.get("size"),
+                    "tool": entry.get("tool"),
+                    "actor_run_id": entry.get("actor_run_id"),
+                    "recorded_at": _utc_iso_from_epoch(entry.get("recorded_at")),
+                }
+            )
+        normalized_writes.sort(
+            key=lambda item: item.get("recorded_at") or "", reverse=True
+        )
+        return {
+            "workspace": str(ws_path),
+            "enabled": bool(getattr(triggers_cfg, "enabled", False)),
+            "config": described,
+            "sources": sources,
+            "rules": list(described.get("rules", [])),
+            "self_writes": {
+                "count": len(normalized_writes),
+                "entries": normalized_writes[:10],
+            },
+            "recent_evidence": evidence[-20:],
+            "evidence_total": evidence_total,
+            "error_count": error_count,
+            "last_evidence": evidence[-1] if evidence else None,
+        }
+
+    @app.post("/api/supervisor/triggers/run-once")
+    async def api_supervisor_triggers_run_once(payload: dict):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(payload.get("workspace"))
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        triggers_cfg = getattr(config, "triggers", None)
+        if not (triggers_cfg and getattr(triggers_cfg, "enabled", False)):
+            return JSONResponse(
+                {
+                    "error": "triggers_disabled",
+                    "message": "set triggers.enabled: true",
+                },
+                status_code=400,
+            )
+        service = _supervisor_service(ws_path)
+        key = str(Path(ws_path).resolve())
+        lock = trigger_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            trigger_locks[key] = lock
+        async with lock:
+            runtime = trigger_runtimes.get(key)
+            if runtime is None:
+                from agent.triggers.runtime import TriggerRuntime
+
+                try:
+                    runtime = TriggerRuntime(service, config=triggers_cfg)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Trigger runtime init failed", exc_info=True)
+                    return JSONResponse(
+                        {"error": "trigger_runtime_error", "message": str(exc)},
+                        status_code=400,
+                    )
+                trigger_runtimes[key] = runtime
+            try:
+                result = await runtime.run_once(
+                    source=payload.get("source") or None,
+                    wait=bool(payload.get("wait", False)),
+                    timeout_s=payload.get("timeout_s"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Supervisor trigger run-once failed")
+                return JSONResponse(
+                    {"error": type(exc).__name__, "message": str(exc)},
+                    status_code=500,
+                )
+        return {"workspace": str(ws_path), **result}
+
+    @app.get("/api/supervisor/traces")
+    async def api_supervisor_traces(
+        workspace: str | None = None,
+        bot_id: str | None = None,
+        limit: int = 20,
+    ):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        service = _supervisor_service(ws_path)
+        if bot_id:
+            if service.get_bot(bot_id) is None:
+                return JSONResponse({"error": "unknown_bot", "bot_id": bot_id}, status_code=404)
+        from web.session_trace import run_trace_path
+
+        threads = service.threads.list_threads(bot_id=bot_id) if bot_id else service.threads.list_threads()
+        run_to_thread: dict[str, str] = {}
+        for thread in threads:
+            worker = thread.worker or {}
+            run_ids = list(worker.get("run_ids") or [])
+            if worker.get("run_id"):
+                run_ids.append(worker.get("run_id"))
+            for rid in run_ids:
+                if rid:
+                    run_to_thread.setdefault(str(rid), thread.id)
+            for ref in worker.get("trace_refs") or []:
+                name = Path(str(ref)).name
+                if name.endswith(".json"):
+                    run_to_thread.setdefault(name[:-5], thread.id)
+        allowed_runs = set(run_to_thread) if bot_id else None
+        traces_dir = _traces_dir(ws_path)
+        summaries: list[dict] = []
+        if traces_dir is not None:
+            try:
+                children = sorted(traces_dir.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if not child.name.endswith(".json"):
+                    continue
+                if child.is_symlink() or not child.is_file():
+                    continue
+                run_id = child.name[:-5]
+                try:
+                    safe_path = run_trace_path(ws_path, run_id)
+                except ValueError:
+                    continue
+                if safe_path.is_symlink() or not safe_path.is_file():
+                    continue
+                if allowed_runs is not None and run_id not in allowed_runs:
+                    continue
+                try:
+                    data = json.loads(child.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                summary = _trace_summary_from_data(run_id, data, child)
+                summary["thread_id"] = run_to_thread.get(run_id)
+                summaries.append(summary)
+        summaries.sort(key=lambda item: (item.get("updated_at") or "", item["run_id"]), reverse=True)
+        matched_total = len(summaries)
+        try:
+            bounded = max(1, min(int(limit or 20), 100))
+        except (TypeError, ValueError):
+            bounded = 20
+        selected = summaries[:bounded]
+        return {
+            "workspace": str(ws_path),
+            "traces": selected,
+            "count": len(selected),
+            "matched_total": matched_total,
+            "truncated": matched_total > len(selected),
+        }
+
+    @app.get("/api/supervisor/traces/{run_id}")
+    async def api_supervisor_trace(run_id: str, workspace: str | None = None):
+        if not _supervisor_enabled():
+            return _supervisor_disabled_response()
+        try:
+            ws_path = session_manager.resolve_workspace(workspace)
+        except ValueError:
+            return JSONResponse({"error": "workspace_not_allowed"}, status_code=403)
+        from web.session_trace import RUN_ID_RE, run_trace_path
+
+        if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+            return JSONResponse(
+                {"error": "invalid_run_id", "run_id": run_id}, status_code=400
+            )
+        base = Path(ws_path).resolve()
+        asterwynd_dir = base / ".asterwynd"
+        traces_dir = asterwynd_dir / "traces"
+        if asterwynd_dir.is_symlink() or traces_dir.is_symlink():
+            return JSONResponse(
+                {"error": "invalid_run_id", "run_id": run_id}, status_code=400
+            )
+        raw_target = traces_dir / f"{run_id}.json"
+        if raw_target.is_symlink():
+            return JSONResponse(
+                {"error": "invalid_run_id", "run_id": run_id}, status_code=400
+            )
+        try:
+            target = run_trace_path(ws_path, run_id)
+        except ValueError:
+            return JSONResponse(
+                {"error": "invalid_run_id", "run_id": run_id}, status_code=400
+            )
+        if target.is_symlink():
+            return JSONResponse(
+                {"error": "invalid_run_id", "run_id": run_id}, status_code=400
+            )
+        if not target.is_file():
+            return JSONResponse(
+                {"error": "trace_not_found", "run_id": run_id}, status_code=404
+            )
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse(
+                {"error": "trace_corrupt", "run_id": run_id}, status_code=500
+            )
+        except OSError:
+            return JSONResponse(
+                {"error": "trace_not_found", "run_id": run_id}, status_code=404
+            )
+        if not isinstance(data, dict):
+            return JSONResponse(
+                {"error": "trace_corrupt", "run_id": run_id}, status_code=500
+            )
+        return {
+            "workspace": str(ws_path),
+            "run_id": run_id,
+            "trace_ref": f".asterwynd/traces/{run_id}.json",
+            "trace": data,
+        }
 
     def _persona_payload(persona) -> dict:
         return {

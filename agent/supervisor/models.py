@@ -82,6 +82,8 @@ class Thread:
     dedupe_key: str | None = None
     dedupe_keys: list[str] = field(default_factory=list)
     subscriber_mode: str = "digest"
+    #: Display-only routing badge: "fast" | "router" | "" (updated on dispatch).
+    route: str = ""
     #: worker refs only: subagent_id/run_id/run_ids/result_refs/trace_refs
     worker: dict = field(
         default_factory=lambda: {
@@ -123,6 +125,7 @@ class Thread:
             "dedupe_key": self.dedupe_key,
             "dedupe_keys": list(self.dedupe_keys),
             "subscriber_mode": self.subscriber_mode,
+            "route": self.route,
             "worker": self.worker,
             "seen": dict(self.seen),
             "status": self.status,
@@ -141,6 +144,7 @@ class Thread:
             dedupe_key=data.get("dedupe_key") or None,
             dedupe_keys=[str(k) for k in (data.get("dedupe_keys") or [])],
             subscriber_mode=str(data.get("subscriber_mode") or "digest"),
+            route=str(data.get("route") or ""),
             worker={
                 "subagent_id": None, "run_id": None, "run_ids": [],
                 "result_refs": [], "trace_refs": [],
