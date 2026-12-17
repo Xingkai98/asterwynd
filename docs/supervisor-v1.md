@@ -153,6 +153,13 @@ uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --workspac
   --now 2026-12-16T12:05:00Z --wait --timeout 60
 ```
 
+### 3.4 Web UI Bots Tab（紧凑版 v2，issue #355）
+
+- 前端资源：`web/static/index.html`（顶级 Bots Tab 与 `#bots-view` 三栏结构）、`web/static/bots.js`（交互/DOM）、`web/static/bots_model.js`（DOM 无关纯函数，node 单测）、`web/static/bots.css`；`chat.js` 的 `showView` 接入 Bots 视图并在 Bots 激活时禁用仅作用于 Chat 会话的 header mode 控件，`applyWorkspaceOptions` 保留当前有效 workspace 并与 Bots 共享 `localStorage['asterwynd.bots_workspace']`。
+- 功能：Bot 列表/新建弹窗、Triggers 只读面板 + Run once、紧凑逐行 Chat transcript（用户行 / 事件行 / Bot/Thread 回复行：thread_id、Fast/Slow 徽标、状态、≤100 字摘要、Trace/Thread/result_ref 链接 + 可展开细节）、Threads 列表与 Thread 详情（元数据 + RoomLog）、右栏只读证据 Tabs（Overview/Memory/Cost/Triggers/Trace）、窄屏 `<960px` 单栏面板切换；发送完整分类 Slow/Fast 响应（含 `routed` 的 `dispatched` 嵌套错误优先、`router_completed` 副作用 actions、`queue_full` 保留输入、`message_queued`「已排队 · 位置 N」），并基于派生 `activity` 轮询至 inbox 提升的后续 run 终态。
+- 后端只读增量：Thread `route`（`fast`/`router`/空串，派发时更新）；Thread `activity`（`active_run_id/running/inbox_size/queued`）；Bot payload 派生 `status/thread_count/active_threads/queued_threads/latest_thread/memory_count`；`GET /api/supervisor/bots/{id}` 扩展 `memory`（Bot 级会话注入，标注 `scope: bot_session_only`）与 `supervisor` 概览；新增 `GET /api/supervisor/cost`、`GET /api/supervisor/triggers/status`、`POST /api/supervisor/triggers/run-once`（per-workspace 锁）、`GET /api/supervisor/traces`、`GET /api/supervisor/traces/{run_id}`。`/bots/{id}/chat` 保持后端可用，v1 紧凑版 UI 不提供直聊面板；配置修改（router_model/triggers/budget）不提供。
+- 验证：`tests/web_tests/test_supervisor_bots_tab.py`（后端 API/响应形态/活动字段/边界）、`test_bots_model_js.py`（node 纯函数）、`test_supervisor_bots_tab_browser.py`（Playwright：建 Bot、发送、紧凑 transcript、Trace/Thread、右栏 Tabs、fs baseline+Run once、queue 反馈、inbox 提升轮询收敛、窄屏与 XSS）；设计/实现审阅证据见 `openspec/changes/archive/2026-12-17-web-supervisor-bots-tab/reviews/`。
+
 ## 4. 配置与回退开关
 
 | 配置 | 默认 | 作用 |
@@ -171,3 +178,4 @@ uv run asterwynd supervisor triggers run-once --config asterwynd.yaml --workspac
 - **v1 边界**：`fs` 派发失败不自动重试（cron 已有持久 pending + ack/release 重试）；`fs` 为轮询快照 diff（非 inotify，两次 poll 间改后还原不可见）；`Bash` 写文件不经过 Write/Edit self-write 观察者（默认 build 模式下高风险 Bash 走 fail-closed 审批）；`.asterwynd/**` 默认忽略。
 - **并发边界**：Trigger 状态/self-write 表为原子整文件写、无跨进程锁（多进程并发 `run-once` 单写者 last-write-wins）；S1 日预算预扣为单进程内存态（跨进程已落盘成本可汇总，但并发预扣可能超卖）；Bot 会话锁为同进程 per-Bot `asyncio.Lock`，跨进程快照 last-write-wins；Thread metadata read-modify-write 无跨进程锁。
 - **演示口径**：统一 demo 与测试使用确定性 `ScriptedLLM`，用于验证协议/接缝/预算/证据，不代表真实模型路由质量；真实 provider 自由文本 Slow Path 质量未做线上调优。
+- **Bots Tab v1 边界**：紧凑版 Chat 走 `/messages` + Thread/Worker 证据流（`/bots/{id}/chat` 不进入 UI）；轮询 1200ms（非实时流）；只读证据接口读取 workspace 本地文件（memory/trace/trigger evidence）；Run once 派发的 Worker 仍按默认模式执行（build 下可写文件）。

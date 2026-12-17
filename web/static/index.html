@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Asterwynd · Asterwynd Web UI</title>
 <link rel="stylesheet" href="/static/style.css?v=21">
+<link rel="stylesheet" href="/static/bots.css?v=1">
 </head>
 <body>
 <div id="app">
@@ -18,6 +19,7 @@
       <button class="tab" data-tab="chat" id="chat-tab">Chat</button>
       <!-- 用户态能力：不放 debug 门禁（D2） -->
       <button class="tab" data-tab="group" id="group-tab">Group</button>
+      <button class="tab" data-tab="bots" id="bots-tab">Bots</button>
       <button class="tab" data-tab="workflow" id="workflow-tab" hidden>Workflow</button>
       <button class="tab" data-tab="debug" id="debug-tab" style="display:none">Debug</button>
     </nav>
@@ -105,6 +107,98 @@
         <ol id="planning-items" class="planning-items"></ol>
       </div>
       <div id="chat-panes"></div>
+    </section>
+
+
+    <!-- Bots View（Supervisor v1 紧凑版 v2） -->
+    <section id="bots-view" class="view">
+      <div class="bots-shell">
+        <div class="bots-mobile-nav" role="tablist" aria-label="Bots panels">
+          <button type="button" class="bots-mobile-btn active" data-bots-panel="left">Bots</button>
+          <button type="button" class="bots-mobile-btn" data-bots-panel="main">对话</button>
+          <button type="button" class="bots-mobile-btn" data-bots-panel="right">证据</button>
+        </div>
+        <div class="bots-toolbar">
+          <label class="bots-workspace-label" for="bots-workspace-select">workspace
+            <select id="bots-workspace-select" aria-label="Workspace"></select>
+          </label>
+          <span id="bots-supervisor-status" class="bots-pill">supervisor —</span>
+          <span id="bots-worker-mode" class="bots-pill">worker mode —</span>
+          <span id="bots-connection" class="bots-pill"><span class="bots-dot"></span><span id="bots-connection-text">connecting</span></span>
+        </div>
+        <div class="bots-disabled-banner" id="bots-disabled-banner" hidden></div>
+        <div class="bots-layout" id="bots-layout" data-mobile-panel="left">
+          <aside class="bots-col bots-col-left" id="bots-col-left">
+            <div class="bots-section">
+              <div class="bots-section-head"><h3>Bots</h3><span id="bots-count" class="bots-count">0</span></div>
+              <div id="bots-list" class="bots-list"><div class="bots-empty">加载中…</div></div>
+              <button type="button" id="bots-new-btn" class="bots-new-btn">＋ 新建 Bot</button>
+            </div>
+            <div class="bots-divider"></div>
+            <div class="bots-section bots-triggers-section">
+              <div class="bots-section-head"><h3>Triggers</h3><span class="bots-readonly-tag">只读</span></div>
+              <div id="bots-triggers-panel" class="bots-triggers-panel"></div>
+              <button type="button" id="bots-run-once-btn" class="bots-new-btn bots-run-once">▶ Run once</button>
+              <div id="bots-run-once-note" class="bots-trigger-note">Run once 会派发 Worker（按默认模式执行，可能修改文件）</div>
+              <div id="bots-trigger-result" class="bots-trigger-result" hidden></div>
+            </div>
+            <div class="bots-side-bottom">
+              <span id="bots-last-evidence">last: —</span>
+              <span id="bots-error-count" class="bots-ok">0 errors</span>
+            </div>
+          </aside>
+
+          <main class="bots-col bots-col-main" id="bots-col-main">
+            <div class="bots-main-head" id="bots-main-head">
+              <div class="bots-avatar" id="bots-main-avatar">A</div>
+              <div class="bots-main-title-wrap">
+                <div class="bots-main-title"><span id="bots-main-name">未选择 Bot</span><span id="bots-main-status" class="bots-badge">—</span></div>
+                <div class="bots-main-sub" id="bots-main-sub">从左侧选择或新建 Bot</div>
+              </div>
+              <div class="bots-main-tabs" role="tablist">
+                <button type="button" class="bots-mtab active" data-bots-view="chat" id="bots-chat-tab">Chat</button>
+                <button type="button" class="bots-mtab" data-bots-view="threads" id="bots-threads-tab">Threads</button>
+              </div>
+              <button type="button" id="bots-new-thread-btn" class="bots-btn ghost small">＋ New Thread</button>
+            </div>
+            <div id="bots-target-hint" class="bots-target-hint" hidden></div>
+            <div id="bots-chat-view" class="bots-chat-scroll" aria-live="polite"></div>
+            <div id="bots-threads-view" class="bots-threads-list" hidden></div>
+            <div class="bots-composer">
+              <div class="bots-composer-box">
+                <textarea id="bots-input" rows="1" placeholder="给 Bot 发消息…（运行中自动排队，不会丢）" aria-label="给 Bot 发消息"></textarea>
+                <button type="button" id="bots-send-btn" class="bots-btn">发送</button>
+              </div>
+              <div class="bots-composer-hint" id="bots-composer-hint">Enter 发送 · Shift+Enter 换行 · source: user · Fast/Slow 自动路由</div>
+            </div>
+          </main>
+
+          <aside class="bots-col bots-col-right" id="bots-col-right">
+            <div class="bots-rtabs" role="tablist">
+              <button type="button" class="bots-rtab active" data-bots-right="overview">Overview</button>
+              <button type="button" class="bots-rtab" data-bots-right="memory">Memory</button>
+              <button type="button" class="bots-rtab" data-bots-right="cost">Cost</button>
+              <button type="button" class="bots-rtab" data-bots-right="triggers">Triggers</button>
+              <button type="button" class="bots-rtab" data-bots-right="trace">Trace</button>
+            </div>
+            <div class="bots-rbody" id="bots-rbody"></div>
+          </aside>
+        </div>
+      </div>
+      <div id="bots-dialog-scrim" class="bots-scrim" hidden></div>
+      <div id="bots-dialog" class="bots-dialog" role="dialog" aria-modal="true" aria-labelledby="bots-dialog-title" hidden>
+        <h3 id="bots-dialog-title">新建 Bot</h3>
+        <form id="bots-new-bot-form">
+          <label>名称<input id="bots-new-name" type="text" required autocomplete="off" placeholder="如 Aster"></label>
+          <label>Persona<input id="bots-new-persona" type="text" autocomplete="off" placeholder="如 assistant"></label>
+          <label>System Prompt<textarea id="bots-new-system-prompt" rows="3" placeholder="可选"></textarea></label>
+          <div id="bots-dialog-error" class="bots-dialog-error" hidden></div>
+          <div class="bots-dialog-actions">
+            <button type="submit" class="bots-btn">创建</button>
+            <button type="button" id="bots-dialog-cancel" class="bots-btn ghost">取消</button>
+          </div>
+        </form>
+      </div>
     </section>
 
     <!-- Workflow View（运行态流程图；用户态，不受 debug 门禁约束） -->
@@ -237,6 +331,8 @@
 <script src="/static/chat.js?v=27"></script>
 <script src="/static/group_status.js?v=1"></script>
 <script src="/static/group.js?v=3"></script>
+<script src="/static/bots_model.js?v=1"></script>
+<script src="/static/bots.js?v=1"></script>
 <script src="/static/debug.js?v=6"></script>
 </body>
 </html>

@@ -183,31 +183,66 @@ class SupervisorService:
     # Thread payload helpers
     # ------------------------------------------------------------------
 
+    def thread_activity(self, thread: Thread) -> dict:
+        """Read-only derived liveness for a Thread (never persisted).
+
+        Covers the inbox-promotion window: ``_complete_run`` flips the Thread
+        to idle via the terminal listener before ``_promote_inbox_after_run``
+        starts the follow-up run, so ``thread.status`` alone is not enough.
+        """
+        worker = thread.worker or {}
+        subagent_id = worker.get("subagent_id")
+        active_run_id = None
+        inbox_size = 0
+        subagent_exists = False
+        if subagent_id and self.subagent_manager.get_subagent(subagent_id) is not None:
+            subagent_exists = True
+            active = self.subagent_manager.active_run(subagent_id)
+            if active is not None:
+                active_run_id = active.run_id
+            inbox_size = self.subagent_manager.inbox_size(subagent_id)
+        running = bool(active_run_id) or (
+            thread.status == "running" and subagent_exists
+        )
+        return {
+            "active_run_id": active_run_id,
+            "running": running,
+            "inbox_size": inbox_size,
+            "queued": inbox_size > 0,
+        }
+
     def list_threads_payload(self, *, bot_id: str | None = None, limit: int = 20) -> dict:
         threads = self.threads.list_threads(bot_id=bot_id)
         bounded = max(1, min(int(limit or 20), 100))
+        items = []
+        for t in threads[:bounded]:
+            item = {
+                "id": t.id,
+                "bot_id": t.bot_id,
+                "goal": t.goal,
+                "gate": t.gate,
+                "status": t.status,
+                "route": t.route,
+                "dedupe_key": t.dedupe_key,
+                "subscriber_mode": t.subscriber_mode,
+                "worker": t.worker,
+                "budget": t.budget,
+                "updated_at": t.updated_at,
+            }
+            item.update(self.thread_activity(t))
+            items.append(item)
         return {
-            "threads": [
-                {
-                    "id": t.id,
-                    "bot_id": t.bot_id,
-                    "goal": t.goal,
-                    "gate": t.gate,
-                    "status": t.status,
-                    "dedupe_key": t.dedupe_key,
-                    "subscriber_mode": t.subscriber_mode,
-                    "worker": t.worker,
-                    "budget": t.budget,
-                    "updated_at": t.updated_at,
-                }
-                for t in threads[:bounded]
-            ],
+            "threads": items,
             "count": min(len(threads), bounded),
             "truncated": len(threads) > bounded,
         }
 
     def read_thread_payload(self, thread_id: str, *, limit: int = 24) -> dict:
-        return self.threads.read_thread(thread_id, limit=limit)
+        payload = self.threads.read_thread(thread_id, limit=limit)
+        thread = self.threads.get_thread(thread_id)
+        if thread is not None:
+            payload["activity"] = self.thread_activity(thread)
+        return payload
 
     def get_owned_thread(self, thread_id: str | None, bot_id: str):
         """Return ``(thread, error_payload)`` with Bot ownership enforced."""
@@ -668,6 +703,7 @@ class SupervisorService:
             return result
         self._append_incoming(thread.id, request.text, request.source)
         self._attach_dedupe(thread, canonical)
+        thread.route = "fast"
         self.threads.save_thread(thread)
         return await self._dispatch_to_thread(
             thread,
@@ -710,6 +746,7 @@ class SupervisorService:
             self._append_incoming(thread.id, log_text, context.source)
             context.logged_threads.add(thread.id)
         self._attach_dedupe(thread, canonical)
+        thread.route = "router"
         self.threads.save_thread(thread)
         result = await self._dispatch_to_thread(
             thread,

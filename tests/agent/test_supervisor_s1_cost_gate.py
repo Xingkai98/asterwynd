@@ -438,7 +438,7 @@ def test_ledger_loads_persisted_history_on_startup_and_sees_other_process_writes
 
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert [entry["seq"] for entry in lines] == [1, 2]
-    third = CostLedger(ledger_path=path)
+    third = CostLedger(ledger_path=path, now_fn=clock)
     third.load(path)
     assert third.daily_cost_usd() == pytest.approx(0.9)
 

@@ -299,6 +299,25 @@ function showView(viewName) {
   if (viewName === 'group' && window.AsterwyndGroup) {
     window.AsterwyndGroup.render();
   }
+  const appEl = document.getElementById('app');
+  if (appEl) appEl.classList.toggle('bots-active', viewName === 'bots');
+  const botsViewEl = document.getElementById('bots-view');
+  if (botsViewEl) botsViewEl.classList.toggle('active', viewName === 'bots');
+  if (modeSelectEl && modeApplyBtn) {
+    const botsMode = viewName === 'bots';
+    modeSelectEl.disabled = botsMode;
+    modeApplyBtn.disabled = botsMode;
+    const modeTitle = botsMode
+      ? 'mode 仅作用于 Chat 会话；Bots 使用 Supervisor 配置模式'
+      : '';
+    modeSelectEl.title = modeTitle;
+    modeApplyBtn.title = modeTitle;
+  }
+  if (viewName === 'bots' && window.AsterwyndBots) {
+    window.AsterwyndBots.render();
+  } else if (viewName !== 'bots' && window.AsterwyndBots && window.AsterwyndBots.onHide) {
+    window.AsterwyndBots.onHide();
+  }
   const workflowViewEl = document.getElementById('workflow-view');
   if (workflowViewEl) workflowViewEl.classList.toggle('active', viewName === 'workflow');
   document.getElementById('debug-view').classList.toggle('active', viewName === 'debug');
@@ -2145,8 +2164,41 @@ handleEvent = function(event) {
 };
 
 // --- Hub view (issue #117) ---
-function applyWorkspaceOptions(workspaces) {
+function storedSharedWorkspace() {
+  try {
+    return localStorage.getItem('asterwynd.bots_workspace') || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function setSharedWorkspace(workspace, source) {
+  const value = String(workspace || '');
+  if (!value) return;
+  for (const select of [hubWorkspaceSelect, hubNewWorkspace]) {
+    if (!select) continue;
+    if (Array.from(select.options).some(o => o.value === value)) {
+      select.value = value;
+    }
+  }
+  try {
+    localStorage.setItem('asterwynd.bots_workspace', value);
+  } catch (e) { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+    detail: { workspace: value, source: source || '' },
+  }));
+}
+
+window.AsterwyndWorkspace = {
+  get: () => (hubWorkspaceSelect ? hubWorkspaceSelect.value : ''),
+  set: setSharedWorkspace,
+};
+
+function applyWorkspaceOptions(workspaces, preferredWorkspace) {
   const list = Array.isArray(workspaces) ? workspaces : [];
+  const previous = (preferredWorkspace != null && preferredWorkspace !== '')
+    ? String(preferredWorkspace)
+    : (hubWorkspaceSelect.value || storedSharedWorkspace());
   const options = list.map(w => {
     const opt = document.createElement('option');
     opt.value = w.path;
@@ -2158,6 +2210,13 @@ function applyWorkspaceOptions(workspaces) {
   for (const opt of options) {
     hubWorkspaceSelect.appendChild(opt.cloneNode(true));
     hubNewWorkspace.appendChild(opt.cloneNode(true));
+  }
+  if (previous && options.some(opt => opt.value === previous)) {
+    hubWorkspaceSelect.value = previous;
+    hubNewWorkspace.value = previous;
+  } else if (options.length > 0) {
+    hubWorkspaceSelect.value = options[0].value;
+    hubNewWorkspace.value = options[0].value;
   }
 }
 
@@ -2293,12 +2352,27 @@ async function submitWorkspace() {
   applyWorkspaceOptions(data.workspaces);
   hubWorkspaceSelect.value = data.workspace;
   hubNewWorkspace.value = data.workspace;
+  try {
+    localStorage.setItem('asterwynd.bots_workspace', data.workspace);
+  } catch (e) { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+    detail: { workspace: data.workspace, source: 'hub' },
+  }));
   await renderSessionList();
   setWorkspaceFormVisible(false);
 }
 
 function setupHub() {
-  hubWorkspaceSelect.addEventListener('change', renderSessionList);
+  hubWorkspaceSelect.addEventListener('change', () => {
+    const workspace = hubWorkspaceSelect.value;
+    try {
+      localStorage.setItem('asterwynd.bots_workspace', workspace);
+    } catch (e) { /* ignore */ }
+    window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+      detail: { workspace, source: 'hub' },
+    }));
+    renderSessionList();
+  });
   hubWorkspaceAdd.addEventListener('click', () => setWorkspaceFormVisible(hubWorkspaceForm.hidden));
   hubWorkspaceCancel.addEventListener('click', () => setWorkspaceFormVisible(false));
   hubWorkspaceForm.addEventListener('submit', (event) => {
