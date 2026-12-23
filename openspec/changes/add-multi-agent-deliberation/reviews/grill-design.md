@@ -19,8 +19,9 @@
 
 ## Open Questions
 
-无未决 Open Question：范围/契约/安全边界均由 issue #357 v8 终稿与 `design.md` 固定；本次收尾仅按仓库流程补齐审阅证据与文档。
+- 实现前设计追问无记录（未执行独立 grill 停轮）。
+- 收尾独立设计审阅在 `reviews/grill-adversarial.md` 提出 OQ1/OQ2/OQ3（共享账本 `accounting_incomplete` 范围、并发上限作用域、离线 Bundle 溯源性）及 `design.md` Residual Human Decisions；这些是尚待主人确认的人工裁决项，不是已确认结论。每条的具体场景/选项见 `reviews/grill-adversarial.md`。
 
 ## User Confirmation
 
-- 无 Open Questions 待确认；v8 设计原稿中的范围（P1 三入口、N 可配置、逐路/总限额、只读零执行、人工决定）与排除项（P2 debate/沙箱/插件/自动改代码/审批替代）保持有效。
+- 无实现前停轮确认记录；收尾设计审阅的 OQ1–OQ3 与 `design.md` Residual Human Decisions 尚未获得主人答复/确认（无确认时间）。归档/合入前需主人按具体场景裁决或给出明确 waiver。

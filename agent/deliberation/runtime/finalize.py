@@ -478,11 +478,26 @@ def _build_bundle(
     if route_collision:
         omissions.append({"kind": "route_label_collision"})
     # Budget-exhausted workflows must not start new analyst evidence checks.
+    # Aggregate envelope status may be completed_with_failures when a per-run
+    # max_calls/token exhaustion produced a budget_exceeded node/run record.
     budget_exhausted = bool(
         stop_reason == "budget_exceeded"
         or run_index.workflow_status == "budget_exceeded"
+        or any(
+            isinstance(record, Mapping)
+            and record.get("status") == "budget_exceeded"
+            for record in (getattr(run_index, "records", None) or {}).values()
+        )
+        or any(
+            isinstance(state, Mapping)
+            and state.get("status") == "budget_exceeded"
+            for state in (getattr(run_index, "node_states", None) or {}).values()
+        )
     )
-    if budget_exhausted:
+    analyst_new_refs_skipped = bool(
+        budget_exhausted and analyst_planned and analyst_status == "completed"
+    )
+    if analyst_new_refs_skipped:
         after_data = {**after_data, "skipped_due_budget": True}
     if after_data.get("skipped_due_budget"):
         omissions.append({"kind": "new_references_skipped_budget"})
@@ -837,13 +852,14 @@ def compute_accounting(
     for entry in all_entries:
         if entry.get("workflow_id") is not None:
             continue
+        # Only deliberation-attributable unattributed entries count: a normal
+        # main-session/chat call shares the ledger and must not block publication.
         if (
             str(entry.get("session_id") or "").startswith(session_prefix)
             or (
                 entry.get("phase") == "workflow_aggregation"
                 and _entry_in_window(entry, run_window)
             )
-            or _entry_in_window(entry, run_window)
         ):
             null_entries.append(entry)
     input_tokens = sum(int(e.get("input_tokens") or 0) for e in entries_for_wf)

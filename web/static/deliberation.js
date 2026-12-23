@@ -235,6 +235,10 @@
         if (msg.deliberation && state.selectedId === id) {
           state.detail = msg.deliberation;
           state.workflow = msg.workflow;
+          if (Array.isArray(msg.events)) {
+            state.traceEvents = msg.events.slice();
+            if (state.subtab === 'trace') renderTrace(state.traceEvents);
+          }
           renderDetailHeader();
           if (wsTerminal(msg.deliberation)) {
             closeWs();

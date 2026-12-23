@@ -12,7 +12,7 @@
 
 | id | severity | 锚点 | 设计问题 | 收尾处置 |
 |----|----------|------|----------|----------|
-| DESIGN-B1 | BLOCKER | v8 §9.2/§5.2/§10.2；`cost-governance/spec.md` | 共享 ledger 下任意窗口内 `workflow_id=None` 均触发 `accounting_incomplete`，与主会话非阻塞调用/并发会话冲突 | 保留 v8 字面实现；列入 `design.md` Residual Human Decisions（OQ1），需主人裁决是否改为来源关联过滤 |
+| DESIGN-B1 | BLOCKER | v8 §9.2/§5.2/§10.2；`cost-governance/spec.md` | 共享 ledger 下任意窗口内 `workflow_id=None` 均触发 `accounting_incomplete`，与主会话非阻塞调用/并发会话冲突 | 收尾按推荐默认改为来源关联（`session_id` prefix 或窗口内 `phase == workflow_aggregation`），仍阻断隐藏聚合；是否维持此默认列入 OQ1 待主人确认 |
 | DESIGN-I1 | IMPORTANT | v8 §3.3；`multi-agent-collaboration/spec.md` | `Dissent` 缺 schema/派生/稳定 ID 规则 | `design.md` Contract Clarifications 明确其为 Conflict 侧的只读投影、稳定顺序与单案处理 |
 | DESIGN-I2 | IMPORTANT | v8 §9.2；`cli/spec.md`、`web-ui/spec.md` | DisplayGroup 撤销/CLI revoke 缺设计契约与授权/幂等/重放语义 | `design.md` 明确追加式覆盖层、授权/跨 workspace/幂等/replay 语义；更新 proposal CLI 列表 |
 | DESIGN-I3 | IMPORTANT | v8 §3.3/§4；`multi-agent-collaboration/spec.md` | completeness/coverage 派生规则未写清 | `design.md` 明确 required checks/analyst planned/合法空审阅/0/0 与降级规则 |

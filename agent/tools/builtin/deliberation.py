@@ -63,7 +63,29 @@ def _escape_boundary_markers(text: str) -> str:
 
 
 def _wrap_untrusted(data: Any) -> str:
-    payload = _escape_boundary_markers(_bounded_json(data))
+    limit = _MAX_TOOL_JSON_CHARS
+    payload = _escape_boundary_markers(_bounded_json(data, limit=limit))
+    if len(payload) > limit:
+        raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        lo, hi = 0, min(len(raw), limit)
+        best = json.dumps(
+            {"truncated": True, "limit_chars": limit, "preview": ""},
+            ensure_ascii=False,
+        )
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            preview = raw[:mid] + ("…" if mid < len(raw) else "")
+            candidate = json.dumps(
+                {"truncated": True, "limit_chars": limit, "preview": preview},
+                ensure_ascii=False,
+            )
+            escaped = _escape_boundary_markers(candidate)
+            if len(escaped) <= limit:
+                best = escaped
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        payload = best
     return "\n".join([_UNTRUSTED_BEGIN, payload, _UNTRUSTED_END])
 
 

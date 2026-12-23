@@ -79,7 +79,7 @@ debate: {enabled: false}
 - **Matter / DisplayGroup**：运行时会调用 profile 声明的分组策略生成 `host_groups`（如 `code_review` 同机制/后果的展示分组），仅影响展示和阅读顺序，可经 CLI/Web/工具撤销；不共享核验、来源、少数派或处置；未被 analyst 引用的有效项仍列 `unmentioned_by_analyst`。
 - **analyst 复核与覆盖**：analyst 输出中的 `evidence_requests` 经宿主用同一断言绑定/检查器路径重验并重签观察；`ReadPacket` 记录已读页并写入 `delib.index.after`，未读页/`omitted_ids`/裁剪对象计入 analyst coverage 并在截断时降级完整性；host groups 不掩盖未提及项。
 - **manifest 审计**：`artifacts` 摘要按实际落盘字节计算，`cost`/`attribution` 各自摘要，`delib.analysis`/`delib.trace` 在可用时纳入；`commit_sha` 取 Asterwynd 源仓的 git HEAD（或 `ASTERWYND_COMMIT_SHA`，不取目标 workspace HEAD）；事件覆盖 frozen、pass_validated/rejected（基于解析/校验后的有效原件）、display_group_proposed/revoked、debate_skipped、report_ready/failed。
-- **成本**：`aggregation_llm_calls`、`phase == workflow_aggregation` 条数、`workflow_id == None` 条数从 `CostLedger.entries()` 实际统计；`accounting_incomplete` / `usage_unknown` / `estimated` 显式标注；隐藏聚合或未归因条目会阻断 manifest 发布。
+- **成本**：`aggregation_llm_calls`、`phase == workflow_aggregation` 条数、`workflow_id == None` 条数从 `CostLedger.entries()` 实际统计；`accounting_incomplete` / `usage_unknown` / `estimated` 显式标注；隐藏聚合及归属本次审议的未归因条目（`session_id` 以 `workflow:<wf>` 开头或窗口内 `phase == workflow_aggregation`）会阻断 manifest 发布，共享 ledger 中其他主会话/会话调用不误伤。
 - **原件与报告分库**：participant 原始输出、完整 transcript/trace 只落 `state_root/protected/deliberation/<workflow_id>/`；通用 artifact/子 agent/工作流读取通道对绑定对象拒绝或只返回安全投影。
 
 ## 6. 状态与生命周期

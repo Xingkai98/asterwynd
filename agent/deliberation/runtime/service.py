@@ -27,6 +27,7 @@ from agent.deliberation.runtime.compiler import (
     register_plan_with_manager,
 )
 from agent.deliberation.runtime.errors import DeliberationError
+from agent.file_lock import exclusive_file_lock
 from agent.deliberation.runtime.finalize import (
     FinalizeError,
     RunIndex,
@@ -91,7 +92,32 @@ def _serialized_start(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         with _DEPLOYMENT_START_LOCK:
-            return func(self, *args, **kwargs)
+            if kwargs.get("dry_run"):
+                return func(self, *args, **kwargs)
+            lock_path: Path | None = None
+            scope = kwargs.get("scope") or getattr(self, "scope", None)
+            state_root = getattr(scope, "state_root", None) if scope is not None else None
+            if state_root is None:
+                supervisor = getattr(self, "supervisor", None)
+                store_factory = getattr(supervisor, "store_factory", None)
+                state_root = getattr(store_factory, "state_root", None)
+            if state_root is not None:
+                try:
+                    target = Path(state_root)
+                    lock_path = target.parent / f"{target.name}.deliberation-start.lock"
+                except Exception:  # noqa: BLE001
+                    lock_path = None
+            if lock_path is None:
+                return func(self, *args, **kwargs)
+            lock_cm = exclusive_file_lock(lock_path)
+            try:
+                lock_cm.__enter__()
+            except OSError:
+                return func(self, *args, **kwargs)
+            try:
+                return func(self, *args, **kwargs)
+            finally:
+                lock_cm.__exit__(None, None, None)
     return wrapper
 
 
@@ -981,6 +1007,15 @@ class DeliberationService:
             state.error = DeliberationError(
                 "start_failed", f"{type(exc).__name__}: {exc}", exit_code=4
             )
+            try:
+                supervisor.update_lease(
+                    wf,
+                    status="failed",
+                    error_code="start_failed",
+                    finished_at=utc_now_iso(supervisor.clock),
+                )
+            except Exception:  # noqa: BLE001
+                pass
             raise state.error from exc
         return initial_handle
 

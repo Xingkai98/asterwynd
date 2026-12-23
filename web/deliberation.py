@@ -50,17 +50,22 @@ def _scope_bind_host(scope: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def _host_header_is_external(value: Any) -> bool:
+def _host_values_external(value: Any) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
-    host = value.strip().split(",", 1)[0].strip()
-    if host.startswith("["):
-        host = host[1:].split("]", 1)[0]
-    elif host.count(":") == 1:
-        host = host.rsplit(":", 1)[0]
-    if host.lower() == "testserver":
-        return False
-    return not _is_loopback(host)
+    for raw in value.split(","):
+        host = raw.strip()
+        if not host:
+            continue
+        if host.startswith("["):
+            host = host[1:].split("]", 1)[0]
+        elif host.count(":") == 1:
+            host = host.rsplit(":", 1)[0]
+        if host.lower() == "testserver":
+            continue
+        if not _is_loopback(host):
+            return True
+    return False
 
 
 def _headers_indicate_external(headers: Mapping[str, Any]) -> bool:
@@ -70,7 +75,7 @@ def _headers_indicate_external(headers: Mapping[str, Any]) -> bool:
             value = headers.get(name)
         except Exception:  # noqa: BLE001
             value = None
-        if _host_header_is_external(value):
+        if _host_values_external(value):
             return True
     try:
         forwarded_for = headers.get("x-forwarded-for")

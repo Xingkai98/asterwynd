@@ -64,7 +64,7 @@ CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模�
 
 ### Residual Human Decisions（未在实现前停轮确认）
 
-- 共享 ledger 的 `accounting_incomplete` 是否应限定为 deliberation 来源调用（当前按 v8 字面窗口统计）。
+- 共享 ledger 的 `accounting_incomplete` 范围：收尾按推荐默认收窄为 deliberation 可归因条目（`session_id` 以 `workflow:<wf>` 开头，或窗口内 `phase == workflow_aggregation`），仍然阻断隐藏聚合/未归因调用；该默认是否维持仍需主人确认（v8 字面为窗口内任意 `workflow_id=None`）。
 - `max_concurrent_deliberations` 是否按共享 state_root 全局执行（当前已用 live lease 全局执行）或仅进程内。
 - 外部离线 `ReplayBundle` 是否要求可用 manifest/签名溯源，否则降级自报 `trusted_checker` 观察（当前按受信操作者输入校验 profile/policy，并标注 `offline_replay`）。
 - P1b 评估报告/外部 JSON Schema 冻结/真实模型对照实验未在本 worker 环境执行，是否需要人工 waiver。

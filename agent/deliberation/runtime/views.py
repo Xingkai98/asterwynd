@@ -248,7 +248,7 @@ def _lease_live(
     lease_status = str(lease.get("status") or "").strip().lower()
     if lease_status in (
         "released", "cancelled", "terminal", "failed", "complete", "completed",
-        "published", "orphaned",
+        "published", "orphaned", "partial", "insufficient",
     ):
         return False, f"lease_{lease_status}"
     pid = lease.get("owner_pid")
