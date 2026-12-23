@@ -343,16 +343,16 @@
               <button id="delib-export-md-btn" type="button" class="delib-small-btn">复制 Markdown</button>
               <button id="delib-download-json-btn" type="button" class="delib-small-btn">下载 JSON</button>
             </div>
-            <div class="delib-subtabs" role="tablist">
-              <button type="button" class="delib-subtab active" data-delib-subtab="report">报告</button>
-              <button type="button" class="delib-subtab" data-delib-subtab="opinions">观点对比</button>
-              <button type="button" class="delib-subtab" data-delib-subtab="conflicts">冲突与少数派</button>
-              <button type="button" class="delib-subtab" data-delib-subtab="evidence">证据</button>
-              <button type="button" class="delib-subtab" data-delib-subtab="trace">Trace</button>
-              <button type="button" class="delib-subtab" data-delib-subtab="cost">成本</button>
+            <div class="delib-subtabs" role="tablist" aria-label="Deliberation views">
+              <button type="button" role="tab" aria-selected="true" aria-controls="delib-content" tabindex="0" class="delib-subtab active" data-delib-subtab="report">报告</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="delib-content" tabindex="-1" class="delib-subtab" data-delib-subtab="opinions">观点对比</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="delib-content" tabindex="-1" class="delib-subtab" data-delib-subtab="conflicts">冲突与少数派</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="delib-content" tabindex="-1" class="delib-subtab" data-delib-subtab="evidence">证据</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="delib-content" tabindex="-1" class="delib-subtab" data-delib-subtab="trace">Trace</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="delib-content" tabindex="-1" class="delib-subtab" data-delib-subtab="cost">成本</button>
             </div>
             <div id="delib-report-controls" class="delib-report-controls"></div>
-            <div id="delib-content" class="delib-content"></div>
+            <div id="delib-content" class="delib-content" role="tabpanel"></div>
           </div>
         </main>
       </div>

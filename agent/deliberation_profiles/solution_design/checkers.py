@@ -354,7 +354,9 @@ class _SolutionDesignCheckers:
         present_objs = [
             obj
             for obj in dependencies
-            if isinstance(obj.extension, Mapping) and obj.extension.get("name") == name
+            if isinstance(obj.extension, Mapping)
+            and obj.extension.get("name") == name
+            and obj.extension.get("present", True) is not False
         ]
         present = bool(present_objs)
         if predicate == "dependency_present":

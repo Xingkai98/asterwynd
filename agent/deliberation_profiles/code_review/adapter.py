@@ -655,38 +655,74 @@ class CodeSpanReader:
             return str(ref.extension["content"])
         if isinstance(ref.extension, Mapping) and isinstance(ref.extension.get("lines"), list):
             return "\n".join(str(item) for item in ref.extension["lines"])
-        path = None
-        if isinstance(ref.locator, str):
-            path = ref.locator
-        elif isinstance(ref.locator, Mapping):
-            path = ref.locator.get("path")
         candidate: ObjectRef | None = None
         for obj in snapshot.objects:
-            if obj.object_id == ref.object_id and obj.revision == ref.revision:
-                candidate = obj
-                break
-        if candidate is None and path is not None:
-            side = None
-            if isinstance(ref.span, Mapping):
-                side = ref.span.get("side")
-            for obj in snapshot.objects:
-                if obj.kind != "file" or obj.locator != path:
-                    continue
-                if ref.revision is not None and obj.revision != ref.revision:
-                    continue
-                if side and isinstance(obj.extension, Mapping) and obj.extension.get("side") != side:
-                    continue
-                candidate = obj
-                break
+            if obj.object_id != ref.object_id:
+                continue
+            if ref.revision is not None and obj.revision != ref.revision:
+                continue
+            if ref.kind is not None and obj.kind != ref.kind:
+                continue
+            candidate = obj
+            break
         if candidate is None:
+            for obj in snapshot.objects:
+                if obj.object_id == ref.object_id and (
+                    ref.revision is None or obj.revision == ref.revision
+                ):
+                    candidate = obj
+                    break
+        view_obj = candidate or ref
+        ext = view_obj.extension if isinstance(view_obj.extension, Mapping) else {}
+        if isinstance(ext.get("content"), str):
+            return str(ext["content"])
+        if isinstance(ext.get("lines"), list):
+            return "\n".join(str(item) for item in ext["lines"])
+        path = None
+        if isinstance(view_obj.locator, str):
+            path = view_obj.locator
+        elif isinstance(view_obj.locator, Mapping):
+            path = view_obj.locator.get("path")
+        if path is None:
+            for key in ("path", "file"):
+                if isinstance(ext.get(key), str):
+                    path = ext[key]
+                    break
+        span = view_obj.span if isinstance(view_obj.span, Mapping) else None
+        if span is None and isinstance(ref.span, Mapping):
+            span = ref.span
+        side = None
+        if isinstance(span, Mapping) and isinstance(span.get("side"), str):
+            side = span["side"]
+        if side is None and isinstance(ext.get("side"), str):
+            side = ext["side"]
+        if path is None:
             return ""
-        content = None
-        if isinstance(candidate.extension, Mapping):
-            content = candidate.extension.get("content")
+        file_obj: ObjectRef | None = None
+        for obj in snapshot.objects:
+            if obj.kind != "file":
+                continue
+            obj_ext = obj.extension if isinstance(obj.extension, Mapping) else {}
+            obj_path = obj_ext.get("path") if isinstance(obj_ext.get("path"), str) else (
+                obj.locator if isinstance(obj.locator, str) else None
+            )
+            if obj_path != path:
+                continue
+            if view_obj.revision is not None and obj.revision != view_obj.revision:
+                continue
+            obj_side = obj_ext.get("side")
+            if side is not None and isinstance(obj_side, str) and obj_side != side:
+                continue
+            file_obj = obj
+            break
+        if file_obj is None:
+            return ""
+        file_ext = file_obj.extension if isinstance(file_obj.extension, Mapping) else {}
+        content = file_ext.get("content")
         if not isinstance(content, str):
             return ""
-        if ref.span is not None:
-            return _span_content(content, ref.span)
+        if span is not None:
+            return _span_content(content, span)
         return content
 
 

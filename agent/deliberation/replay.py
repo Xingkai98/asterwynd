@@ -2207,6 +2207,16 @@ def replay(
     analyst_gap = _analyst_missing_gap(bundle, legal_empty_review)
     if analyst_gap is not None:
         missing.append(analyst_gap)
+    duplicate_conflicts = diagnostics.get("duplicate_source_id_conflicts") or []
+    if duplicate_conflicts:
+        missing.append(
+            {
+                "kind": "duplicate_source_id_conflict",
+                "required": True,
+                "reason": "duplicate source claim/option ids with differing content were isolated",
+                "detail": canonical_copy(duplicate_conflicts),
+            }
+        )
     coverage["analyst"] = {
         "planned": bundle.analyst.planned,
         "status": bundle.analyst.status,

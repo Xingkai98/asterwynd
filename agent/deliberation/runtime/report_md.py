@@ -34,7 +34,11 @@ def _bounded(value: Any, limit: int = 1200) -> str:
             text = json.dumps(value, ensure_ascii=False, sort_keys=True)
         except Exception:
             text = str(value)
-        text = _ANSI_RE.sub("", text).replace("\r", " ").replace("\n", " ")
+        text = _ANSI_RE.sub("", text).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        text = "".join(
+            ch if (ord(ch) >= 32 and ord(ch) != 127) else " "
+            for ch in text
+        )
         text = _MD_ESCAPE_RE.sub(r"\\\1", text)
         text = text.replace("`", "&#96;")
     if len(text) <= limit:
@@ -83,18 +87,20 @@ def render_report_markdown(
     profile_version = (
         profile.get("version", "?") if isinstance(profile, Mapping) else "?"
     )
-    lines.append(f"# Deliberation Report · {profile_id}@{profile_version}")
+    lines.append(
+        f"# Deliberation Report · {_bounded(profile_id, 120)}@{_bounded(profile_version, 80)}"
+    )
     lines.append("")
-    lines.append(f"- completeness: `{report.get('completeness')}`")
+    lines.append(f"- completeness: `{_bounded(report.get('completeness'), 80)}`")
     if workflow_status is not None:
-        lines.append(f"- workflow_status: `{workflow_status}`")
+        lines.append(f"- workflow_status: `{_bounded(workflow_status, 80)}`")
     if report.get("workflow_id"):
-        lines.append(f"- workflow_id: `{report.get('workflow_id')}`")
-    lines.append(f"- evidence_scope: `{report.get('evidence_scope', '')}`")
+        lines.append(f"- workflow_id: `{_bounded(report.get('workflow_id'), 160)}`")
+    lines.append(f"- evidence_scope: `{_bounded(report.get('evidence_scope', ''), 120)}`")
     lines.append(f"- {_coverage_line(report)}")
     lines.append(f"- {_accounting_line(accounting or report.get('accounting_status'))}")
     lines.append(f"- report_ref: `artifact://workflow/{report.get('workflow_id', '?')}/delib.report`")
-    lines.append(f"- manifest_ref: `{report.get('manifest_ref')}`")
+    lines.append(f"- manifest_ref: `{_bounded(report.get('manifest_ref'), 300)}`")
     missing = report.get("missing") or []
     if missing:
         lines.append("")
@@ -107,14 +113,16 @@ def render_report_markdown(
         lines.append("")
         lines.append("## Recommendation (profile policy; human decides)")
         if isinstance(recommendation, Mapping):
-            lines.append(f"- verdict: `{recommendation.get('verdict')}`")
-            lines.append(f"- text: {recommendation.get('text')}")
+            lines.append(f"- verdict: `{_bounded(recommendation.get('verdict'), 120)}`")
+            lines.append(f"- text: {_bounded(recommendation.get('text', ''), 1000)}")
             lines.append(
-                f"- candidate_options: {recommendation.get('candidate_options', [])}"
+                f"- candidate_options: {_bounded(recommendation.get('candidate_options', []), 500)}"
             )
             if recommendation.get("option_assessments"):
                 for option_id, cells in sorted(recommendation["option_assessments"].items()):
-                    lines.append(f"- option `{option_id}`: {_bounded(cells, 400)}")
+                    lines.append(
+                        f"- option `{_bounded(option_id, 120)}`: {_bounded(cells, 400)}"
+                    )
         else:
             lines.append(f"- {_bounded(recommendation, 800)}")
 
@@ -127,7 +135,7 @@ def render_report_markdown(
         if not isinstance(matter, Mapping):
             continue
         lines.append(
-            f"- `{matter.get('id')}` kind=`{matter.get('kind')}` "
+            f"- `{_bounded(matter.get('id'), 120)}` kind=`{_bounded(matter.get('kind'), 80)}` "
             f"statement={_bounded(matter.get('statement') or '', 400)} "
             f"ref={_bounded(matter.get('ref') or '', 200)}"
         )
@@ -145,9 +153,9 @@ def render_report_markdown(
             if not isinstance(group, Mapping):
                 continue
             lines.append(
-                f"- `{group.get('id')}` origin=`{group.get('origin')}` "
-                f"relation=`{group.get('relation')}` validation=`{group.get('validation')}` "
-                f"revocable={group.get('revocable')} "
+                f"- `{_bounded(group.get('id'), 120)}` origin=`{_bounded(group.get('origin'), 80)}` "
+                f"relation=`{_bounded(group.get('relation'), 80)}` validation=`{_bounded(group.get('validation'), 80)}` "
+                f"revocable={_bounded(group.get('revocable'), 20)} "
                 f"members={_bounded(group.get('members') or [], 500)} "
                 f"rationale={_bounded(group.get('rationale') or [], 400)}"
             )
@@ -167,56 +175,60 @@ def render_report_markdown(
         )
     for disposition in sorted(by_disposition):
         lines.append("")
-        lines.append(f"### {disposition}")
+        lines.append(f"### {_safe_text(disposition)}")
         for conclusion in sorted(
             by_disposition[disposition], key=lambda item: str(item.get("id") or "")
         ):
             lines.append(
-                f"#### {conclusion.get('id')} · {conclusion.get('kind')} · "
-                f"{conclusion.get('verification') or 'n/a'} / "
-                f"{conclusion.get('display_status') or 'n/a'}"
+                f"#### {_bounded(conclusion.get('id'), 120)} · {_bounded(conclusion.get('kind'), 80)} · "
+                f"{_bounded(conclusion.get('verification') or 'n/a', 80)} / "
+                f"{_bounded(conclusion.get('display_status') or 'n/a', 80)}"
             )
             lines.append(f"- proposition: {_bounded(conclusion.get('proposition', ''), 1000)}")
             if conclusion.get("impact"):
-                lines.append(f"- impact: `{conclusion.get('impact')}`")
+                lines.append(f"- impact: `{_bounded(conclusion.get('impact'), 240)}`")
             if conclusion.get("applies_when"):
-                lines.append(f"- applies_when: `{conclusion.get('applies_when')}`")
+                lines.append(
+                    f"- applies_when: `{_bounded(conclusion.get('applies_when'), 400)}`"
+                )
             lines.append(
-                f"- claims: {conclusion.get('claim_ids', [])} · "
-                f"assertions: {conclusion.get('assertion_ids', [])} · "
-                f"expected: {conclusion.get('expected')}"
+                f"- claims: {_bounded(conclusion.get('claim_ids', []), 400)} · "
+                f"assertions: {_bounded(conclusion.get('assertion_ids', []), 400)} · "
+                f"expected: {_bounded(conclusion.get('expected'), 160)}"
             )
             lines.append(
-                f"- evidence: {conclusion.get('evidence_ids', [])} · "
-                f"conflicts: {conclusion.get('conflict_ids', [])} · "
-                f"dissent: {conclusion.get('dissent_ids', [])}"
+                f"- evidence: {_bounded(conclusion.get('evidence_ids', []), 400)} · "
+                f"conflicts: {_bounded(conclusion.get('conflict_ids', []), 300)} · "
+                f"dissent: {_bounded(conclusion.get('dissent_ids', []), 300)}"
             )
             if conclusion.get("source_ids") or conclusion.get("raw_refs"):
                 lines.append(
-                    f"- trace: sources={conclusion.get('source_ids', [])} "
+                    f"- trace: sources={_bounded(conclusion.get('source_ids', []), 300)} "
                     f"raw_refs={_bounded(conclusion.get('raw_refs', []), 400)}"
                 )
             if conclusion.get("gap_reasons"):
-                lines.append(f"- gaps: {conclusion.get('gap_reasons')}")
+                lines.append(f"- gaps: {_bounded(conclusion.get('gap_reasons'), 600)}")
             if conclusion.get("verification_next"):
-                lines.append(f"- verification_next: {conclusion.get('verification_next')}")
+                lines.append(
+                    f"- verification_next: {_bounded(conclusion.get('verification_next'), 800)}"
+                )
             if conclusion.get("action"):
-                lines.append(f"- action: {conclusion.get('action')}")
+                lines.append(f"- action: {_bounded(conclusion.get('action'), 400)}")
             view = conclusion.get("assertion_view")
             if isinstance(view, Mapping):
                 lines.append(
-                    f"- assertion `{view.get('assertion_id')}` predicate="
-                    f"`{view.get('predicate')}` expected=`{view.get('expected')}` "
+                    f"- assertion `{_bounded(view.get('assertion_id'), 120)}` predicate="
+                    f"`{_bounded(view.get('predicate'), 80)}` expected=`{_bounded(view.get('expected'), 120)}` "
                     f"scope={_bounded(view.get('scope'), 200)} "
                     f"params={_bounded(view.get('params'), 300)} "
-                    f"validation=`{view.get('validation')}`"
+                    f"validation=`{_bounded(view.get('validation'), 80)}`"
                 )
                 for evidence in view.get("evidence") or []:
                     lines.append(
-                        f"  - evidence `{evidence.get('evidence_id')}` tier="
-                        f"`{evidence.get('source_tier')}` relation=`{evidence.get('relation')}` "
-                        f"effective=`{evidence.get('effective_relation')}` "
-                        f"mapping=`{evidence.get('mapping_result')}`"
+                        f"  - evidence `{_bounded(evidence.get('evidence_id'), 120)}` tier="
+                        f"`{_bounded(evidence.get('source_tier'), 80)}` relation=`{_bounded(evidence.get('relation'), 80)}` "
+                        f"effective=`{_bounded(evidence.get('effective_relation'), 80)}` "
+                        f"mapping=`{_bounded(evidence.get('mapping_result'), 100)}`"
                     )
             lines.append("")
 
@@ -226,7 +238,7 @@ def render_report_markdown(
         for option in options:
             if isinstance(option, Mapping):
                 lines.append(
-                    f"- `{option.get('id')}` {_bounded(option.get('title', ''), 200)}"
+                    f"- `{_bounded(option.get('id'), 120)}` {_bounded(option.get('title', ''), 200)}"
                 )
         lines.append("")
 
@@ -236,9 +248,9 @@ def render_report_markdown(
         for conflict in conflicts:
             if isinstance(conflict, Mapping):
                 lines.append(
-                    f"- `{conflict.get('id')}` kind=`{conflict.get('kind')}` "
-                    f"origin=`{conflict.get('origin')}` validation=`{conflict.get('validation')}` "
-                    f"status=`{conflict.get('status')}` sides={_bounded(conflict.get('sides', []), 500)}"
+                    f"- `{_bounded(conflict.get('id'), 120)}` kind=`{_bounded(conflict.get('kind'), 80)}` "
+                    f"origin=`{_bounded(conflict.get('origin'), 80)}` validation=`{_bounded(conflict.get('validation'), 80)}` "
+                    f"status=`{_bounded(conflict.get('status'), 80)}` sides={_bounded(conflict.get('sides', []), 500)}"
                 )
         lines.append("")
 
@@ -248,8 +260,8 @@ def render_report_markdown(
         for item in dissent:
             if isinstance(item, Mapping):
                 lines.append(
-                    f"- `{item.get('id')}` claims={item.get('claim_ids', [])} "
-                    f"sources={item.get('source_ids', [])} reason={item.get('reason')}"
+                    f"- `{_bounded(item.get('id'), 120)}` claims={_bounded(item.get('claim_ids', []), 300)} "
+                    f"sources={_bounded(item.get('source_ids', []), 300)} reason={_bounded(item.get('reason', ''), 400)}"
                 )
         lines.append("")
 
@@ -259,9 +271,9 @@ def render_report_markdown(
         for item in pending:
             if isinstance(item, Mapping):
                 lines.append(
-                    f"- `{item.get('id')}` target={_bounded(item.get('target'), 200)} "
-                    f"reason=`{item.get('reason_code')}` gaps={item.get('gap_reasons', [])} "
-                    f"next={item.get('verification_next', [])}"
+                    f"- `{_bounded(item.get('id'), 120)}` target={_bounded(item.get('target'), 200)} "
+                    f"reason=`{_bounded(item.get('reason_code'), 120)}` gaps={_bounded(item.get('gap_reasons', []), 400)} "
+                    f"next={_bounded(item.get('verification_next', []), 500)}"
                 )
         lines.append("")
 
@@ -271,17 +283,18 @@ def render_report_markdown(
         for item in questions:
             if isinstance(item, Mapping):
                 lines.append(
-                    f"- `{item.get('id')}` [{item.get('status')}] {_bounded(item.get('text', ''), 500)}"
+                    f"- `{_bounded(item.get('id'), 120)}` [{_bounded(item.get('status'), 80)}] {_bounded(item.get('text', ''), 500)}"
                 )
         lines.append("")
 
     if report.get("unmentioned_by_analyst"):
         lines.append(
-            "## Unmentioned by Analyst\n- " + ", ".join(report["unmentioned_by_analyst"])
+            "## Unmentioned by Analyst\n- "
+            + _bounded(report["unmentioned_by_analyst"], 1200)
         )
         lines.append("")
     if report.get("unassigned"):
-        lines.append("## Unassigned Items\n- " + ", ".join(report["unassigned"]))
+        lines.append("## Unassigned Items\n- " + _bounded(report["unassigned"], 1200))
         lines.append("")
     lines.append("")
     lines.append(

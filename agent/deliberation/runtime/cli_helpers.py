@@ -173,6 +173,10 @@ def _check_out_path(path: Path) -> Path:
 
 
 def write_replay_output(report: Mapping[str, Any], out_path: str | Path | None, *, format: str = "json") -> str | None:
+    if format not in ("json", "markdown"):
+        raise DeliberationError(
+            "invalid_view_option", f"unsupported output format: {format!r}", exit_code=2
+        )
     if out_path is None:
         return None
     target = _check_out_path(Path(out_path))

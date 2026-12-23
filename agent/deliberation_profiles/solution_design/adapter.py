@@ -82,7 +82,7 @@ class SolutionDesignInputAdapter:
             raise InputAdapterError("invalid_bundle", "requirements bundle must be an object")
         allowed = {
             "schema_version", "id", "subject", "title", "issue", "description",
-            "requirements", "constraints", "acceptance", "criteria",
+            "revision", "requirements", "constraints", "acceptance", "criteria",
             "interfaces", "dependencies", "assumptions", "omitted",
             "questions", "evidence_scope", "context", "created_at", "redactions",
         }
@@ -238,7 +238,12 @@ class SolutionDesignInputAdapter:
                     "invalid_bundle", "dependency needs name", path=f"dependencies[{index}]"
                 )
             revision = str(raw.get("version") or raw.get("revision") or "r1")
-            record = {"name": name, "version": raw.get("version"), "revision": revision}
+            record = {
+                "name": name,
+                "version": raw.get("version"),
+                "revision": revision,
+                "present": bool(raw.get("present", True)),
+            }
             objects.append(
                 ObjectRef(
                     object_id=f"dependency:{name}",
@@ -305,26 +310,55 @@ class SolutionDesignInputAdapter:
 class RequirementReader:
     reader_id = "requirement_reader_v1"
 
-    def render_text(self, snapshot, ref: ObjectRef) -> str:
-        if isinstance(ref.extension, Mapping):
-            for key in ("text", "content", "description", "title"):
-                value = ref.extension.get(key)
+    @staticmethod
+    def _render_extension(extension: Mapping[str, Any]) -> str:
+        for key in ("text", "content", "description", "title"):
+            value = extension.get(key)
+            if isinstance(value, str):
+                return value
+        # Interfaces/dependencies carry structured metadata rather than text;
+        # render deterministically so restricted read tools are not empty.
+        if "signature" in extension or "input" in extension or "output" in extension or "errors" in extension:
+            lines = []
+            for key in ("name", "signature", "input", "output", "errors", "revision"):
+                if key not in extension:
+                    continue
+                value = extension.get(key)
+                if value is None:
+                    continue
                 if isinstance(value, str):
-                    return value
+                    lines.append(f"{key}: {value}")
+                else:
+                    import json
+
+                    lines.append(f"{key}: " + json.dumps(value, ensure_ascii=False, sort_keys=True))
+            return "\n".join(lines)
+        if "name" in extension or "version" in extension or "present" in extension:
+            lines = []
+            for key in ("name", "version", "revision", "present"):
+                if key in extension and extension.get(key) is not None:
+                    lines.append(f"{key}: {extension.get(key)}")
+            return "\n".join(lines)
+        return ""
+
+    def render_text(self, snapshot, ref: ObjectRef) -> str:
         for obj in snapshot.objects:
-            if obj.object_id == ref.object_id and obj.revision == ref.revision:
-                if isinstance(obj.extension, Mapping):
-                    for key in ("text", "content", "description", "title"):
-                        value = obj.extension.get(key)
-                        if isinstance(value, str):
-                            return value
-                criterion_id = obj.locator
-                for criterion in snapshot.criteria:
-                    if criterion.id == criterion_id:
-                        return criterion.text
-        if snapshot.extension and isinstance(snapshot.extension, Mapping):
-            if ref.object_id and any(key in ref.object_id for key in ("requirement", "criterion")):
-                pass
+            if obj.object_id != ref.object_id:
+                continue
+            if ref.revision is not None and obj.revision != ref.revision:
+                continue
+            if isinstance(obj.extension, Mapping):
+                rendered = self._render_extension(obj.extension)
+                if rendered:
+                    return rendered
+            criterion_id = obj.locator
+            for criterion in snapshot.criteria:
+                if criterion.id == criterion_id:
+                    return criterion.text
+        if isinstance(ref.extension, Mapping):
+            rendered = self._render_extension(ref.extension)
+            if rendered:
+                return rendered
         return ""
 
 

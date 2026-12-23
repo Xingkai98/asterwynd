@@ -424,12 +424,12 @@ async def test_agent_tools_main_session_lifecycle_and_bounded_outputs(tmp_path, 
     assert rh.completeness == "complete"
 
     get_text = await tools["GetDeliberation"].execute(deliberation_id=wid, detail="summary")
-    get = json.loads(get_text)
+    get = _parse_untrusted(get_text)
     assert get["ok"] is True
     assert get["deliberation"]["completeness"] == "complete"
     assert get["deliberation"]["denominators"]["valid_originals"] == 2
     assert "RAW_ONLY_LIMITATION_MARKER" not in get_text
-    attr = json.loads(
+    attr = _parse_untrusted(
         await tools["GetDeliberation"].execute(deliberation_id=wid, detail="attribution")
     )
     assert attr["deliberation"]["accounting_status"]["aggregation_llm_calls"] == 0

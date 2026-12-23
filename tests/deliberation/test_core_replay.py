@@ -105,7 +105,8 @@ def test_pure_replay_is_deterministic_and_has_no_io(monkeypatch, tmp_path, build
 
     monkeypatch.setattr(builtins, "open", _boom)
     monkeypatch.setattr(socket, "socket", _boom)
-    monkeypatch.setattr(_time, "time", lambda: 9999999999.0)
+    monkeypatch.setattr(_time, "time", _boom)
+    monkeypatch.setattr(_time, "monotonic", _boom)
     second = replay(parsed, profile_spec=builders.profile("code_review").spec)
     report2 = render(second, parsed.policy)
     assert canonical_json(first.to_dict()) == canonical_json(second.to_dict())

@@ -87,7 +87,7 @@ class TextBundleInputAdapter:
         if not isinstance(bundle, Mapping):
             raise InputAdapterError("invalid_bundle", "text bundle must be an object")
         allowed = {
-            "schema_version", "id", "subject", "title", "text", "paragraphs",
+            "schema_version", "id", "subject", "title", "revision", "text", "paragraphs",
             "items", "requirements", "criteria", "constraints", "assumptions",
             "omitted", "questions", "evidence_scope", "created_at", "redactions",
         }

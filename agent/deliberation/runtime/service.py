@@ -1056,6 +1056,20 @@ class DeliberationService:
                 else None
             )
             if isinstance(persistence_error, Mapping):
+                try:
+                    store.workflow_store(wf).append_event(
+                        {
+                            "type": "report_failed",
+                            "schema_version": "deliberation.event.v1",
+                            "workflow_id": wf,
+                            "stage": "execute",
+                            "status": "persistence_error",
+                            "at": utc_now_iso(),
+                            "reason": str(persistence_error.get("message") or "persistence_error"),
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 raise DeliberationError(
                     "persistence_error",
                     str(persistence_error.get("message") or "required artifact persistence failed"),

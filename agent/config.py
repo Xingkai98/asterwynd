@@ -631,6 +631,7 @@ class DeliberationToolsConfig:
     """Agent-tool entry switch for deliberation (default off)."""
     enabled: bool = False
     require_owner_enable: bool = True
+    owner_enable_env: str = "ASTERWYND_DELIBERATION_OWNER_ENABLED"
 
 
 @dataclass(frozen=True)
@@ -2370,9 +2371,16 @@ def _parse_deliberation_config(raw: Any, path: Path) -> DeliberationConfig:
     base = path.parent
 
     tools_raw = _require_section(mapping, "tools", path, "deliberation.tools")
-    tools_unknown = sorted(set(tools_raw) - {"enabled", "require_owner_enable"})
+    tools_unknown = sorted(
+        set(tools_raw) - {"enabled", "require_owner_enable", "owner_enable_env"}
+    )
     if tools_unknown:
         raise ConfigError(f"{path}: unknown deliberation.tools field(s): {', '.join(tools_unknown)}")
+    owner_enable_env = tools_raw.get("owner_enable_env", "ASTERWYND_DELIBERATION_OWNER_ENABLED")
+    if not isinstance(owner_enable_env, str) or not owner_enable_env.strip():
+        raise ConfigError(
+            f"{path}: deliberation.tools.owner_enable_env must be a non-empty string"
+        )
     tools = DeliberationToolsConfig(
         enabled=_parse_bool(tools_raw.get("enabled", False), path, "deliberation.tools.enabled"),
         require_owner_enable=_parse_bool(
@@ -2380,6 +2388,7 @@ def _parse_deliberation_config(raw: Any, path: Path) -> DeliberationConfig:
             path,
             "deliberation.tools.require_owner_enable",
         ),
+        owner_enable_env=owner_enable_env.strip(),
     )
 
     web_raw = _require_section(mapping, "web", path, "deliberation.web")

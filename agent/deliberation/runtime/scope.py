@@ -160,7 +160,14 @@ def validate_web_exposure(scope: DeliberationScope) -> None:
         if not scope.web_enabled:
             raise DeliberationError("web_disabled", "deliberation web entry is disabled")
         # Non-loopback exposure always requires an auth token; the config flag
-        # cannot disable authentication on a public bind address.
+        # cannot disable authentication on a public bind address. Reject an
+        # explicit false instead of silently ignoring it.
+        if not scope.web_auth_required_on_non_loopback:
+            raise DeliberationError(
+                "invalid_config",
+                "non-loopback deliberation web exposure always requires authentication; "
+                "auth_required_on_non_loopback cannot be false",
+            )
         import os
 
         token = os.environ.get(scope.web_auth_token_env, "")

@@ -134,7 +134,7 @@ async def test_solution_design_runtime_e2e_with_trusted_interface_checker(tmp_pa
     assert report["evidence_scope"] in ("requirements_only", "requirements_plus_snapshot_checks")
     # Handler ran the trusted interface_lookup checker automatically; no hidden
     # aggregation LLM calls and no prototype_run capability claims.
-    assert set(report["profile"]["id"].split()) == {"solution_design"}
+    assert report["profile"]["id"] == "solution_design"
     decisions = service.store.read_artifact_json("wf_design", "delib.decisions")
     assert decisions["observations"]
     assert all(o["check_id"] in ("interface_lookup", "dependency_snapshot", "criteria_read", "exact_excerpt") for o in decisions["observations"])

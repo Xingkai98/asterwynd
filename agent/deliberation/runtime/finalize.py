@@ -692,11 +692,32 @@ def _build_bundle(
         after_data = {
             **after_data,
             "observation_ids": sorted(set(existing_after_ids) | set(new_ids)),
+        }
+    if analyst_new_observations or analyst_new_rejected or after_data.get("skipped_due_budget"):
+        rejected_reasons = sorted(
+            {
+                str(item.get("reason") or "unknown")
+                for item in analyst_new_rejected
+                if isinstance(item, Mapping)
+            }
+        )
+        after_data = {
+            **after_data,
             "analyst_new_references": {
                 "processed": len(analyst_new_observations),
                 "rejected": len(analyst_new_rejected),
+                "truncated": bool(analyst_new_rejected),
+                "rejected_reasons": rejected_reasons,
             },
         }
+        if analyst_new_rejected or after_data.get("skipped_due_budget"):
+            analyst_coverage["truncated"] = True
+            analyst_coverage["complete"] = False
+            analyst_coverage["new_references_rejected"] = len(analyst_new_rejected)
+            if rejected_reasons:
+                analyst_coverage["new_references_rejected_reasons"] = rejected_reasons
+            if after_data.get("skipped_due_budget"):
+                analyst_coverage["new_references_skipped_budget"] = True
     diagnostics["new_references"] = after_data
     if analyst_new_rejected:
         rejected_requests = list(rejected_requests) + analyst_new_rejected
@@ -874,13 +895,12 @@ def compute_accounting(
     }
 
 
-def _commit_sha(workspace: Path | None) -> str | None:
+def _commit_sha(workspace: Path | None = None) -> str | None:
+    """Return the Asterwynd product commit SHA (not the reviewed workspace HEAD)."""
     if os.environ.get("ASTERWYND_COMMIT_SHA"):
         return os.environ["ASTERWYND_COMMIT_SHA"]
-    candidates: list[Path] = []
-    if workspace is not None:
-        candidates.append(workspace)
-    candidates.append(Path(__file__).resolve().parents[3])
+    del workspace  # snapshot captures target base/head separately
+    candidates: list[Path] = [Path(__file__).resolve().parents[3]]
     for candidate in candidates:
         try:
             proc = subprocess.run(
@@ -1536,6 +1556,31 @@ def finalize(
     }
     try:
         store.write_required_json(workflow_id, "delib.manifest", manifest)
+        try:
+            store.workflow_store(workflow_id).append_event(
+                {
+                    "type": "report_ready",
+                    "schema_version": "deliberation.event.v1",
+                    "workflow_id": workflow_id,
+                    "stage": "publish",
+                    "status": report.completeness,
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "detail_ref": manifest_ref,
+                }
+            )
+        except Exception as event_exc:  # noqa: BLE001
+            # Event append failure after manifest write must not silently show a
+            # published run; remove the just-written manifest and surface it.
+            try:
+                wf_store = store.workflow_store(workflow_id, create=False)
+                manifest_path = wf_store.path_for(wf_store.ref("delib.manifest"))
+                if manifest_path.exists() and not manifest_path.is_symlink():
+                    manifest_path.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+            raise PersistenceError(
+                f"report_ready event append failed: {event_exc}"
+            ) from event_exc
     except PersistenceError:
         try:
             store.workflow_store(workflow_id).append_event(
@@ -1551,20 +1596,6 @@ def finalize(
         except Exception:  # noqa: BLE001
             pass
         raise
-    try:
-        store.workflow_store(workflow_id).append_event(
-            {
-                "type": "report_ready",
-                "schema_version": "deliberation.event.v1",
-                "workflow_id": workflow_id,
-                "stage": "publish",
-                "status": report.completeness,
-                "at": datetime.now(timezone.utc).isoformat(),
-                "detail_ref": manifest_ref,
-            }
-        )
-    except Exception:  # noqa: BLE001
-        pass
     handle = ReportHandle(
         workflow_id=workflow_id,
         workflow_status=str(wf_status),

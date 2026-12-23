@@ -7,6 +7,7 @@ re-checks deployment enablement, owner enablement and execution context.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Mapping
 
 from agent.deliberation.canonical import strict_json_loads
@@ -74,6 +75,17 @@ def _error_payload(
     if detail is not None:
         data["detail"] = detail
     return _bounded_json(data)
+
+
+def _owner_enabled_from_environment(config: Any) -> bool:
+    """Read the session/owner enable switch from the configured environment variable."""
+    delib_tools = getattr(getattr(config, "deliberation", None), "tools", None)
+    env_name = str(
+        getattr(delib_tools, "owner_enable_env", "ASTERWYND_DELIBERATION_OWNER_ENABLED")
+        or "ASTERWYND_DELIBERATION_OWNER_ENABLED"
+    )
+    value = os.environ.get(env_name, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _authorization_error(
@@ -322,11 +334,11 @@ class GetDeliberationTool(_DeliberationToolBase):
                 }
             else:
                 payload = detail
-            return _bounded_json(
+            return _wrap_untrusted(
                 {
                     "ok": True,
                     "deliberation": payload,
-                    "boundary": "host_status_metadata_no_raw_outputs",
+                    "boundary": "untrusted_deliberation_content",
                 }
             )
         except DeliberationError as exc:
@@ -491,12 +503,14 @@ def attach_deliberation_tools_if_enabled(
     manager: Any,
     workspace_root: Any,
     service: DeliberationService | None = None,
-    owner_enabled: bool = True,
+    owner_enabled: bool | None = None,
 ) -> DeliberationService | None:
     """Trusted depth-0 assembly hook; no-op unless deployment enables the tools."""
     delib_tools = getattr(getattr(config, "deliberation", None), "tools", None)
     if delib_tools is None or not bool(getattr(delib_tools, "enabled", False)):
         return None
+    if owner_enabled is None:
+        owner_enabled = _owner_enabled_from_environment(config)
     if service is None:
         service = DeliberationService.from_config(
             config,

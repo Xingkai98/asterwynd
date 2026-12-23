@@ -750,6 +750,12 @@ def test_core_purity_no_domain_literals_or_runtime_imports():
         "agent.tools",
         "web",
     )
+    import ast
+
+    allowed_stdlib = {
+        "__future__", "dataclasses", "typing", "hashlib", "json", "math", "re",
+        "unicodedata", "collections", "functools", "itertools", "enum",
+    }
     files = sorted(p for p in core_dir.glob("*.py"))
     assert files
     for path in files:
@@ -759,15 +765,36 @@ def test_core_purity_no_domain_literals_or_runtime_imports():
         if path.name in ("service.py", "views.py"):
             continue
         assert path.name in allowed_core, f"unexpected core module {path.name}"
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith(("from agent.", "import agent.")):
-                for root in forbidden_import_roots:
-                    assert root not in stripped, f"core imports runtime/profile: {path.name}: {line}"
-                assert "agent.deliberation" in stripped, f"core imports external module: {path.name}: {line}"
-            if stripped.startswith("from .") or stripped.startswith("import ."):
-                assert False, f"unexpected relative import in {path.name}"
-
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "agent.deliberation" or alias.name.startswith(
+                        "agent.deliberation."
+                    ):
+                        for forbidden in forbidden_import_roots:
+                            assert forbidden not in alias.name, (
+                                f"core imports runtime/profile: {path.name}: {alias.name}"
+                            )
+                    else:
+                        root = alias.name.split(".", 1)[0]
+                        assert root in allowed_stdlib, (
+                            f"core imports external module: {path.name}: {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    assert False, f"unexpected relative import in {path.name}"
+                module = node.module or ""
+                if module == "agent.deliberation" or module.startswith("agent.deliberation."):
+                    for forbidden in forbidden_import_roots:
+                        assert forbidden not in module, (
+                            f"core imports runtime/profile: {path.name}: {module}"
+                        )
+                else:
+                    root = module.split(".", 1)[0]
+                    assert root in allowed_stdlib, (
+                        f"core imports external module: {path.name}: {module}"
+                    )
 
 def test_profile_loader_rejects_unknown_fields_and_duplicate_keys(tmp_path):
     from agent.deliberation.policy import ProfileRegistry

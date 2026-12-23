@@ -243,27 +243,77 @@ def _file_objects(snapshot: Snapshot, *, file: str | None, side: str | None) -> 
     return objects
 
 
+def _canonical_object_ref(snapshot: Snapshot, ref: ObjectRef) -> ObjectRef | None:
+    """Resolve a (possibly partial) assertion-key ref to its snapshot object."""
+    candidates = [
+        obj
+        for obj in snapshot.objects
+        if obj.object_id == ref.object_id
+    ]
+    if not candidates:
+        return None
+    exact = [
+        obj
+        for obj in candidates
+        if (ref.revision is None or obj.revision == ref.revision)
+        and (ref.kind is None or obj.kind == ref.kind)
+    ]
+    if exact:
+        return exact[0]
+    by_revision = [
+        obj
+        for obj in candidates
+        if ref.revision is None or obj.revision == ref.revision
+    ]
+    if len(by_revision) == 1:
+        return by_revision[0]
+    return None
+
+
 def _object_path_and_span(snapshot: Snapshot, ref: ObjectRef) -> tuple[str | None, dict[str, Any] | None, str | None]:
-    path: str | None = None
-    if isinstance(ref.locator, str):
-        path = ref.locator
-    elif isinstance(ref.locator, Mapping) and isinstance(ref.locator.get("path"), str):
-        path = ref.locator["path"]
-    ext = ref.extension if isinstance(ref.extension, Mapping) else {}
-    if path is None and isinstance(ext.get("path"), str):
-        path = ext["path"]
-    if path is None:
-        for obj in snapshot.objects:
-            if obj.object_id == ref.object_id and obj.kind != "file":
-                if isinstance(obj.locator, str):
-                    path = obj.locator
-                break
-    span = ref.span if isinstance(ref.span, Mapping) else None
+    """Extract canonical path/span/side from snapshot metadata, ignoring partial refs.
+
+    Partial refs (only object_id/kind/revision) are admitted by assertion
+    admission; checkers must therefore read locator/span/side from the
+    resolved snapshot object rather than trusting missing/malicious payload
+    fields or falling back to caller-supplied params.
+    """
+    canonical = _canonical_object_ref(snapshot, ref)
+    source = canonical if canonical is not None else ref
+
+    def _path_from(obj: ObjectRef) -> str | None:
+        if isinstance(obj.locator, str) and obj.locator:
+            return obj.locator
+        if isinstance(obj.locator, Mapping) and isinstance(obj.locator.get("path"), str):
+            return obj.locator["path"]
+        ext = obj.extension if isinstance(obj.extension, Mapping) else {}
+        for key in ("path", "file"):
+            value = ext.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    path = _path_from(source)
+    if path is None and source is not ref:
+        path = _path_from(ref)
+    if path is None and ref.object_id.startswith("file:"):
+        parts = ref.object_id.split(":")
+        if len(parts) >= 2 and parts[1]:
+            path = parts[1]
+    span = source.span if isinstance(source.span, Mapping) else None
+    if span is None and isinstance(ref.span, Mapping):
+        span = ref.span
     side = None
-    if span and isinstance(span.get("side"), str):
+    if isinstance(span, Mapping) and isinstance(span.get("side"), str):
         side = span["side"]
-    elif isinstance(ext.get("side"), str):
-        side = ext["side"]
+    if side is None:
+        ext = source.extension if isinstance(source.extension, Mapping) else {}
+        if isinstance(ext.get("side"), str):
+            side = ext["side"]
+    if side is None and source is not ref:
+        ext = ref.extension if isinstance(ref.extension, Mapping) else {}
+        if isinstance(ext.get("side"), str):
+            side = ext["side"]
     return path, span, side
 
 
@@ -279,18 +329,8 @@ def _target_file_binding(
     span = None
     if key.object_refs:
         ref = key.object_refs[0]
-        obj = None
-        for candidate in snapshot.objects:
-            if candidate.object_id == ref.object_id and (
-                ref.revision is None or candidate.revision == ref.revision
-            ):
-                obj = candidate
-                break
+        obj = _canonical_object_ref(snapshot, ref)
         path, span, side = _object_path_and_span(snapshot, obj or ref)
-        if side is None and obj is not None:
-            ext = obj.extension if isinstance(obj.extension, Mapping) else {}
-            if isinstance(ext.get("side"), str):
-                side = ext["side"]
     if side is None:
         ext = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
         base_sha = ext.get("base_sha")
@@ -303,10 +343,12 @@ def _target_file_binding(
                 side = "old"
     param_file = params.get("file") if isinstance(params.get("file"), str) else None
     param_side = params.get("side") if isinstance(params.get("side"), str) else None
-    if param_file and path and param_file != path:
-        return None, None, "assertion_binding_mismatch"
-    if param_side and side and param_side != side:
-        return None, None, "assertion_binding_mismatch"
+    if key.object_refs:
+        if param_file and (path is None or param_file != path):
+            return None, None, "assertion_binding_mismatch"
+        if param_side and (side is None or param_side != side):
+            return None, None, "assertion_binding_mismatch"
+        return path, side, None
     return (path or param_file), (side or param_side), None
 
 
@@ -577,21 +619,21 @@ class _CodeReviewCheckers:
         if ref is None:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_object_ref"}, reason="missing_object_ref")
-        path, span, side = _object_path_and_span(snapshot, ref)
-        if side is None and ref.revision == base_sha:
+        canonical = _canonical_object_ref(snapshot, ref)
+        target_ref = canonical or ref
+        path, span, side = _object_path_and_span(snapshot, target_ref)
+        if side is None and target_ref.revision == base_sha:
             side = "old"
-        if side is None and ref.revision == head_sha:
+        if side is None and target_ref.revision == head_sha:
             side = "new"
         param_path = params.get("path") if isinstance(params.get("path"), str) else None
         param_side = params.get("side") if isinstance(params.get("side"), str) else None
-        if param_path and path and param_path != path:
+        if param_path is not None and (path is None or param_path != path):
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "assertion_binding_mismatch"}, reason="assertion_binding_mismatch")
-        if param_side and side and param_side != side:
+        if param_side is not None and (side is None or param_side != side):
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "assertion_binding_mismatch"}, reason="assertion_binding_mismatch")
-        path = path or param_path
-        side = side or param_side
         if path is None:
             return _obs(query, snapshot, status="missing", relation="context", strength="none",
                         result={"introduced": "unknown", "reason": "path_unknown"},
@@ -673,12 +715,32 @@ class _CodeReviewCheckers:
                         source_tier="verified_material", issuer="test_report_import",
                         result={"contract_case_failed": False, "reason": "no_test_report"},
                         reason="no_test_report")
-        target_path, target_span, _side = _object_path_and_span(
-            snapshot,
-            query.assertion_key.object_refs[0]
-            if query.assertion_key.object_refs
-            else ObjectRef(object_id="_none", kind="unknown"),
-        )
+        if not query.assertion_key.object_refs:
+            return _obs(
+                query, snapshot, status="denied", relation="context", strength="none",
+                source_tier="verified_material", issuer="test_report_import",
+                result={"contract_case_failed": False, "reason": "target_location_unbound"},
+                reason="test report import requires a file/span assertion target",
+            )
+        target_ref = query.assertion_key.object_refs[0]
+        target_path, target_span, _side = _object_path_and_span(snapshot, target_ref)
+        param_path = params.get("path") if isinstance(params.get("path"), str) else None
+        param_file = params.get("file") if isinstance(params.get("file"), str) else None
+        for supplied in (param_path, param_file):
+            if supplied is not None and (target_path is None or supplied != target_path):
+                return _obs(
+                    query, snapshot, status="denied", relation="context", strength="none",
+                    source_tier="verified_material", issuer="test_report_import",
+                    result={"contract_case_failed": False, "reason": "assertion_binding_mismatch"},
+                    reason="test report target path must match the assertion key object",
+                )
+        if target_path is None:
+            return _obs(
+                query, snapshot, status="denied", relation="context", strength="none",
+                source_tier="verified_material", issuer="test_report_import",
+                result={"contract_case_failed": False, "reason": "target_location_unbound"},
+                reason="test report import requires a file/span assertion target",
+            )
         stale_reports: list[dict[str, Any]] = []
         unbound_reports: list[dict[str, Any]] = []
         matched_failed: list[dict[str, Any]] = []

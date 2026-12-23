@@ -4,6 +4,8 @@ deliberation:
   tools:
     enabled: false          # Agent tools are main-session-only and off by default
     require_owner_enable: true
+    # Session/owner explicit enable switch (required when require_owner_enable=true)
+    owner_enable_env: ASTERWYND_DELIBERATION_OWNER_ENABLED
   web:
     enabled: false          # Web tab/API/WS off by default
     host: 127.0.0.1         # loopback by default; non-loopback requires auth token + rate limit

@@ -1504,6 +1504,8 @@ def deliberate_run(
         service = _build_deliberation_service(
             app_config=app_config, workspace=workspace, state_root=state_root
         )
+        # --config is a trusted local operator path; request-embedded
+        # input.bundle remains confined to deployment input_roots.
         request = load_request_file(config)
         if dry_run:
             info = service.dry_run(request)
@@ -1572,6 +1574,14 @@ def deliberate_show(
     from agent.deliberation.runtime.views import sanitize_external
 
     try:
+        if format not in ("json", "markdown"):
+            raise DeliberationError(
+                "invalid_view_option", "--format must be json|markdown", exit_code=2
+            )
+        if format == "markdown" and view != "report":
+            raise DeliberationError(
+                "invalid_view_option", "--format markdown is only supported for --view report", exit_code=2
+            )
         service = _build_deliberation_service(
             app_config=app_config, workspace=workspace, state_root=state_root
         )
@@ -1690,6 +1700,10 @@ def deliberate_replay(
     from agent.deliberation.runtime.errors import DeliberationError
 
     try:
+        if format not in ("json", "markdown"):
+            raise DeliberationError(
+                "invalid_view_option", "--format must be json|markdown", exit_code=2
+            )
         parsed = load_replay_bundle(bundle)
         report = replay_to_report(parsed, profile_dir=profile_dir)
         written = write_replay_output(report, out, format=format)

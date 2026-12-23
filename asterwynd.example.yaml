@@ -197,7 +197,7 @@ triggers:
 # 多 Agent 审议（issue #357 P1；默认关闭，详见 docs/deliberation.md）。
 # 部署侧固定路径根、入口开关、模型允许清单与独立上限；请求配置只能取更小值。
 # deliberation:
-#   tools: {enabled: false, require_owner_enable: true}
+#   tools: {enabled: false, require_owner_enable: true, owner_enable_env: ASTERWYND_DELIBERATION_OWNER_ENABLED}
 #   web:
 #     enabled: false
 #     host: 127.0.0.1

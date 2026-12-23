@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from collections import deque
@@ -114,6 +115,7 @@ class WebDeliberationManager:
         self._services: dict[str, DeliberationService] = {}
         self._rate: dict[str, deque[float]] = {}
         self._host = self.settings.host
+        self._start_lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -255,6 +257,29 @@ class WebDeliberationManager:
                 exit_code=429,
             )
 
+    def check_deployment_concurrency(self) -> None:
+        limits = getattr(getattr(self.config, "deliberation", None), "limits", None)
+        limit = int(getattr(limits, "max_concurrent_deliberations", 0) or 0)
+        if limit <= 0:
+            return
+        active = sum(service.active_count() for service in self._services.values())
+        if active >= limit:
+            raise DeliberationError(
+                "max_concurrent_deliberations_exceeded",
+                f"active deliberations {active} reached deployment limit {limit}",
+                detail={"active": active, "limit": limit},
+                exit_code=429,
+            )
+
+    def start_for_workspace(
+        self, service: DeliberationService, workspace: Any, request: Any
+    ) -> Any:
+        """Atomically check per-workspace and deployment-wide concurrency, then start."""
+        with self._start_lock:
+            self.check_deployment_concurrency()
+            self.check_concurrency(str(workspace), service)
+            return service.start(request, manager=getattr(service, "manager", None))
+
 
 def _extract_request(body: Any, service: DeliberationService):
     if not isinstance(body, Mapping):
@@ -333,8 +358,7 @@ def register_deliberation_routes(
             if dry_run:
                 info = service.dry_run(req_cfg)
                 return JSONResponse({"dry_run": True, "workspace": str(ws), **info})
-            manager.check_concurrency(str(ws), service)
-            handle = service.start(req_cfg, manager=getattr(service, "manager", None))
+            handle = manager.start_for_workspace(service, ws, req_cfg)
             return JSONResponse({"workspace": str(ws), **handle.to_dict()})
         except DeliberationError as exc:
             return _error_response(exc)
@@ -508,7 +532,12 @@ def register_deliberation_routes(
             manager.assert_workspace(service, deliberation_id, ws_path)
             detail = service.detail(deliberation_id)
             graph = service.safe_workflow_graph(deliberation_id)
-            events = read_safe_events(service.store, deliberation_id, limit=200)
+            events = read_safe_events(
+                service.store,
+                deliberation_id,
+                limit=200,
+                include_workflow_node_events=True,
+            )
             last_seq = max(
                 [e.get("seq") for e in events if isinstance(e.get("seq"), int)], default=0
             )
@@ -522,12 +551,13 @@ def register_deliberation_routes(
                 }
             )
             last_status = detail.get("status")
+            last_graph_key = json.dumps(graph, ensure_ascii=False, sort_keys=True)
 
             def _ws_terminal(item: Mapping[str, Any]) -> bool:
                 return bool(
                     item.get("terminal")
                     or item.get("published")
-                    or item.get("status") in ("orphaned", "incomplete")
+                    or item.get("status") in ("orphaned", "incomplete", "terminal", "published")
                 )
 
             if _ws_terminal(detail):
@@ -541,7 +571,12 @@ def register_deliberation_routes(
                     pass
                 except WebSocketDisconnect:
                     return
-                new_events = read_safe_events(service.store, deliberation_id, limit=200)
+                new_events = read_safe_events(
+                    service.store,
+                    deliberation_id,
+                    limit=200,
+                    include_workflow_node_events=True,
+                )
                 for event in new_events:
                     seq = event.get("seq")
                     if isinstance(seq, int) and seq > last_seq:
@@ -552,17 +587,25 @@ def register_deliberation_routes(
                     graph = service.safe_workflow_graph(deliberation_id)
                 except DeliberationError:
                     break
-                if detail.get("status") != last_status or _ws_terminal(detail):
+                graph_key = json.dumps(graph, ensure_ascii=False, sort_keys=True)
+                status_changed = detail.get("status") != last_status
+                if status_changed or graph_key != last_graph_key or _ws_terminal(detail):
                     await ws.send_json(
                         {
                             "type": "deliberation_snapshot",
                             "workspace": str(ws_path),
                             "deliberation": detail,
                             "workflow": graph,
-                            "events": read_safe_events(service.store, deliberation_id, limit=200),
+                            "events": read_safe_events(
+                                service.store,
+                                deliberation_id,
+                                limit=200,
+                                include_workflow_node_events=True,
+                            ),
                         }
                     )
                     last_status = detail.get("status")
+                    last_graph_key = graph_key
                 if _ws_terminal(detail):
                     return
         except DeliberationError as exc:

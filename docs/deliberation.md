@@ -40,7 +40,8 @@
 
 ## 4. 配置
 
-部署/会话侧固定 `deliberation.*`（见 `configs/deliberation/deployment.example.yaml`）：`tools.enabled`、`web.*`、`input_roots`、`state_root`、`profile_dir`、`models` 允许清单、`limits` 部署上限。请求配置只接受 `profile`、`input`、`participants`、`analyst`、`limits`、`debate`（Phase 1 必须 `enabled: false`），不可覆盖部署字段。
+部署/会话侧固定 `deliberation.*`（见 `configs/deliberation/deployment.example.yaml`）：`tools.enabled`（部署开关）、`tools.require_owner_enable` / `tools.owner_enable_env`（会话/主人显式启用开关，默认环境变量 `ASTERWYND_DELIBERATION_OWNER_ENABLED=1`）、`web.*`、`input_roots`、`state_root`、`profile_dir`、`models` 允许清单、`limits` 部署上限。请求配置只接受 `profile`、`input`、`participants`、`analyst`、`limits`、`debate`（Phase 1 必须 `enabled: false`），不可覆盖部署字段。`auth_required_on_non_loopback` 在非回环绑定下恒为强制开启（显式设 false 会被配置校验拒绝）。
+- `limits.max_concurrent_deliberations` 由服务/Web manager 跨 workspace 共享计数；CLI 跨进程或不同 state_root 的并发不由单进程计数覆盖，需由外部编排遵守部署上限。
 
 模型只能通过 `deliberation.models` 的 `key` 指定（如 `M_A`/`M_B`/`M_C`），未知 provider/模型在产生任何文件或调用前拒绝；`family` 未知写 `unknown`，同族相关性在报告披露。
 
@@ -77,7 +78,7 @@ debate: {enabled: false}
 - **断言视图**：`assertion_id`、`predicate`、`expected`、`scope`、脱敏 `params`、`validation`、逐条证据 `source_tier` / 原始 `relation` / `effective_relation` / `mapping_result`、`verification`、`gap_reasons`、`verification_next`。方向相对断言谓词 P 只映射一次，`stance` 不翻转；`likely_false` 不会进入 `verified_ignorable`。
 - **Matter / DisplayGroup**：运行时会调用 profile 声明的分组策略生成 `host_groups`（如 `code_review` 同机制/后果的展示分组），仅影响展示和阅读顺序，可经 CLI/Web/工具撤销；不共享核验、来源、少数派或处置；未被 analyst 引用的有效项仍列 `unmentioned_by_analyst`。
 - **analyst 复核与覆盖**：analyst 输出中的 `evidence_requests` 经宿主用同一断言绑定/检查器路径重验并重签观察；`ReadPacket` 记录已读页并写入 `delib.index.after`，未读页/`omitted_ids`/裁剪对象计入 analyst coverage 并在截断时降级完整性；host groups 不掩盖未提及项。
-- **manifest 审计**：`artifacts` 摘要按实际落盘字节计算，`cost`/`attribution` 各自摘要，`delib.analysis`/`delib.trace` 在可用时纳入；`commit_sha` 取实际 workspace 的 git HEAD（或 `ASTERWYND_COMMIT_SHA`）；事件覆盖 frozen、pass_validated/rejected（基于解析/校验后的有效原件）、display_group_proposed/revoked、debate_skipped、report_ready/failed。
+- **manifest 审计**：`artifacts` 摘要按实际落盘字节计算，`cost`/`attribution` 各自摘要，`delib.analysis`/`delib.trace` 在可用时纳入；`commit_sha` 取 Asterwynd 源仓的 git HEAD（或 `ASTERWYND_COMMIT_SHA`，不取目标 workspace HEAD）；事件覆盖 frozen、pass_validated/rejected（基于解析/校验后的有效原件）、display_group_proposed/revoked、debate_skipped、report_ready/failed。
 - **成本**：`aggregation_llm_calls`、`phase == workflow_aggregation` 条数、`workflow_id == None` 条数从 `CostLedger.entries()` 实际统计；`accounting_incomplete` / `usage_unknown` / `estimated` 显式标注；隐藏聚合或未归因条目会阻断 manifest 发布。
 - **原件与报告分库**：participant 原始输出、完整 transcript/trace 只落 `state_root/protected/deliberation/<workflow_id>/`；通用 artifact/子 agent/工作流读取通道对绑定对象拒绝或只返回安全投影。
 

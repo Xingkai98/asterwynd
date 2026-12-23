@@ -988,11 +988,15 @@ async def test_max_calls_wrapper_stops_run_and_marks_budget_exceeded(tmp_path, b
                 usage=Usage(10, 5),
             )
 
+    created_llms = []
+
     def factory(model_key: str):
-        return ToolLoopLLM(
+        llm = ToolLoopLLM(
             model={"M_A": "gpt-4o-mini", "M_B": "claude-haiku-test", "M_C": "gpt-4o-mini"}[model_key],
             payload=PASS_PAYLOAD,
         )
+        created_llms.append(llm)
+        return llm
 
     service = DeliberationService.from_config(builders.config(tmp_path), workspace=tmp_path)
     service.start(
@@ -1015,7 +1019,9 @@ async def test_max_calls_wrapper_stops_run_and_marks_budget_exceeded(tmp_path, b
         for run in manifest["runs"].values()
     )
     # Inner LLM was called at most once per participant; wrapper enforced max_calls.
-    llms = service._runs["wf_maxcalls"].manager
+    assert created_llms
+    assert all(llm.calls <= 1 for llm in created_llms)
+    assert any(llm.calls == 1 for llm in created_llms)
     assert rh.workflow_status in ("budget_exceeded", "completed_with_failures", "failed", "completed")
     await service.shutdown()
 

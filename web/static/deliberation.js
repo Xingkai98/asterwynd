@@ -171,9 +171,58 @@
     }
   }
 
+  function wsTerminal(detail) {
+    return !!(detail && (detail.terminal || detail.published ||
+      detail.status === 'orphaned' || detail.status === 'incomplete' ||
+      detail.status === 'terminal' || detail.status === 'published'));
+  }
+
+  function updateSubtabAria() {
+    document.querySelectorAll('.delib-subtab').forEach(btn => {
+      const selected = btn.dataset.delibSubtab === state.subtab;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
+    });
+  }
+
+  function renderRunningProgress() {
+    const content = el('delib-content');
+    if (!content) return;
+    clear(content);
+    content.appendChild(create('div', 'delib-empty', 'running：报告尚未发布，等待无模型结算完成。'));
+    renderProgressBar(content);
+  }
+
+  function startPolling(id) {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async () => {
+      if (!state.visible || state.selectedId !== id || !state.workspace) return;
+      try {
+        const [detailResp, wfResp] = await Promise.all([
+          api(withWorkspace(`/api/deliberations/${encodeURIComponent(id)}`)),
+          api(withWorkspace(`/api/deliberations/${encodeURIComponent(id)}/workflow`)),
+        ]);
+        if (!detailResp.ok || state.selectedId !== id) return;
+        state.detail = detailResp.body;
+        if (wfResp.ok) state.workflow = wfResp.body;
+        renderDetailHeader();
+        if (wsTerminal(state.detail)) {
+          closeWs();
+          await loadSubtabData();
+        } else {
+          renderRunningProgress();
+        }
+      } catch (e) { /* polling fallback keeps retrying */ }
+    }, 2000);
+  }
+
   function openWs(id) {
     closeWs();
-    if (!state.workspace || typeof WebSocket === 'undefined') return;
+    if (!state.workspace || typeof WebSocket === 'undefined') {
+      startPolling(id);
+      return;
+    }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams({ workspace: state.workspace });
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/deliberations/${encodeURIComponent(id)}?${params.toString()}`);
@@ -187,9 +236,11 @@
           state.detail = msg.deliberation;
           state.workflow = msg.workflow;
           renderDetailHeader();
-          if (msg.deliberation.terminal || msg.deliberation.published ||
-              msg.deliberation.status === 'orphaned' || msg.deliberation.status === 'incomplete') {
+          if (wsTerminal(msg.deliberation)) {
+            closeWs();
             loadSubtabData();
+          } else {
+            renderRunningProgress();
           }
         }
       } else if (msg.type === 'deliberation_event') {
@@ -199,8 +250,18 @@
         showStatus(msg.message || msg.error_code || 'deliberation ws error', true);
       }
     };
+    ws.onerror = () => {
+      if (state.ws === ws) {
+        showStatus('deliberation ws 连接异常，切换轮询回退', true);
+      }
+    };
     ws.onclose = () => {
-      if (state.ws === ws) state.ws = null;
+      if (state.ws === ws) {
+        state.ws = null;
+        if (state.visible && state.selectedId === id && state.detail && !wsTerminal(state.detail)) {
+          startPolling(id);
+        }
+      }
     };
   }
 
@@ -209,9 +270,7 @@
     state.traceEvents = [];
     state.activeData = null;
     state.subtab = 'report';
-    document.querySelectorAll('.delib-subtab').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.delibSubtab === 'report');
-    });
+    updateSubtabAria();
     const url = new URL(window.location.href);
     url.searchParams.set('tab', 'deliberation');
     url.searchParams.set('id', id);
@@ -240,11 +299,7 @@
     if (body) body.hidden = false;
     if (state.detail.status === 'running') {
       openWs(state.selectedId);
-      const content = el('delib-content');
-      if (content) {
-        clear(content);
-        content.appendChild(create('div', 'delib-empty', 'running：报告尚未发布，等待无模型结算完成。'));
-      }
+      renderRunningProgress();
     } else {
       closeWs();
       await loadSubtabData();
@@ -739,7 +794,9 @@
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
-    content.appendChild(table);
+    const wrap = create('div', 'delib-evidence-wrap');
+    wrap.appendChild(table);
+    content.appendChild(wrap);
   }
 
   async function openEvidenceModal(evidenceId) {
@@ -747,9 +804,14 @@
     const resp = await api(withWorkspace(`/api/deliberations/${encodeURIComponent(state.selectedId)}/evidence/${encodeURIComponent(evidenceId)}`));
     const existing = el('delib-evidence-modal');
     if (existing) existing.remove();
+    const previousFocus = document.activeElement;
     const modal = create('div', 'delib-modal');
     modal.id = 'delib-evidence-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', `Evidence ${evidenceId}`);
     const panel = create('div', 'delib-modal-panel');
+    panel.setAttribute('role', 'document');
     panel.appendChild(create('h3', '', `Evidence ${evidenceId}`));
     if (!resp.ok) {
       panel.appendChild(create('div', 'delib-warning', errorText(resp)));
@@ -777,12 +839,41 @@
     }
     const close = create('button', 'delib-small-btn', '关闭');
     close.type = 'button';
-    close.addEventListener('click', () => modal.remove());
+    const closeModal = () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      modal.remove();
+      if (state.modal === modal) state.modal = null;
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        try { previousFocus.focus(); } catch (e) { /* ignore */ }
+      }
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeModal();
+        return;
+      }
+      if (ev.key !== 'Tab') return;
+      const focusables = panel.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    };
+    close.addEventListener('click', closeModal);
     panel.appendChild(close);
     modal.appendChild(panel);
-    modal.addEventListener('click', (ev) => { if (ev.target === modal) modal.remove(); });
+    modal.addEventListener('click', (ev) => { if (ev.target === modal) closeModal(); });
+    document.addEventListener('keydown', onKeyDown, true);
     document.body.appendChild(modal);
     state.modal = modal;
+    close.focus();
   }
 
   async function loadTrace() {
@@ -960,7 +1051,7 @@
     document.querySelectorAll('.delib-subtab').forEach(btn => {
       btn.addEventListener('click', () => {
         state.subtab = btn.dataset.delibSubtab || 'report';
-        document.querySelectorAll('.delib-subtab').forEach(b => b.classList.toggle('active', b === btn));
+        updateSubtabAria();
         loadSubtabData();
       });
     });

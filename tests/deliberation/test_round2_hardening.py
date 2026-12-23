@@ -456,6 +456,11 @@ async def test_protected_pass_write_failure_is_fatal_and_blocks_manifest(tmp_pat
     assert state["published"] is False
     assert state["status"] == "incomplete"
     assert state["orphaned"] is False
+    events = service.store.workflow_store("wf_prot_fail", create=False).read_events()
+    assert any(
+        e.get("type") == "report_failed" and e.get("status") == "persistence_error"
+        for e in events
+    )
     await service.shutdown()
 
 
