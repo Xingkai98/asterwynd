@@ -1,6 +1,6 @@
 # Design Grilling: add-multi-agent-deliberation
 
-> 说明：本 change 的设计基线为 issue #357 v8 终稿（`/tmp/issue357-design/asterwynd-issue357-design-final-v8.md`，已含 DeepSeek/MiniMax/GPT 独立复审记录）。实现按 v8 固定决策执行；本记录在收尾阶段整理，用于沉淀已确认决策与无未决 Open Question 的结论，来源可回溯到 v8 设计、`design.md` 与独立审阅报告。记录时点晚于实现开始，不代表实现前另行执行过独立 grill 会话。
+> 说明：本 change 的设计基线为 issue #357 v8 终稿（`/tmp/issue357-design/asterwynd-issue357-design-final-v8.md`，已含 DeepSeek/MiniMax/GPT 独立复审记录）。实现按 v8 固定决策执行；本记录在收尾阶段整理，用于整理 v8 设计基线的固定决策与收尾独立设计审阅发现的待确认人工裁决项（见 Open Questions/User Confirmation 与 `grill-adversarial.md`），每条决策来源可回溯到 v8 设计、`design.md`。记录时点晚于实现开始，不代表实现前另行执行过独立 grill 会话。
 
 ## Confirmed Decisions
 
@@ -15,7 +15,7 @@
 
 - 本 change 的实现开始于 v8 设计基线；实现前未在本 worker 会话内另行执行独立零记忆 grill 与用户 Open Question 停轮。
 - 本记录在实现收尾阶段依据 issue #357 v8 终稿与 `design.md` 整理，**不是实现前 grill 的伪装或合规声明**；流程偏差需要人工 waiver 或按仓库流程重新执行。
-- 记录中不存在未决 Open Question；每条决策的 `来源` 行可回溯到 v8 设计终稿与 `design.md`。
+- 每条决策的 `来源` 行可回溯到 v8 设计终稿与 `design.md`；收尾设计审阅提出的 OQ1–OQ3 与 Residual Human Decisions 尚待主人确认，见下文 Open Questions/User Confirmation。
 
 ## Open Questions
 

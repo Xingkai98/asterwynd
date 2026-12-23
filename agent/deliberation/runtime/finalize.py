@@ -837,13 +837,18 @@ def compute_accounting(
                 e for e in all_entries if e.get("workflow_id") == workflow_id
             ]
     session_prefix = f"workflow:{workflow_id}"
+
+    def _session_matches(entry: Mapping[str, Any]) -> bool:
+        session_id = str(entry.get("session_id") or "")
+        return session_id == session_prefix or session_id.startswith(session_prefix + ":")
+
     aggregation_entries: list[dict[str, Any]] = []
     for entry in all_entries:
         if entry.get("phase") != "workflow_aggregation":
             continue
         if (
             entry.get("workflow_id") == workflow_id
-            or str(entry.get("session_id") or "").startswith(session_prefix)
+            or _session_matches(entry)
             or entry.get("workflow_id") is None
             and _entry_in_window(entry, run_window)
         ):
@@ -855,7 +860,7 @@ def compute_accounting(
         # Only deliberation-attributable unattributed entries count: a normal
         # main-session/chat call shares the ledger and must not block publication.
         if (
-            str(entry.get("session_id") or "").startswith(session_prefix)
+            _session_matches(entry)
             or (
                 entry.get("phase") == "workflow_aggregation"
                 and _entry_in_window(entry, run_window)

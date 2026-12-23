@@ -104,7 +104,7 @@ def _serialized_start(func):
             if state_root is not None:
                 try:
                     target = Path(state_root)
-                    lock_path = target.parent / f"{target.name}.deliberation-start.lock"
+                    lock_path = target / ".deliberation-start.lock"
                 except Exception:  # noqa: BLE001
                     lock_path = None
             if lock_path is None:

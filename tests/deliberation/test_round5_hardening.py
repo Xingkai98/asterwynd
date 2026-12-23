@@ -69,6 +69,22 @@ def test_accounting_ignores_unrelated_main_session_calls_but_blocks_hidden_aggre
     assert acct3["accounting_incomplete"] is True
     assert acct3["aggregation_llm_calls"] == 1
 
+    # A different workflow whose id shares the prefix must not be attributed.
+    other_wf = [
+        {
+            "seq": 4,
+            "workflow_id": None,
+            "session_id": "workflow:wf_10",
+            "phase": "build",
+            "ts": ts,
+            "input_tokens": 10,
+            "output_tokens": 5,
+        }
+    ]
+    acct4 = compute_accounting(other_wf, workflow_id="wf_1", run_window=window)
+    assert acct4["accounting_incomplete"] is False
+    assert acct4["workflow_id_null_count"] == 0
+
 
 def test_untrusted_marker_escape_never_expands_past_output_limit():
     from agent.tools.builtin.deliberation import (
