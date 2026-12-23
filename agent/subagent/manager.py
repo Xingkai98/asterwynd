@@ -35,7 +35,9 @@ from agent.subagent.context import (
 from agent.subagent.snapshot import SubagentSnapshotStore
 from agent.subagent.workflow_store import WorkflowStore
 from agent.subagent.workflow_budget import WorkflowBudgetExceeded
+from agent.subagent.binding import RunBinding, parse_run_binding
 from agent.cost_tracker import DailyBudgetExceeded, estimate_call_reserve_usd
+from agent.redaction import redact_text, redact_value
 
 if TYPE_CHECKING:
     from agent.config import AsterwyndConfig
@@ -241,6 +243,14 @@ class SubagentRunRecord:
     budget_reservation: object | None = field(default=None, repr=False)
     # Internal: terminal run listeners are notified at most once.
     _terminal_notified: bool = field(default=False, repr=False)
+    # Deliberation bound-run metadata (restricted runs never expose raw output).
+    binding_id: str | None = None
+    model_key: str | None = None
+    participant_id: str | None = None
+    restricted: bool = False
+    protected_ref: str | None = None
+    resolved_model: str | None = None
+    resolved_provider: str | None = None
 
     def to_result_dict(self) -> dict:
         """Parent/public run envelope（D7 的第三种表示，Q6）。
@@ -278,6 +288,8 @@ class SubagentRunRecord:
             "summary_ref": self.summary_ref,
             "transcript_ref": self.transcript_ref,
             "artifact_refs": list(self.artifact_refs),
+            "restricted": self.restricted,
+            "binding_id": self.binding_id,
         }
 
 
@@ -297,6 +309,10 @@ class SubagentSessionRecord:
     workflow_id: str | None = None
     node_id: str | None = None
     depth: int = 0
+    binding_id: str | None = None
+    model_key: str | None = None
+    participant_id: str | None = None
+    restricted: bool = False
 
     def to_summary_dict(self) -> dict:
         return {
@@ -311,6 +327,8 @@ class SubagentSessionRecord:
             "workflow_id": self.workflow_id,
             "node_id": self.node_id,
             "depth": self.depth,
+            "restricted": self.restricted,
+            "binding_id": self.binding_id,
         }
 
 
@@ -482,8 +500,17 @@ class SubAgentManager:
         max_depth: int | None = None,
         worker_inbox_enabled: bool = False,
         worker_inbox_max_size: int | None = None,
+        resolve_model: Callable[[str], object] | None = None,
+        state_store_factory: object | None = None,
+        bound_loop_builder: Callable[..., object] | None = None,
     ):
         self.llm = llm
+        self.resolve_model = resolve_model
+        self.state_store_factory = state_store_factory
+        self._bound_loop_builder = bound_loop_builder
+        self._bindings: dict[str, RunBinding] = {}
+        self._bound_workflows: set[str] = set()
+        self._bound_contexts: dict[str, object] = {}
         self.config = config
         self.workspace_policy = workspace_policy or WorkspacePolicy()
         #: Conservative static lower bound for the mode clamp, used when the
@@ -597,12 +624,93 @@ class SubAgentManager:
         if workspace_policy is not None:
             self.workspace_policy = workspace_policy
 
+    def configure_bound_runtime(
+        self,
+        *,
+        resolve_model: Callable[[str], object] | None = None,
+        state_store_factory: object | None = None,
+        bound_loop_builder: Callable[..., object] | None = None,
+        bindings: list[RunBinding] | tuple[RunBinding, ...] | None = None,
+    ) -> None:
+        """Inject trusted runtime hooks for bound deliberation runs.
+
+        Keeps ``manager.llm`` untouched: restricted runs resolve their own
+        per-binding model via ``resolve_model`` and build a whitelist loop via
+        the trusted ``bound_loop_builder``.
+        """
+        if resolve_model is not None:
+            self.resolve_model = resolve_model
+        if state_store_factory is not None:
+            self.state_store_factory = state_store_factory
+        if bound_loop_builder is not None:
+            self._bound_loop_builder = bound_loop_builder
+        if bindings is not None:
+            self.register_bindings(bindings)
+
+    def register_bindings(self, bindings) -> None:
+        for binding in bindings:
+            parsed = binding if isinstance(binding, RunBinding) else parse_run_binding(binding)
+            existing = self._bindings.get(parsed.binding_id)
+            if existing is not None and existing.digest != parsed.digest:
+                raise ValueError(
+                    f"binding_id {parsed.binding_id!r} already registered with different content"
+                )
+            self._bindings[parsed.binding_id] = parsed
+
+    def get_binding(self, binding_id: str) -> RunBinding | None:
+        return self._bindings.get(binding_id)
+
+    def register_bound_workflow(self, workflow_id: str) -> None:
+        self._bound_workflows.add(workflow_id)
+
+    def register_bound_context(self, workflow_id: str, context: object) -> None:
+        self._bound_contexts[workflow_id] = context
+        self._bound_workflows.add(workflow_id)
+
+    def get_bound_context(self, workflow_id: str | None) -> object | None:
+        if not workflow_id:
+            return None
+        return self._bound_contexts.get(workflow_id)
+
+    def remove_bound_context(self, workflow_id: str) -> None:
+        self._bound_contexts.pop(workflow_id, None)
+
+    def reserve_bound_llm_call(self, *, workflow_id: str, tokens: int, cost_usd: float):
+        scheduler = self._workflows.get(workflow_id)
+        reserve = getattr(scheduler, "reserve_llm_call", None)
+        if callable(reserve):
+            return reserve(tokens=tokens, cost_usd=cost_usd)
+        return None
+
+    def release_bound_llm_call(self, *, workflow_id: str, reservation_id: str | None) -> None:
+        scheduler = self._workflows.get(workflow_id)
+        release = getattr(scheduler, "release_llm_call", None)
+        if callable(release):
+            release(reservation_id)
+
+    def is_bound_workflow(self, workflow_id: str) -> bool:
+        if workflow_id in self._bound_workflows:
+            return True
+        factory = self.state_store_factory
+        if factory is not None and hasattr(factory, "is_bound_workflow"):
+            try:
+                return bool(factory.is_bound_workflow(workflow_id))
+            except Exception:  # noqa: BLE001
+                return True
+        if workflow_id in self._workflows:
+            scheduler = self._workflows.get(workflow_id)
+            return bool(getattr(scheduler, "_bound", False))
+        return False
+
     def create_subagent(
         self,
         *,
         name: str,
         description: str = "",
         mode: str | AgentMode | None = None,
+        binding_id: str | None = None,
+        participant_id: str | None = None,
+        restricted: bool = False,
     ) -> dict:
         # Only the cumulative spawn budget rejects session creation: the depth
         # guard stays on the run paths (defensive fail-fast, decision D4 —
@@ -625,6 +733,10 @@ class SubAgentManager:
             workflow_id=current_workflow_id(),
             node_id=current_node_id(),
             depth=current_spawn_depth() + 1,
+            binding_id=binding_id,
+            model_key=(self._bindings.get(binding_id).llm.model_key if binding_id and binding_id in self._bindings and self._bindings[binding_id].llm is not None else None),
+            participant_id=participant_id,
+            restricted=bool(restricted or binding_id is not None),
         )
         self._sessions[subagent_id] = session
         self._count_spawn()
@@ -680,6 +792,8 @@ class SubAgentManager:
             "node_id": session.node_id,
             "graph_distance": getattr(run, "graph_distance", None),
             "edge": getattr(run, "edge", None),
+            "run_id": getattr(run, "run_id", None),
+            "participant_id": getattr(run, "participant_id", None) or session.participant_id,
         }
 
     def check_daily_budget(self, *, label: str | None = None) -> None:
@@ -691,7 +805,11 @@ class SubAgentManager:
         if callable(checker):
             checker(label=label)
 
-    def _tool_schema_tokens(self, mode: AgentMode) -> int:
+    def _tool_schema_tokens(self, mode: AgentMode, binding: RunBinding | None = None) -> int:
+        if binding is not None:
+            # Restricted loops only carry a small whitelist; never build the
+            # default full registry or reuse its cached token count.
+            return 512
         cached = self._dispatch_tool_tokens_cache.get(mode)
         if cached is not None:
             return cached
@@ -714,7 +832,15 @@ class SubAgentManager:
         *,
         session: SubagentSessionRecord | None = None,
         mode: AgentMode | None = None,
+        binding: RunBinding | None = None,
     ) -> int:
+        if binding is not None:
+            # Restricted runs do not inject ASTER.md/memory/tool index; estimate
+            # only the restricted system prompt, task and whitelist schemas.
+            prompt_text = str(task or "")
+            return max(len(prompt_text) // 4, 1) + self._tool_schema_tokens(
+                mode or AgentMode.READ_ONLY, binding
+            )
         try:
             from agent.context.sources import _render_system_prompt
             from agent.memory.manager import _count_tokens
@@ -754,16 +880,20 @@ class SubAgentManager:
         *,
         session: SubagentSessionRecord | None = None,
         mode: AgentMode | None = None,
+        binding: RunBinding | None = None,
     ) -> float:
         ledger = self.cost_ledger
         if ledger is None:
             return 0.0
         if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
             return 0.0
-        model = str(getattr(self.llm, "model", "unknown") or "unknown")
+        if binding is not None and binding.llm is not None:
+            model = str(binding.llm.model or "unknown")
+        else:
+            model = str(getattr(self.llm, "model", "unknown") or "unknown")
         return estimate_call_reserve_usd(
             model,
-            self._dispatch_prompt_tokens(task, session=session, mode=mode),
+            self._dispatch_prompt_tokens(task, session=session, mode=mode, binding=binding),
             reserve_usd_per_call=float(
                 getattr(ledger, "reserve_usd_per_call", 0.0) or 0.0
             ),
@@ -776,6 +906,7 @@ class SubAgentManager:
         session: SubagentSessionRecord | None = None,
         mode: AgentMode | None = None,
         label: str | None = None,
+        binding: RunBinding | None = None,
     ) -> None:
         """Pre-dispatch estimate check (does not hold a reservation)."""
         ledger = self.cost_ledger
@@ -783,7 +914,7 @@ class SubAgentManager:
             return
         if float(getattr(ledger, "daily_usd_limit", 0.0) or 0.0) <= 0:
             return
-        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode)
+        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode, binding=binding)
         checker = getattr(ledger, "check_daily_budget", None)
         if not callable(checker):
             return
@@ -799,6 +930,7 @@ class SubAgentManager:
         session: SubagentSessionRecord | None = None,
         mode: AgentMode | None = None,
         label: str | None = None,
+        binding: RunBinding | None = None,
     ):
         ledger = self.cost_ledger
         if ledger is None:
@@ -808,7 +940,7 @@ class SubAgentManager:
         reserver = getattr(ledger, "reserve_daily_usd", None)
         if not callable(reserver):
             return None
-        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode)
+        amount = self.estimate_dispatch_reserve_usd(task, session=session, mode=mode, binding=binding)
         return reserver(amount, label=label or "subagent")
 
     def _remember_run_reservation(self, run_id: str, reservation) -> None:
@@ -1212,8 +1344,27 @@ class SubAgentManager:
         thread_id: str | None = None,
         actor_run_id: str | None = None,
         dedupe_key: str | None = None,
+        binding_id: str | None = None,
+        binding: RunBinding | None = None,
+        participant_id: str | None = None,
     ) -> dict:
         reservation = budget_reservation
+        resolved_binding: RunBinding | None = None
+        if binding is not None:
+            resolved_binding = binding if isinstance(binding, RunBinding) else parse_run_binding(binding)
+            binding_id = resolved_binding.binding_id
+        elif binding_id is not None:
+            resolved_binding = self._bindings.get(binding_id)
+        if binding_id is not None and resolved_binding is None:
+            raise ValueError(f"unknown run binding: {binding_id!r}")
+        if resolved_binding is not None:
+            if binding_id not in self._bindings:
+                self.register_bindings([resolved_binding])
+            participant_id = participant_id or resolved_binding.participant_id
+            if resolved_binding.limits.max_tokens > 0:
+                max_tokens = resolved_binding.limits.max_tokens
+            if resolved_binding.limits.max_time_s > 0:
+                max_time_s = resolved_binding.limits.max_time_s
         try:
             session = self._require_session(subagent_id)
             # 准入层（仍 fail-fast）：同 session 已有 active run 时：
@@ -1261,12 +1412,25 @@ class SubAgentManager:
                 }
             self._check_admission(check_daily_budget=reservation is None)
             if reservation is None:
-                reservation = self.reserve_dispatch_budget(
-                    task,
+                reserve_kwargs = dict(
+                    task=task,
                     session=session,
                     mode=session.mode,
                     label=f"subagent:{subagent_id}",
                 )
+                if resolved_binding is not None:
+                    reserve_kwargs["binding"] = resolved_binding
+                reservation = self.reserve_dispatch_budget(**reserve_kwargs)
+
+            if resolved_binding is not None:
+                session.binding_id = resolved_binding.binding_id
+                session.model_key = (
+                    resolved_binding.llm.model_key if resolved_binding.llm is not None else None
+                )
+                session.participant_id = participant_id or resolved_binding.participant_id
+                session.restricted = True
+                if session.workflow_id:
+                    self._bound_workflows.add(session.workflow_id)
 
             budget_defaults = getattr(self.config, "subagents", None) if self.config else None
             run = self._new_run(
@@ -1284,6 +1448,13 @@ class SubAgentManager:
                 ),
                 edge=edge,
                 budget_reservation=reservation,
+                binding_id=(
+                    resolved_binding.binding_id
+                    if resolved_binding is not None
+                    else binding_id
+                ),
+                participant_id=participant_id,
+                restricted=bool(resolved_binding is not None or session.restricted),
             )
         except Exception:
             self._release_reservation_obj(reservation)
@@ -1320,10 +1491,23 @@ class SubAgentManager:
         reservation = budget_reservation
         try:
             session = self._require_session(subagent_id)
+            if session.restricted or session.binding_id or any(
+                run.restricted or run.binding_id for run in session.runs
+            ):
+                raise PermissionError(
+                    f"restricted_run_not_resumable: run {run_id} belongs to a bound "
+                    "deliberation run and cannot be resumed; rerun via a trusted binding"
+                )
             if session.active_run_id is not None:
                 raise RuntimeError(f"subagent {subagent_id} already has an active run")
             # 累计 spawn 预算最后检查（在快照检查之后，见 Q5 计数语义）。
             snapshot = self._snapshot_store().load(run_id)
+            if snapshot is not None and getattr(snapshot, "runtime_fingerprint", None):
+                fp = snapshot.runtime_fingerprint if isinstance(snapshot.runtime_fingerprint, dict) else {}
+                if fp.get("restricted") or fp.get("binding_id"):
+                    raise PermissionError(
+                        f"restricted_run_not_resumable: checkpoint for {run_id} is restricted"
+                    )
             if snapshot is None:
                 raise KeyError(f"no checkpoint found for run {run_id}")
             self._check_admission(check_daily_budget=reservation is None)
@@ -1383,6 +1567,9 @@ class SubAgentManager:
         max_time_s: float | None,
         edge: str | None = None,
         budget_reservation: object | None = None,
+        binding_id: str | None = None,
+        participant_id: str | None = None,
+        restricted: bool = False,
     ) -> SubagentRunRecord:
         """Create and register a new run record for a session.
 
@@ -1409,6 +1596,10 @@ class SubAgentManager:
             graph_distance=current_graph_distance(),
             edge=edge,
             budget_reservation=budget_reservation,
+            binding_id=binding_id or session.binding_id,
+            model_key=session.model_key,
+            participant_id=participant_id or session.participant_id,
+            restricted=bool(restricted or session.restricted),
         )
         session.runs.append(run)
         return run
@@ -1681,6 +1872,27 @@ class SubAgentManager:
         include_tool_results: bool = False,
     ) -> dict:
         session = self._require_session(subagent_id)
+        if session.restricted or session.binding_id or any(
+            run.restricted or run.binding_id for run in session.runs
+        ):
+            latest = session.runs[-1] if session.runs else None
+            return {
+                "subagent_id": subagent_id,
+                "run_id": run_id,
+                "scope": scope,
+                "status": latest.status if latest is not None else None,
+                "restricted": True,
+                "summary": (
+                    self._safe_restricted_summary(latest)
+                    if latest is not None
+                    else "deliberation_pass_protected"
+                ),
+                "summary_truncated": False,
+                "messages": [],
+                "truncated": False,
+                "included_tool_results": False,
+                "reason": "restricted_run_safe_projection",
+            }
         if scope == "summary":
             latest_run = session.runs[-1] if session.runs else None
             raw_summary = latest_run.summary if latest_run is not None else ""
@@ -1775,12 +1987,39 @@ class SubAgentManager:
             max_time_s=run.max_time_s,
             started_at=run.started_at,
         )
+        restricted = bool(run.restricted or session.restricted or run.binding_id)
+        binding: RunBinding | None = None
         try:
-            if self.llm is None:
-                raise RuntimeError("subagent manager LLM is not configured")
-            loop = self._build_subagent_loop(
-                session.mode, budget=tracker, depth=run.depth, run_id=run.run_id
-            )
+            if restricted:
+                if not run.binding_id:
+                    raise RuntimeError("restricted run is missing binding_id")
+                binding = self._bindings.get(run.binding_id)
+                if binding is None:
+                    raise RuntimeError(
+                        f"restricted run references unknown binding {run.binding_id!r}"
+                    )
+                if binding.kind != "subagent" or binding.llm is None:
+                    raise RuntimeError("restricted run binding is not a subagent binding")
+                if binding.limits.max_tokens > 0:
+                    tracker.max_tokens = binding.limits.max_tokens
+                if binding.limits.max_time_s > 0:
+                    tracker.max_time_s = binding.limits.max_time_s
+                llm = await self._resolve_bound_model(run, binding)
+                run.resolved_model = str(getattr(llm, "model", binding.llm.model))
+                run.resolved_provider = binding.llm.provider
+                loop = self._build_bound_subagent_loop(
+                    session=session,
+                    run=run,
+                    binding=binding,
+                    tracker=tracker,
+                    llm=llm,
+                )
+            else:
+                if self.llm is None:
+                    raise RuntimeError("subagent manager LLM is not configured")
+                loop = self._build_subagent_loop(
+                    session.mode, budget=tracker, depth=run.depth, run_id=run.run_id
+                )
             result = await loop.run(
                 session.messages,
                 trace_recorder=trace,
@@ -1789,6 +2028,18 @@ class SubAgentManager:
                 resume_snapshot=resume_snapshot,
                 budget_reservation=run.budget_reservation,
             )
+            if restricted and result.stop_reason is StopReason.MAX_ITERATIONS:
+                self._mark_budget_exceeded(
+                    session,
+                    run,
+                    "calls",
+                    trace,
+                    tokens=tracker.tokens,
+                    input_tokens=tracker.input_tokens,
+                    output_tokens=tracker.output_tokens,
+                    reason=f"budget exceeded (calls): max_calls reached",
+                )
+                return
             self._complete_run(session, run, result, trace)
         except BudgetExceededError as exc:
             self._write_checkpoint(session, run)
@@ -1843,6 +2094,215 @@ class SubAgentManager:
         except Exception as exc:
             self._write_checkpoint(session, run)
             self._mark_failed(session, run, str(exc), trace)
+
+    async def _resolve_bound_model(self, run: SubagentRunRecord, binding: RunBinding):
+        if binding.llm is None:
+            raise RuntimeError("bound binding has no llm")
+        resolver = self.resolve_model
+        if resolver is None:
+            raise RuntimeError("bound resolve_model is not configured")
+        try:
+            resolved = resolver(binding.llm.model_key)
+            if hasattr(resolved, "__await__"):
+                resolved = await resolved
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to resolve model_key {binding.llm.model_key!r}: {exc}"
+            ) from exc
+        if resolved is None:
+            raise RuntimeError(f"model_key {binding.llm.model_key!r} resolved to None")
+        return resolved
+
+    def _build_bound_subagent_loop(
+        self,
+        *,
+        session: SubagentSessionRecord | None = None,
+        run: SubagentRunRecord | None = None,
+        binding: RunBinding | None = None,
+        tracker: BudgetTracker | None = None,
+        llm=None,
+    ):
+        builder = self._bound_loop_builder
+        if builder is None:
+            raise RuntimeError(
+                "bound_loop_builder is not configured; restricted deliberation cannot run"
+            )
+        return builder(
+            manager=self,
+            session=session,
+            run=run,
+            binding=binding,
+            tracker=tracker,
+            llm=llm,
+        )
+
+    def _protected_store(self, workflow_id: str):
+        factory = self.state_store_factory
+        if factory is None or not hasattr(factory, "protected_store"):
+            raise RuntimeError("protected store factory is not configured")
+        return factory.protected_store(workflow_id)
+
+    def _write_protected_audit(self, run: SubagentRunRecord, payload: dict) -> str | None:
+        workflow_id = run.workflow_id
+        if not workflow_id:
+            return None
+        store = self._protected_store(workflow_id)
+        return store.write_json(f"runs/{run.run_id}.audit.json", payload)
+
+    def _sanitize_trace(self, trace: TraceRecorder) -> dict:
+        """Whitelist trace export for restricted runs (no message/tool content)."""
+        raw = trace.to_dict()
+        steps = raw.get("steps", [])
+        safe_steps: list[dict] = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            step_type = step.get("type")
+            data = step.get("data") if isinstance(step.get("data"), dict) else {}
+            safe_data: dict = {}
+            if step_type == "llm_iteration":
+                safe_data = {
+                    "iteration": data.get("iteration"),
+                    "input_tokens": data.get("input_tokens"),
+                    "output_tokens": data.get("output_tokens"),
+                    "model": data.get("model"),
+                    "tool_call_count": len(data.get("tool_calls") or []),
+                    "finish_reason": data.get("finish_reason"),
+                }
+            elif step_type == "tool_call":
+                safe_data = {"tool_name": data.get("tool_name") or data.get("name")}
+            elif step_type in ("run_started", "run_completed", "error", "mode_changed"):
+                safe_data = {
+                    key: value
+                    for key, value in data.items()
+                    if key in ("mode", "run_id", "error_type", "status")
+                }
+            else:
+                safe_data = {"type": step_type}
+            safe_steps.append(
+                {
+                    "step": step.get("step"),
+                    "type": step_type,
+                    "data": redact_value(safe_data)[0],
+                }
+            )
+        return {
+            "schema_version": raw.get("schema_version", "1.1"),
+            "task_id": "restricted",
+            "mode": "read_only",
+            "restricted": True,
+            "steps": safe_steps,
+        }
+
+    def _safe_restricted_summary(self, run: SubagentRunRecord) -> str:
+        return (
+            "deliberation_pass_protected "
+            f"status={run.status} run_id={run.run_id}"
+        )
+
+    def _persist_restricted_completion(
+        self,
+        session: SubagentSessionRecord,
+        run: SubagentRunRecord,
+        result: RunResult,
+    ) -> None:
+        workflow_id = run.workflow_id
+        binding = self._bindings.get(run.binding_id) if run.binding_id else None
+        redacted_output, redactions = redact_text(result.content or "")
+        record = {
+            "schema_version": "deliberation.pass.record.v1",
+            "workflow_id": workflow_id,
+            "run_id": run.run_id,
+            "node_id": run.node_id,
+            "participant_id": run.participant_id,
+            "binding_id": run.binding_id,
+            "status": run.status,
+            "stop_reason": getattr(result.stop_reason, "value", str(result.stop_reason)),
+            "raw_output": redacted_output,
+            "output_hash": "sha256:" + __import__("hashlib").sha256(
+                redacted_output.encode("utf-8")
+            ).hexdigest(),
+            "redactions": redactions,
+            "provider": binding.llm.provider if binding and binding.llm else None,
+            "model": run.resolved_model or (binding.llm.model if binding and binding.llm else None),
+            "model_key": binding.llm.model_key if binding and binding.llm else run.model_key,
+            "family": binding.llm.family if binding and binding.llm else None,
+            "usage": {
+                "total_tokens": result.total_tokens,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+                "tool_calls": len(result.tool_calls_made),
+            },
+            "created_at": run.created_at,
+            "started_at": run.started_at,
+            "finished_at": run.finished_at,
+        }
+        if workflow_id:
+            store = self._protected_store(workflow_id)
+            transcript = [message.to_dict() for message in session.messages]
+            redacted_transcript, _ = redact_value(transcript)
+            transcript_ref = store.write_json(
+                f"runs/{run.run_id}.transcript.json",
+                {"schema_version": "deliberation.transcript.v1", "restricted": True, "messages": redacted_transcript},
+            )
+            safe_trace = self._sanitize_trace_db(run.trace or {})
+            trace_ref = store.write_json(f"runs/{run.run_id}.trace.json", safe_trace)
+            record["transcript_protected_ref"] = transcript_ref
+            record["trace_protected_ref"] = trace_ref
+            ref = store.write_json(f"runs/{run.run_id}.json", record)
+            run.protected_ref = ref
+            run.result_ref = None
+            run.transcript_ref = None
+            run.summary_ref = None
+            run.artifact_refs = []
+            run.restricted = True
+            # Safe summary only in generic workflow artifacts (never raw output).
+            try:
+                generic_store = self._workflow_store(workflow_id)
+                generic_store.save_summary(run.run_id, self._safe_restricted_summary(run))
+            except Exception:  # noqa: BLE001 - safe summary artifact is best effort
+                logger.warning("Failed to persist restricted safe summary", exc_info=True)
+
+    def _sanitize_trace_db(self, raw: dict) -> dict:
+        safe_steps = []
+        for step in (raw.get("steps") or []):
+            if not isinstance(step, dict):
+                continue
+            step_type = step.get("type")
+            data = step.get("data") if isinstance(step.get("data"), dict) else {}
+            if step_type == "llm_iteration":
+                safe_data = {
+                    "iteration": data.get("iteration"),
+                    "input_tokens": data.get("input_tokens"),
+                    "output_tokens": data.get("output_tokens"),
+                    "model": data.get("model"),
+                    "tool_call_count": len(data.get("tool_calls") or []),
+                    "finish_reason": data.get("finish_reason"),
+                }
+            elif step_type == "tool_call":
+                safe_data = {"tool_name": data.get("tool_name") or data.get("name")}
+            elif step_type in ("run_started", "run_completed", "error", "mode_changed"):
+                safe_data = {
+                    key: value
+                    for key, value in data.items()
+                    if key in ("mode", "run_id", "error_type", "status")
+                }
+            else:
+                safe_data = {"type": step_type}
+            safe_steps.append(
+                {
+                    "step": step.get("step"),
+                    "type": step_type,
+                    "data": redact_value(safe_data)[0],
+                }
+            )
+        return {
+            "schema_version": raw.get("schema_version", "1.1"),
+            "task_id": "restricted",
+            "mode": "read_only",
+            "restricted": True,
+            "steps": safe_steps,
+        }
 
     def _resolve_sandbox(self) -> "ExecutionBackend | None":
         """Return the sandbox for sub-agent registries.
@@ -1947,8 +2407,6 @@ class SubAgentManager:
         trace: TraceRecorder,
     ) -> None:
         run.status = "completed" if result.stop_reason is not StopReason.ERROR else "failed"
-        run.summary = result.content
-        run.reason = result.error
         run.usage = SubagentRunUsage(
             total_tokens=result.total_tokens,
             tool_calls=len(result.tool_calls_made),
@@ -1956,11 +2414,37 @@ class SubAgentManager:
             output_tokens=result.output_tokens,
         )
         run.finished_at = time.time()
-        run.trace = trace.to_dict()
+        restricted = bool(run.restricted or session.restricted or run.binding_id)
+        if restricted:
+            run.restricted = True
+            run.reason = redact_text(str(result.error or ""))[0] or None
+            run.trace = self._sanitize_trace(trace)
+            try:
+                self._persist_restricted_completion(session, run, result)
+            except Exception as exc:  # noqa: BLE001 - required protected write failed
+                run.status = "failed"
+                run.reason = f"persistence_error: {type(exc).__name__}: {exc}"
+                run.summary = self._safe_restricted_summary(run)
+                session.messages = []
+                session.active_run_id = None
+                session.status = "idle"
+                self._release_run_budget(run.run_id)
+                self._notify_run_terminal(session, run)
+                self._promote_inbox_after_run(session, run)
+                return
+            run.summary = self._safe_restricted_summary(run)
+            # Drop raw in-memory messages: originals live only in the redacted
+            # protected transcript.
+            session.messages = []
+        else:
+            run.summary = result.content
+            run.reason = result.error
+            run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
-        self._write_result_artifacts(session, run)
+        if not restricted:
+            self._write_result_artifacts(session, run)
         self._notify_run_terminal(session, run)
         self._promote_inbox_after_run(session, run)
 
@@ -2015,9 +2499,13 @@ class SubAgentManager:
         """本 workflow run 的结果 store（独立 subtree，grill 决策 1）。"""
         store = self._workflow_stores.get(workflow_id)
         if store is None:
-            store = WorkflowStore.for_workspace(
-                self.workspace_policy.workspace_root, workflow_id
-            )
+            factory = self.state_store_factory
+            if factory is not None and hasattr(factory, "workflow_store"):
+                store = factory.workflow_store(workflow_id)
+            else:
+                store = WorkflowStore.for_workspace(
+                    self.workspace_policy.workspace_root, workflow_id
+                )
             self._workflow_stores[workflow_id] = store
         return store
 
@@ -2033,9 +2521,22 @@ class SubAgentManager:
         trace: TraceRecorder,
     ) -> None:
         run.status = "failed"
-        run.reason = reason
+        restricted = bool(run.restricted or session.restricted or run.binding_id)
+        cleaned_reason = redact_text(str(reason))[0] if restricted else reason
+        if restricted:
+            run.reason = cleaned_reason
+            run.restricted = True
+            run.summary = self._safe_restricted_summary(run)
+            run.trace = self._sanitize_trace(trace)
+            session.messages = []
+            try:
+                self._protected_audit_failure(run, cleaned_reason)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            run.reason = reason
+            run.trace = trace.to_dict()
         run.finished_at = time.time()
-        run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
@@ -2051,9 +2552,15 @@ class SubAgentManager:
         if run.status in TERMINAL_RUN_STATUSES:
             return  # already terminal
         run.status = "cancelled"
+        restricted = bool(run.restricted or session.restricted or run.binding_id)
         run.reason = "cancelled"
         run.finished_at = time.time()
-        run.trace = trace.to_dict()
+        if restricted:
+            run.summary = self._safe_restricted_summary(run)
+            run.trace = self._sanitize_trace(trace)
+            session.messages = []
+        else:
+            run.trace = trace.to_dict()
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
@@ -2074,9 +2581,17 @@ class SubAgentManager:
         if run.status in TERMINAL_RUN_STATUSES:
             return  # already terminal
         run.status = "budget_exceeded"
-        run.reason = reason or f"budget exceeded ({dimension})"
+        restricted = bool(run.restricted or session.restricted or run.binding_id)
+        raw_reason = reason or f"budget exceeded ({dimension})"
+        run.reason = redact_text(str(raw_reason))[0] if restricted else raw_reason
         run.finished_at = time.time()
-        run.trace = trace.to_dict() if trace is not None else None
+        if restricted:
+            run.restricted = True
+            run.summary = self._safe_restricted_summary(run)
+            run.trace = self._sanitize_trace(trace) if trace is not None else None
+            session.messages = []
+        else:
+            run.trace = trace.to_dict() if trace is not None else None
         # Backfill cost summary (review M1): the run consumed real tokens even
         # though it never reached a normal completion, so the failure/cost
         # summary must reflect them for benchmark cost attribution.
@@ -2104,11 +2619,33 @@ class SubAgentManager:
         self._notify_run_terminal(session, run)
         self._promote_inbox_after_run(session, run)
 
+    def _protected_audit_failure(self, run: SubagentRunRecord, reason: str) -> None:
+        if not run.workflow_id:
+            return
+        try:
+            self._protected_store(run.workflow_id).write_json(
+                f"runs/{run.run_id}.audit.json",
+                {
+                    "schema_version": "deliberation.failure_audit.v1",
+                    "run_id": run.run_id,
+                    "status": run.status,
+                    "reason": redact_text(reason)[0],
+                    "restricted": True,
+                    "resumable": False,
+                },
+            )
+        except Exception:
+            pass
+
     def _snapshot_store(self) -> SubagentSnapshotStore:
         if self._snapshot_store_impl is None:
-            self._snapshot_store_impl = SubagentSnapshotStore.for_workspace(
-                self.workspace_policy.workspace_root
-            )
+            factory = self.state_store_factory
+            if factory is not None and hasattr(factory, "snapshot_store"):
+                self._snapshot_store_impl = factory.snapshot_store()
+            else:
+                self._snapshot_store_impl = SubagentSnapshotStore.for_workspace(
+                    self.workspace_policy.workspace_root
+                )
         return self._snapshot_store_impl
 
     def _write_checkpoint(
@@ -2122,6 +2659,24 @@ class SubAgentManager:
         the snapshot so a resumed run can still see what was exchanged even
         though the in-memory bus does not survive the run (design D5).
         """
+        if run.restricted or session.restricted or run.binding_id or session.binding_id:
+            # Restricted runs never leave a resumable checkpoint.  Write only a
+            # tiny protected audit record (no transcript/summary) when possible.
+            try:
+                self._write_protected_audit(
+                    run,
+                    {
+                        "schema_version": "deliberation.checkpoint_audit.v1",
+                        "run_id": run.run_id,
+                        "binding_id": run.binding_id or session.binding_id,
+                        "resumable": False,
+                        "status": run.status,
+                        "reason": redact_text(str(run.reason or ""))[0],
+                    },
+                )
+            except Exception:  # noqa: BLE001 - audit is best effort
+                pass
+            return
         try:
             store = self._snapshot_store()
             bus_summary = ""
@@ -2195,8 +2750,37 @@ class SubAgentManager:
         发起调用的模型自设且无上界校验，拿它当预算等于让被检视的子 agent 决定父 agent
         能收到多少。
         """
+        session = self._sessions.get(subagent_id)
+        is_restricted = bool(
+            run.restricted
+            or run.binding_id
+            or (session is not None and (session.restricted or session.binding_id))
+        )
         payload = {"subagent_id": subagent_id}
         payload.update(run.to_result_dict())
+        if is_restricted:
+            safe = self._safe_restricted_summary(run)
+            payload.update(
+                {
+                    "summary": safe,
+                    "bounded_summary": safe,
+                    "summary_full_chars": len(safe),
+                    "summary_truncated": False,
+                    "result_ref": None,
+                    "summary_ref": None,
+                    "transcript_ref": None,
+                    "artifact_refs": [],
+                    "restricted": True,
+                    "safe_projection": True,
+                    "reason": redact_text(str(payload.get("reason") or ""))[0] or None,
+                    "delib_report_ref": (
+                        f"artifact://workflow/{run.workflow_id}/delib.report"
+                        if run.workflow_id
+                        else None
+                    ),
+                }
+            )
+            return payload
         if not full_summary:
             text, truncated = _bounded_content(payload["summary"])
             payload["summary"] = text

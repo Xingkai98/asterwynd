@@ -1,0 +1,41 @@
+## 1. 规格与设计
+
+- [x] 1.1 创建 OpenSpec change、proposal、design 与受影响 capability 的 spec delta。
+- [x] 1.2 维护 `## Reference Implementation Research`（tier=full，记录调研依据与 design impact）。
+- [x] 1.3 在 `docs/openspec-change-backlog.md` 登记 active change。
+- [x] 1.4 同步 `openspec/specs/<capability>/spec.md` 的未归档 delta 与文档口径（归档时由 `/opsx:archive` 合并）。
+- [x] 1.5 检查文档影响并更新 `docs/deliberation.md`、README/README_EN 与配置示例。
+
+## 2. 纯核心与 Profile（P1a）
+
+- [x] 2.1 实现严格解析/规范化/稳定 ID/anchors 与 `ReplayBundle` 契约。
+- [x] 2.2 实现断言准入、证据分层/一次方向映射、冲突/少数派/待决/遗漏与决策投影/报告。
+- [x] 2.3 实现 `code_review`、`solution_design` profile packs 与 `document_review` 仅配置样例。
+- [x] 2.4 通过离线确定性、partial/insufficient/cancelled、绑定错配、likely_false、核心纯度与 profile 测试。
+- [x] 2.5 运行离线核心/profile 测试（`tests/deliberation/test_core_replay.py`、`test_profiles_offline.py`）。
+
+## 3. 最小运行时闭环（P1b）
+
+- [x] 3.1 实现 `RunBinding` / `BoundCollectHandler` / 绑定图编译与校验（动态 N、层化 gather、唯一 `out`）。
+- [x] 3.2 实现逐 run LLM 路由、受限 loop/工具白名单/mode ceiling、无隐藏聚合与预算预留。
+- [x] 3.3 实现 `StateStoreFactory`、受限写点/恢复闸、读取侧安全投影/拒绝与原件分库。
+- [x] 3.4 实现无模型 `finalize`、成本 entries 统计、manifest 最后发布与 `accounting_incomplete` 阻断。
+- [x] 3.5 通过运行时隔离、批次截止、取消/leased/orphaned、写失败、usage_missing 与幂等测试。
+
+## 4. 产品入口（P1c）
+
+- [x] 4.1 实现 `DeliberationService` / `DeliberationSupervisor` 与共享视图投影。
+- [x] 4.2 实现 CLI `deliberate run|show|list-profiles|replay` 与退出码。
+- [x] 4.3 实现主会话专属 Agent 工具四件套与权限拒绝。
+- [x] 4.4 实现 Web API/WS、workspace/鉴权/限流/并发边界与 `Deliberation` 前端标签页。
+- [x] 4.5 通过 CLI、工具、Web API/WS 与前端静态/JS 测试。
+
+## 5. 验证与审阅闭环
+
+- [x] 5.1 运行新增测试套件与修改区域回归测试。
+- [x] 5.2 运行全量 `uv run pytest -q`（在本环境使用可用 Python 解释器）。
+- [x] 5.3 运行至少一个 benchmark smoke 验证普通任务单 Agent 路径。
+- [x] 5.4 运行 OpenSpec strict validate。
+- [x] 5.5 运行瘦项目规则 checker（`scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`）。
+- [x] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`。
+- [ ] (post-merge) 1. 合入实现 PR 后归档 change 到 `openspec/changes/archive/YYYY-MM-DD-add-multi-agent-deliberation/`，从 backlog 移除并关闭关联 issue #357。

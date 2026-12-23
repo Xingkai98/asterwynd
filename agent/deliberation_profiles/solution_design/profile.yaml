@@ -1,0 +1,146 @@
+schema_version: deliberation.profile.v1
+id: solution_design
+version: "1.0.0"
+description: 实现方案设计：需求/约束/接口/依赖快照下的多案独立提出与条件推荐（零执行）
+input_adapter: requirements_bundle_v1
+input_schema: requirements_bundle_v1
+roles: [compatibility, extensibility, rollback]
+analyst_role: critic
+output_schema: claims_v1
+object_ref_schema: requirement_ref_v1
+object_text_reader: requirement_reader_v1
+search_scope: requirement_search_scope_v1
+object_kinds: [requirement, constraint, criterion, interface, dependency]
+categories: [compatibility, extensibility, rollback, performance, risk, acceptance, other]
+criteria: [hard_constraints, acceptance_criteria]
+impact_scale: [high, medium, low, unknown]
+dispositions: [recommended, conditionally_recommended, not_recommended, human_decision, pending_verification]
+debate_trigger_impacts: [high]
+evidence_capabilities:
+  - interface_lookup
+  - dependency_snapshot
+  - criteria_read
+  - exact_excerpt
+verification_rules:
+  - interface_existence_is_not_behavior_compatibility
+  - signature_must_be_checked_when_criterion_requires_it
+  - dependency_snapshot_predicates_only
+  - prototype_run_not_available
+conflict_rules:
+  - same_proposition_opposite_stance_candidate
+  - same_tier_evidence_conflict
+  - lower_tier_evidence_demoted_to_context
+report_template: solution_design_decision_v1
+role_prompts:
+  compatibility: solution_design.compatibility.v1
+  extensibility: solution_design.extensibility.v1
+  rollback: solution_design.rollback.v1
+  critic: solution_design.critic.v1
+analyst_prompt: solution_design.critic.v1
+claim_extension_schema:
+  type: object
+  properties:
+    option_id: {type: string}
+    criterion_id: {type: string}
+    assessment: {type: string, enum: [met, violated, unknown, not_applicable]}
+    mechanism_token: {type: string}
+    effect_token: {type: string}
+    prototype: {type: boolean}
+    prototype_status: {type: string, enum: [likely, unsubstantiated, not_run]}
+  additionalProperties: false
+option_extension_schema:
+  type: object
+  properties:
+    components: {type: array}
+    interfaces: {type: array}
+    data_flow: {type: array}
+    dependencies: {type: array}
+    rollout: {type: array}
+    rollback: {type: array}
+    migration_risks: {type: array}
+    acceptance: {type: array}
+    effort_band: {type: string}
+    unknowns: {type: array}
+    equivalent_to: {type: string}
+  additionalProperties: false
+defaults:
+  participants: 2
+  debate: false
+  participant_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
+  analyst_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
+limits:
+  max_claims: 12
+  max_options: 4
+  max_evidence_requests: 4
+  max_output_bytes: 65536
+  max_links: 24
+  max_group_members: 64
+decision_policy:
+  id: solution_design.evidence_first_v1
+  version: "1.0.0"
+  actions:
+    recommended: 列出满足的硬约束、证据与仍未知的效果；由人拍板
+    conditionally_recommended: 列出已满足与仍未知的硬约束、取舍前提与验证下一步
+    not_recommended: 列出导致不推荐的已证实硬约束违反证据，保留其他事实状态
+    human_decision: 展示取舍双方、假设、判别用例与需人指定的优先级
+    pending_verification: 列出补证动作；原型/可行性未经执行不得标已验证
+  fallback: pending_verification
+  human_disposition: human_decision
+  grants: []
+  evidence_rules:
+    - id: solution_design.signature_matches.v1
+      check_id: interface_lookup
+      predicate: signature_matches
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true, verified_false]
+    - id: solution_design.interface_exists.cell.v1
+      check_id: interface_lookup
+      predicate: interface_exists
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true]
+      criterion_check_ids: [interface_exists, interface_lookup]
+    - id: solution_design.dependency_present.v1
+      check_id: dependency_snapshot
+      predicate: dependency_present
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true, verified_false]
+    - id: solution_design.dependency_absent.v1
+      check_id: dependency_snapshot
+      predicate: dependency_absent
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true, verified_false]
+  recommendation_rules:
+    - id: solution_design.no_feasible_solution.v1
+      when: {type: all_options_hard_violated}
+      verdict: no_feasible_solution
+      text: 所有候选均被受信证据证实违反硬约束，无可行解；保留约束证据并由人处理。
+      requires_complete: true
+    - id: solution_design.missing_independent_alternative.v1
+      when: {type: no_independent_alternative}
+      verdict: missing_independent_alternative
+      text: 缺少独立备选：候选实质相同或不足两案；不人为捏造差异，不强行选胜者。
+      requires_complete: true
+    - id: solution_design.unresolved_tradeoff.v1
+      when: {type: unresolved_tradeoff}
+      verdict: tradeoff_requires_human_decision
+      text: 存在未决取舍、影响或范围冲突；需人指定优先级并确认可接受上限，暂不选胜者。
+      requires_complete: true
+    - id: solution_design.hard_constraint_unknown.v1
+      when: {type: any_hard_unknown}
+      verdict: conditionally_recommended
+      text: 仍有硬约束未获受信证据核对（unknown），仅能条件推荐；请先补证或由人决定。
+      requires_complete: true
+    - id: solution_design.hard_constraint_violated.v1
+      when: {type: any_option_hard_violated}
+      verdict: not_recommended
+      text: 存在候选被受信证据证实违反硬约束，该候选不推荐；其余候选仍需比较取舍。
+      requires_complete: true
+    - id: solution_design.conditional_after_hard_checks.v1
+      when: {type: all_hard_met}
+      verdict: conditionally_recommended
+      text: 硬约束已核对满足；未执行的运行效果与原型结论不作已验证声明，待确认优先级与取舍前提。
+      requires_complete: true

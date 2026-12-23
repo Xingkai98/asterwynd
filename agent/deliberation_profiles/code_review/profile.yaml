@@ -1,0 +1,138 @@
+schema_version: deliberation.profile.v1
+id: code_review
+version: "1.0.0"
+description: 离线代码审阅：快照 + 既有受信 CI/测试记录 + 零执行确定性检查器
+input_adapter: pr_snapshot_v1
+input_schema: pr_snapshot_bundle_v1
+roles: [correctness, regression, security, performance]
+analyst_role: critic
+output_schema: claims_v1
+object_ref_schema: code_span_v1
+object_text_reader: code_span_reader_v1
+search_scope: code_snapshot_search_v1
+object_kinds: [file, hunk, symbol, call, import, config_key, criterion]
+categories: [correctness, security, performance, maintainability, tests, requirements, other]
+criteria: [hard_constraints, acceptance_criteria]
+impact_scale: [critical, high, medium, low, info, unknown]
+dispositions: [must_fix, suggest_fix, human_decision, verified_ignorable, pending_verification]
+debate_trigger_impacts: [critical, high]
+evidence_capabilities:
+  - snapshot_quote
+  - symbol_definition
+  - call_site_reachable
+  - diff_attribution
+  - test_report_import
+  - ci_record_import
+  - criteria_read
+verification_rules:
+  - exact_quote
+  - digest_match
+  - symbol_definition
+  - call_site_reachability_is_indirect
+  - diff_attribution
+  - imported_test_report_bound_to_head
+conflict_rules:
+  - same_proposition_opposite_stance_candidate
+  - same_tier_evidence_conflict
+  - lower_tier_evidence_demoted_to_context
+grouping_policy: code_review.root_cause_display_v1
+report_template: code_review_decision_v1
+verified_material_sources: [test_report_import, ci_record_import]
+role_prompts:
+  correctness: code_review.correctness.v1
+  regression: code_review.regression.v1
+  security: code_review.security.v1
+  performance: code_review.performance.v1
+  critic: code_review.critic.v1
+analyst_prompt: code_review.critic.v1
+claim_extension_schema:
+  type: object
+  properties:
+    path: {type: string}
+    old_path: {type: string}
+    side: {type: string, enum: [old, new]}
+    hunk_id: {type: string}
+    symbol: {type: string}
+    changed_lines: {type: array, items: {type: integer}}
+    introduced: {type: string, enum: ["yes", "no", unknown]}
+    failure_condition: {type: string}
+    expected: {type: string}
+    actual: {type: string}
+    test_refs: {type: array, items: {type: string}}
+    fix_hint: {type: string}
+    mechanism_token: {type: string}
+    effect_token: {type: string}
+    assessment: {type: string, enum: [met, violated, unknown, not_applicable]}
+  additionalProperties: false
+defaults:
+  participants: 2
+  debate: false
+  participant_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
+  analyst_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
+limits:
+  max_claims: 12
+  max_options: 1
+  max_evidence_requests: 4
+  max_output_bytes: 65536
+  max_links: 24
+  max_group_members: 64
+decision_policy:
+  id: code_review.evidence_first_v1
+  version: "1.0.0"
+  actions:
+    must_fix: 列出所用规则、证据和未决后果，由人决定是否阻断
+    suggest_fix: 列出补证动作，重大 likely 标优先复核
+    human_decision: 展示双方、分歧假设和最小判别动作
+    verified_ignorable: 明示被证伪的具体断言、范围与证据，保留原异议
+    pending_verification: 列出缺证原因与验证下一步，不作审批
+  fallback: pending_verification
+  human_disposition: human_decision
+  grants:
+    - id: code_review.must_fix.contract_failure.v1
+      disposition: must_fix
+      check_id: test_report_import
+      predicate: contract_case_failed
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true]
+      required_conditions:
+        - type: any_of
+          conditions:
+            - {type: impact_in, values: [critical, high]}
+            - {type: criterion_priority_in, values: [hard]}
+        - type: verified_assertion_in_claim
+          predicate: change_introduced
+          expected: holds
+    - id: code_review.suggest_fix.contract_failure.v1
+      disposition: suggest_fix
+      check_id: test_report_import
+      predicate: contract_case_failed
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_true]
+      required_conditions:
+        - type: verified_assertion_in_claim
+          predicate: change_introduced
+          expected: holds
+    - id: code_review.suggest_fix.repeated_query.v1
+      disposition: suggest_fix
+      check_id: call_site_reachable
+      predicate: repeated_query_on_path
+      role: finding
+      expected: holds
+      allowed_verifications: [likely_true]
+      required_conditions:
+        - type: verified_assertion_in_claim
+          predicate: change_introduced
+          expected: holds
+    - id: code_review.verified_ignorable.refuted_finding.v1
+      disposition: verified_ignorable
+      check_id: test_report_import
+      predicate: contract_case_failed
+      role: finding
+      expected: holds
+      allowed_verifications: [verified_false]
+      required_conditions:
+        - type: no_unresolved_roles
+          roles: [finding, consequence]
+  recommendation_rules: []

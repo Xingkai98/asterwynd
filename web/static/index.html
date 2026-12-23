@@ -20,6 +20,7 @@
       <!-- 用户态能力：不放 debug 门禁（D2） -->
       <button class="tab" data-tab="group" id="group-tab">Group</button>
       <button class="tab" data-tab="bots" id="bots-tab">Bots</button>
+      <button class="tab" data-tab="deliberation" id="deliberation-tab">Deliberation</button>
       <button class="tab" data-tab="workflow" id="workflow-tab" hidden>Workflow</button>
       <button class="tab" data-tab="debug" id="debug-tab" style="display:none">Debug</button>
     </nav>
@@ -307,6 +308,56 @@
       <div id="group-dialog" class="group-dialog" hidden role="dialog" aria-modal="true"></div>
     </section>
 
+    <!-- Deliberation View (issue #357 P1; read-only multi-agent discussion) -->
+    <section id="deliberation-view" class="view">
+      <div class="delib-layout">
+        <aside class="delib-sidebar">
+          <div class="delib-sidebar-header">
+            <span>Deliberations</span>
+            <button id="delib-refresh-btn" type="button" class="delib-small-btn">刷新</button>
+          </div>
+          <div class="delib-filters">
+            <select id="delib-workspace-select" aria-label="Deliberation workspace"></select>
+            <select id="delib-status-filter" aria-label="Deliberation status filter">
+              <option value="">全部状态</option>
+              <option value="complete">complete</option>
+              <option value="partial">partial</option>
+              <option value="insufficient">insufficient</option>
+              <option value="cancelled">cancelled</option>
+              <option value="running">running</option>
+              <option value="orphaned">orphaned</option>
+            </select>
+          </div>
+          <div id="delib-list" class="delib-list"><div class="delib-empty">加载中…</div></div>
+        </aside>
+        <main class="delib-main">
+          <div id="delib-detail-header" class="delib-detail-header">
+            <div class="delib-placeholder">选择左侧一次审议查看只读报告（不自动改动代码或合并 PR）。</div>
+          </div>
+          <div id="delib-detail-body" class="delib-detail-body" hidden>
+            <div class="delib-header-badges" id="delib-header-badges"></div>
+            <div class="delib-denominators" id="delib-denominators"></div>
+            <div class="delib-participants" id="delib-participants"></div>
+            <div class="delib-actions">
+              <button id="delib-cancel-btn" type="button" class="delib-small-btn danger">取消</button>
+              <button id="delib-export-md-btn" type="button" class="delib-small-btn">复制 Markdown</button>
+              <button id="delib-download-json-btn" type="button" class="delib-small-btn">下载 JSON</button>
+            </div>
+            <div class="delib-subtabs" role="tablist">
+              <button type="button" class="delib-subtab active" data-delib-subtab="report">报告</button>
+              <button type="button" class="delib-subtab" data-delib-subtab="opinions">观点对比</button>
+              <button type="button" class="delib-subtab" data-delib-subtab="conflicts">冲突与少数派</button>
+              <button type="button" class="delib-subtab" data-delib-subtab="evidence">证据</button>
+              <button type="button" class="delib-subtab" data-delib-subtab="trace">Trace</button>
+              <button type="button" class="delib-subtab" data-delib-subtab="cost">成本</button>
+            </div>
+            <div id="delib-report-controls" class="delib-report-controls"></div>
+            <div id="delib-content" class="delib-content"></div>
+          </div>
+        </main>
+      </div>
+    </section>
+
     <section id="debug-view" class="view">
       <div id="timeline-panel" class="timeline-panel">
         <div class="timeline-panel-header">
@@ -333,6 +384,7 @@
 <script src="/static/group.js?v=3"></script>
 <script src="/static/bots_model.js?v=1"></script>
 <script src="/static/bots.js?v=1"></script>
+<script src="/static/deliberation.js?v=1"></script>
 <script src="/static/debug.js?v=6"></script>
 </body>
 </html>

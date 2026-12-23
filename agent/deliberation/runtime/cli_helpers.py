@@ -1,0 +1,152 @@
+"""Helpers shared by the Typer ``asterwynd deliberate`` commands."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+from agent.deliberation.canonical import canonical_json, strict_json_loads
+from agent.deliberation.parse import parse_replay_bundle
+from agent.deliberation.render import render
+from agent.deliberation.replay import replay
+from agent.deliberation.runtime.errors import DeliberationError, error_exit_code
+from agent.deliberation.runtime.report_md import render_report_markdown
+from agent.deliberation.runtime.service import DeliberationService
+from agent.deliberation.runtime.views import sanitize_external
+from agent.artifact_store import atomic_write
+
+
+def exit_code_for_completeness(completeness: str | None) -> int:
+    mapping = {
+        "complete": 0,
+        "partial": 3,
+        "insufficient": 4,
+        "cancelled": 130,
+    }
+    return mapping.get(str(completeness or ""), 4)
+
+
+def error_code_for_exception(exc: DeliberationError) -> int:
+    if exc.exit_code is not None:
+        return int(exc.exit_code)
+    return int(error_exit_code(exc.code))
+
+
+def format_error(exc: DeliberationError, *, as_json: bool = False) -> str:
+    data = exc.to_dict()
+    data["exit_code"] = error_code_for_exception(exc)
+    if as_json:
+        return json.dumps(data, ensure_ascii=False, sort_keys=True)
+    return f"Error [{data['error_code']}]: {data['message']}"
+
+
+def run_and_wait(
+    service: DeliberationService,
+    request: Any,
+    *,
+    workflow_id: str | None = None,
+    resolve_model: Any = None,
+    manager: Any = None,
+    registry: Any = None,
+) -> Any:
+    """Run one deliberation to terminal inside a fresh event loop."""
+
+    async def _inner():
+        handle = service.start(
+            request,
+            registry=registry,
+            manager=manager,
+            resolve_model=resolve_model,
+            workflow_id=workflow_id,
+        )
+        try:
+            return await service.wait(handle.workflow_id)
+        finally:
+            await service.shutdown()
+
+    return asyncio.run(_inner())
+
+
+def load_replay_bundle(path: str | Path) -> Any:
+    bundle_path = Path(path)
+    try:
+        stat = bundle_path.stat()
+    except OSError as exc:
+        raise DeliberationError(
+            "bundle_unreadable", f"cannot read bundle {bundle_path}: {exc}", exit_code=2
+        ) from exc
+    if stat.st_size > 32 * 1024 * 1024:
+        raise DeliberationError("bundle_too_large", "replay bundle exceeds 32 MiB", exit_code=2)
+    try:
+        text = bundle_path.read_text(encoding="utf-8")
+        raw = strict_json_loads(text)
+    except Exception as exc:  # noqa: BLE001
+        raise DeliberationError(
+            "invalid_bundle", f"bundle parse error: {exc}", exit_code=2
+        ) from exc
+    try:
+        return parse_replay_bundle(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise DeliberationError(
+            "invalid_bundle", f"bundle schema error: {exc}", exit_code=2
+        ) from exc
+
+
+def replay_to_report(bundle: Any) -> dict[str, Any]:
+    decisions = replay(bundle)
+    report = render(decisions, bundle.policy)
+    data = report.to_dict()
+    data["offline_replay"] = {
+        "mode": "offline_replay",
+        "bundle_schema_version": bundle.schema_version,
+        "published_as_workflow": False,
+        "model_calls_made": 0,
+    }
+    return data
+
+
+def _check_out_path(path: Path) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate).absolute()
+    current = Path(candidate.anchor or "/")
+    for part in candidate.parts[1:]:
+        current = current / part
+        if current.exists() and current.is_symlink():
+            raise DeliberationError(
+                "invalid_output_path",
+                f"output path traverses a symlink: {current}",
+                exit_code=2,
+            )
+    return candidate
+
+
+def write_replay_output(report: Mapping[str, Any], out_path: str | Path | None, *, format: str = "json") -> str | None:
+    if out_path is None:
+        return None
+    target = _check_out_path(Path(out_path))
+    safe = sanitize_external(report)
+    if format == "markdown":
+        text = render_report_markdown(safe, decisions=None, accounting=safe.get("accounting_status"))
+    else:
+        text = json.dumps(safe, ensure_ascii=False, sort_keys=True, indent=2)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target, text)
+    except OSError as exc:
+        raise DeliberationError(
+            "persistence_error", f"cannot write replay output {target}: {exc}", exit_code=4
+        ) from exc
+    return str(target)
+
+
+__all__ = [
+    "error_code_for_exception",
+    "exit_code_for_completeness",
+    "format_error",
+    "load_replay_bundle",
+    "replay_to_report",
+    "run_and_wait",
+    "write_replay_output",
+]

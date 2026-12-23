@@ -320,6 +320,13 @@ function showView(viewName) {
   }
   const workflowViewEl = document.getElementById('workflow-view');
   if (workflowViewEl) workflowViewEl.classList.toggle('active', viewName === 'workflow');
+  const delibViewEl = document.getElementById('deliberation-view');
+  if (delibViewEl) delibViewEl.classList.toggle('active', viewName === 'deliberation');
+  if (viewName === 'deliberation' && window.AsterwyndDeliberation) {
+    window.AsterwyndDeliberation.render();
+  } else if (viewName !== 'deliberation' && window.AsterwyndDeliberation && window.AsterwyndDeliberation.onHide) {
+    window.AsterwyndDeliberation.onHide();
+  }
   document.getElementById('debug-view').classList.toggle('active', viewName === 'debug');
   if (window.AsterwyndWorkflow) {
     // G4/G8：本地计时器只在 Workflow 视图可见时跑——图不可见时每秒重绘纯属浪费，
@@ -2440,6 +2447,9 @@ async function init() {
     }
   } else {
     showHub();
+  }
+  if (urlParams.get('tab') === 'deliberation') {
+    showView('deliberation');
   }
 }
 

@@ -74,6 +74,13 @@ class WorkflowBudget:
         #: 记账累加器（Q6 方案 B：由 loop 层的每次 LLM 调用驱动）。
         self.tokens = 0
         self.cost_usd = 0.0
+        #: In-flight worst-case reservations made before each real LLM call.
+        #: Released after the call completes/cancels; actual usage is added by
+        #: ``record_llm_call`` through the loop path.
+        self.reserved_tokens = 0
+        self.reserved_cost_usd = 0.0
+        self._call_reservations: dict[str, tuple[int, float]] = {}
+        self._call_reservation_seq = 0
 
     # -- 记账 ---------------------------------------------------------------
 
@@ -112,15 +119,47 @@ class WorkflowBudget:
         ``0`` 表示该维度不限（Q11）。``runs`` 由调度器传入（复用 ``self._runs``，
         Q4），本类不自己计数。
         """
-        if self.max_tokens and self.tokens > self.max_tokens:
+        if self.max_tokens and self.tokens + self.reserved_tokens > self.max_tokens:
             return "tokens"
-        if self.max_cost_usd and self.cost_usd > self.max_cost_usd:
+        if self.max_cost_usd and self.cost_usd + self.reserved_cost_usd > self.max_cost_usd:
             return "cost_usd"
         if self.max_runs and runs > self.max_runs:
             return "runs"
         if self.max_wall_time_s and self.wall_time_s(now=now) > self.max_wall_time_s:
             return "wall_time_s"
         return None
+
+    def reserve_call(self, *, tokens: int, cost_usd: float) -> str:
+        """Reserve worst-case in-flight tokens/cost for one LLM call."""
+        tokens = max(int(tokens), 0)
+        cost = max(float(cost_usd), 0.0)
+        if self.max_tokens and self.tokens + self.reserved_tokens + tokens > self.max_tokens:
+            raise WorkflowBudgetExceeded(
+                "tokens", self.tokens + self.reserved_tokens + tokens, self.max_tokens
+            )
+        if self.max_cost_usd and self.cost_usd + self.reserved_cost_usd + cost > self.max_cost_usd:
+            raise WorkflowBudgetExceeded(
+                "cost_usd",
+                self.cost_usd + self.reserved_cost_usd + cost,
+                self.max_cost_usd,
+            )
+        self._call_reservation_seq += 1
+        rid = f"call-res-{self._call_reservation_seq}"
+        self._call_reservations[rid] = (tokens, cost)
+        self.reserved_tokens += tokens
+        self.reserved_cost_usd += cost
+        return rid
+
+    def release_call(self, reservation_id: str | None) -> None:
+        """Release an in-flight reservation on success, error or cancellation."""
+        if not reservation_id:
+            return
+        entry = self._call_reservations.pop(reservation_id, None)
+        if entry is None:
+            return
+        tokens, cost = entry
+        self.reserved_tokens = max(self.reserved_tokens - tokens, 0)
+        self.reserved_cost_usd = max(self.reserved_cost_usd - cost, 0.0)
 
     def reserve_runs(self, runs_used: int) -> None:
         """派发前预扣 runs 维度（Q4：复用调度器的唯一计数器）。
@@ -137,11 +176,20 @@ class WorkflowBudget:
     def dimensions(self, *, runs: int, now: float | None = None) -> dict:
         """四维度 ``{limit, used}`` 快照（D7 的 ``budget.dimensions``）。"""
         return {
-            "tokens": {"limit": self.max_tokens, "used": self.tokens},
-            "cost_usd": {
-                "limit": self.max_cost_usd,
-                "used": round(self.cost_usd, 9),
-            },
+            "tokens": (
+                {"limit": self.max_tokens, "used": self.tokens, "reserved": self.reserved_tokens}
+                if self.reserved_tokens
+                else {"limit": self.max_tokens, "used": self.tokens}
+            ),
+            "cost_usd": (
+                {
+                    "limit": self.max_cost_usd,
+                    "used": round(self.cost_usd, 9),
+                    "reserved": round(self.reserved_cost_usd, 9),
+                }
+                if self.reserved_cost_usd
+                else {"limit": self.max_cost_usd, "used": round(self.cost_usd, 9)}
+            ),
             "runs": {"limit": self.max_runs, "used": runs},
             "wall_time_s": {
                 "limit": self.max_wall_time_s,

@@ -1,0 +1,27 @@
+# Asterwynd deliberation deployment configuration (excerpt)
+# Put this block under the top-level `deliberation:` key of asterwynd.yaml.
+deliberation:
+  tools:
+    enabled: false          # Agent tools are main-session-only and off by default
+    require_owner_enable: true
+  web:
+    enabled: false          # Web tab/API/WS off by default
+    host: 127.0.0.1         # loopback by default; non-loopback requires auth token + rate limit
+    auth_required_on_non_loopback: true
+    auth_token_env: ASTERWYND_DELIBERATION_TOKEN
+    per_workspace_concurrency: 1
+    rate_limit_per_min: 6
+  input_roots:
+    - ./inputs
+  # state_root: /var/tmp/asterwynd-state
+  # profile_dir: ./configs/deliberation/profiles
+  models:
+    - {key: M_A, provider: openai, model: MODEL_A, family: unknown, context_window: 128000, price_source: table_v1}
+    - {key: M_B, provider: anthropic, model: MODEL_B, family: unknown, context_window: 200000, price_source: table_v1}
+    - {key: M_C, provider: anthropic, model: MODEL_C, family: unknown, context_window: 200000, price_source: table_v1}
+  limits:
+    max_participants: 8
+    max_total_cost_usd: 3.0
+    max_total_runs: 8
+    max_wall_time_s: 600
+    max_concurrent_deliberations: 2

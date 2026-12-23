@@ -187,6 +187,15 @@ def create_app(
     )
     app.state.team_service = team_service
     app.state.room_bus = room_bus
+    # Deliberation Web entry (issue #357): disabled by default, loopback/auth
+    # bounded, per-workspace allowlist + concurrency/rate limits; read-only
+    # report views only (no approve/apply/merge routes).
+    from web.deliberation import register_deliberation_routes
+
+    deliberation_manager = register_deliberation_routes(
+        app, session_manager=session_manager, config=config
+    )
+    app.state.deliberation_manager = deliberation_manager
 
     # Mount static files at /static
     if STATIC_DIR.exists():

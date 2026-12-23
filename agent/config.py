@@ -627,6 +627,58 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 @dataclass(frozen=True)
+class DeliberationToolsConfig:
+    """Agent-tool entry switch for deliberation (default off)."""
+    enabled: bool = False
+    require_owner_enable: bool = True
+
+
+@dataclass(frozen=True)
+class DeliberationWebConfig:
+    """Web entry switch and safety bounds for deliberation (default off)."""
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    auth_required_on_non_loopback: bool = True
+    per_workspace_concurrency: int = 1
+    rate_limit_per_min: int = 6
+    auth_token_env: str = "ASTERWYND_DELIBERATION_TOKEN"
+
+
+@dataclass(frozen=True)
+class DeliberationModelConfig:
+    """One deployment allow-list model key for deliberation."""
+    key: str
+    provider: str
+    model: str
+    family: str = "unknown"
+    context_window: int = 128000
+    price_source: str = "table_v1"
+
+
+@dataclass(frozen=True)
+class DeliberationLimitsConfig:
+    """Deployment-side independent upper bounds for deliberation."""
+    max_participants: int = 8
+    max_total_cost_usd: float | None = None
+    max_total_runs: int = 8
+    max_wall_time_s: float = 600.0
+    max_concurrent_deliberations: int = 2
+    max_total_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class DeliberationConfig:
+    """Deployment/session-fixed deliberation scope configuration."""
+    tools: DeliberationToolsConfig = field(default_factory=DeliberationToolsConfig)
+    web: DeliberationWebConfig = field(default_factory=DeliberationWebConfig)
+    input_roots: tuple[Path, ...] = ()
+    state_root: Path | None = None
+    profile_dir: Path | None = None
+    models: tuple[DeliberationModelConfig, ...] = ()
+    limits: DeliberationLimitsConfig = field(default_factory=DeliberationLimitsConfig)
+
+
+@dataclass(frozen=True)
 class AsterwyndConfig:
     path: Path | None = None
     agent: AgentConfig = field(default_factory=AgentConfig)
@@ -645,6 +697,7 @@ class AsterwyndConfig:
     cost_budget: CostBudgetConfig = field(default_factory=CostBudgetConfig)
     supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
     triggers: TriggersConfig = field(default_factory=TriggersConfig)
+    deliberation: DeliberationConfig = field(default_factory=DeliberationConfig)
 
     def __post_init__(self) -> None:
         if not self.modes:
@@ -790,6 +843,9 @@ def _load_yaml_config(
         ),
         triggers=_parse_triggers_config(
             _require_section(raw, "triggers", path, "triggers"), path
+        ),
+        deliberation=_parse_deliberation_config(
+            _require_section(raw, "deliberation", path, "deliberation"), path
         ),
     )
 
@@ -2299,6 +2355,204 @@ def _parse_aggregation(raw: Any, path: Path) -> AggregationConfig:
         token_budgets=AggregationTokenBudgetsConfig(
             leaf=leaf, shard=shard, domain=domain, root=root
         ),
+    )
+
+
+def _parse_deliberation_config(raw: Any, path: Path) -> DeliberationConfig:
+    mapping = _expect_mapping(raw, path, "deliberation")
+    allowed = {
+        "tools", "web", "input_roots", "state_root", "profile_dir",
+        "models", "limits",
+    }
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ConfigError(f"{path}: unknown deliberation field(s): {', '.join(unknown)}")
+    base = path.parent
+
+    tools_raw = _require_section(mapping, "tools", path, "deliberation.tools")
+    tools_unknown = sorted(set(tools_raw) - {"enabled", "require_owner_enable"})
+    if tools_unknown:
+        raise ConfigError(f"{path}: unknown deliberation.tools field(s): {', '.join(tools_unknown)}")
+    tools = DeliberationToolsConfig(
+        enabled=_parse_bool(tools_raw.get("enabled", False), path, "deliberation.tools.enabled"),
+        require_owner_enable=_parse_bool(
+            tools_raw.get("require_owner_enable", True),
+            path,
+            "deliberation.tools.require_owner_enable",
+        ),
+    )
+
+    web_raw = _require_section(mapping, "web", path, "deliberation.web")
+    web_allowed = {
+        "enabled", "host", "auth_required_on_non_loopback",
+        "per_workspace_concurrency", "rate_limit_per_min", "auth_token_env",
+    }
+    web_unknown = sorted(set(web_raw) - web_allowed)
+    if web_unknown:
+        raise ConfigError(f"{path}: unknown deliberation.web field(s): {', '.join(web_unknown)}")
+    host = web_raw.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host.strip():
+        raise ConfigError(f"{path}: deliberation.web.host must be a non-empty string")
+    web = DeliberationWebConfig(
+        enabled=_parse_bool(web_raw.get("enabled", False), path, "deliberation.web.enabled"),
+        host=host.strip(),
+        auth_required_on_non_loopback=_parse_bool(
+            web_raw.get("auth_required_on_non_loopback", True),
+            path,
+            "deliberation.web.auth_required_on_non_loopback",
+        ),
+        per_workspace_concurrency=_parse_positive_int_field(
+            web_raw.get("per_workspace_concurrency", 1),
+            "deliberation.web.per_workspace_concurrency",
+            path=path,
+        ),
+        rate_limit_per_min=_parse_positive_int_field(
+            web_raw.get("rate_limit_per_min", 6),
+            "deliberation.web.rate_limit_per_min",
+            path=path,
+        ),
+        auth_token_env=_parse_optional_string(
+            web_raw.get("auth_token_env", "ASTERWYND_DELIBERATION_TOKEN"),
+            path,
+            "deliberation.web.auth_token_env",
+        ) or "ASTERWYND_DELIBERATION_TOKEN",
+    )
+
+    def _safe_rel_path(raw_value: Any, field: str) -> Path:
+        text = _parse_optional_string(raw_value, path, field)
+        if text is None:
+            raise ConfigError(f"{path}: {field} must be a non-empty path")
+        candidate = Path(os.path.expandvars(text)).expanduser()
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        return candidate.resolve()
+
+    input_roots: list[Path] = []
+    raw_roots = mapping.get("input_roots", [])
+    if raw_roots is None or not isinstance(raw_roots, list):
+        raise ConfigError(f"{path}: deliberation.input_roots must be a list of paths")
+    for item in raw_roots:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{path}: deliberation.input_roots entries must be non-empty strings")
+        candidate = Path(os.path.expandvars(item.strip())).expanduser()
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        resolved = candidate.resolve()
+        if resolved not in input_roots:
+            input_roots.append(resolved)
+
+    state_root = None
+    if mapping.get("state_root") is not None:
+        state_root = _safe_rel_path(mapping.get("state_root"), "deliberation.state_root")
+    profile_dir = None
+    if mapping.get("profile_dir") is not None:
+        profile_dir = _safe_rel_path(mapping.get("profile_dir"), "deliberation.profile_dir")
+
+    models: list[DeliberationModelConfig] = []
+    raw_models = mapping.get("models", [])
+    if raw_models is None or not isinstance(raw_models, list):
+        raise ConfigError(f"{path}: deliberation.models must be a list")
+    seen_keys: set[str] = set()
+    known_providers = {"openai", "anthropic"}
+    for index, item in enumerate(raw_models):
+        item_path = f"deliberation.models[{index}]"
+        model_map = _expect_mapping(item, path, item_path)
+        allowed_model = {
+            "key", "provider", "model", "family", "context_window", "price_source",
+        }
+        unknown_model = sorted(set(model_map) - allowed_model)
+        if unknown_model:
+            raise ConfigError(
+                f"{path}: unknown {item_path} field(s): {', '.join(unknown_model)}"
+            )
+        key = _parse_optional_string(model_map.get("key"), path, f"{item_path}.key")
+        provider = _parse_optional_string(model_map.get("provider"), path, f"{item_path}.provider")
+        model_name = _parse_optional_string(model_map.get("model"), path, f"{item_path}.model")
+        if not key or not provider or not model_name:
+            raise ConfigError(f"{path}: {item_path} requires key, provider and model")
+        if key in seen_keys:
+            raise ConfigError(f"{path}: duplicate deliberation model key {key!r}")
+        seen_keys.add(key)
+        if provider not in known_providers:
+            raise ConfigError(
+                f"{path}: unknown provider {provider!r} for model key {key!r}"
+            )
+        family = model_map.get("family", "unknown")
+        if not isinstance(family, str) or not family.strip():
+            raise ConfigError(f"{path}: {item_path}.family must be a non-empty string")
+        context_window = _validate_positive_int(
+            model_map.get("context_window", 128000),
+            f"{item_path}.context_window",
+            path=path,
+        )
+        price_source = _parse_optional_string(
+            model_map.get("price_source", "table_v1"), path, f"{item_path}.price_source"
+        ) or "table_v1"
+        models.append(
+            DeliberationModelConfig(
+                key=key,
+                provider=provider,
+                model=model_name,
+                family=family.strip() or "unknown",
+                context_window=context_window,
+                price_source=price_source,
+            )
+        )
+
+    limits_raw = _require_section(mapping, "limits", path, "deliberation.limits")
+    limits_allowed = {
+        "max_participants", "max_total_cost_usd", "max_total_runs",
+        "max_wall_time_s", "max_concurrent_deliberations", "max_total_tokens",
+    }
+    limits_unknown = sorted(set(limits_raw) - limits_allowed)
+    if limits_unknown:
+        raise ConfigError(
+            f"{path}: unknown deliberation.limits field(s): {', '.join(limits_unknown)}"
+        )
+    max_cost_raw = limits_raw.get("max_total_cost_usd")
+    max_cost = None
+    if max_cost_raw is not None:
+        max_cost = _parse_positive_float(
+            max_cost_raw, "deliberation.limits.max_total_cost_usd", path=path
+        )
+    max_tokens_raw = limits_raw.get("max_total_tokens")
+    max_tokens = None
+    if max_tokens_raw is not None:
+        max_tokens = _validate_positive_int(
+            max_tokens_raw, "deliberation.limits.max_total_tokens", path=path
+        )
+    limits = DeliberationLimitsConfig(
+        max_participants=_parse_positive_int_field(
+            limits_raw.get("max_participants", 8),
+            "deliberation.limits.max_participants",
+            path=path,
+        ),
+        max_total_cost_usd=max_cost,
+        max_total_runs=_parse_positive_int_field(
+            limits_raw.get("max_total_runs", 8),
+            "deliberation.limits.max_total_runs",
+            path=path,
+        ),
+        max_wall_time_s=_parse_positive_float(
+            limits_raw.get("max_wall_time_s", 600.0),
+            "deliberation.limits.max_wall_time_s",
+            path=path,
+        ),
+        max_concurrent_deliberations=_parse_positive_int_field(
+            limits_raw.get("max_concurrent_deliberations", 2),
+            "deliberation.limits.max_concurrent_deliberations",
+            path=path,
+        ),
+        max_total_tokens=max_tokens,
+    )
+    return DeliberationConfig(
+        tools=tools,
+        web=web,
+        input_roots=tuple(input_roots),
+        state_root=state_root,
+        profile_dir=profile_dir,
+        models=tuple(models),
+        limits=limits,
     )
 
 

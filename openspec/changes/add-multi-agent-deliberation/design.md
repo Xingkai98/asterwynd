@@ -1,0 +1,73 @@
+# Design: add-multi-agent-deliberation
+
+## Context
+
+issue #357 v8 方案要求把“多模型审阅/方案设计”从一次性提示词变成可回放、可核验、逐条可追溯的通用审议框架。实现基线为 `81658a5b`。本仓库已有 Workflow DSL/调度器、SubAgentManager、AgentLoop、CostLedger、WorkflowStore 和受控工具权限；本 change 复用这些基础设施，并在其上增加纯核心与受限运行层，避免另起第二套运行协议。
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- 提供领域无关的纯核心：严格契约解析、稳定 ID、断言准入、证据分层/一次方向映射、议题与分组、冲突/少数派/待决、声明式决策投影与报告；`replay`/`render` 无模型、无 IO/时钟/网络。
+- 提供两个完整应用 profile（`code_review`、`solution_design`）与仅配置的 `document_review` 解耦样例。
+- 复用 workflow DSL 执行显式启用的动态 N 路只读审阅（默认 N=2），至多一次 analyst run，复用同一 manager 执行许可/账本，不污染 `manager.llm`，隐式聚合零模型调用。
+- 提供非阻塞 `DeliberationService` + `DeliberationSupervisor`：租约/心跳、取消/批次截止、幂等无模型 finalize、manifest 最后发布、必要件失败 `persistence_error`。
+- 提供默认关闭的 CLI、主会话专属 Agent 工具、Web API/WS + Deliberation 标签页；三入口共享只读安全投影与三项分母，绝不暴露原件或自动改代码/合并 PR。
+
+**Non-Goals:**
+
+- 不实现 Phase 2：定向 debate、现场沙箱/原型执行、大规模召回优化、第三方 Python 插件、自动改代码、PR 评论/审批替代。
+- 不把 deliberation 配方加入通用 `RunWorkflow` 模板/资产入口；不修改 `workflow.v1` 公共节点 schema。
+- 不引入新 Web 框架或第三方 profile 运行时。
+
+## Decisions
+
+### Decision 1: 纯核心与领域 profile 解耦
+
+`agent/deliberation/` 仅包含通用模型、解析/规范化、断言/证据绑定、决策投影与报告；不导入 profile/runtime/scheduler/web/LLM，不含 profile 名或领域枚举字面量。`code_review` / `solution_design` 通过声明式 YAML 与受信组件（input adapter、checkers、reader/search_scope、prompts、grouping/decision policy）装配；第三个 `document_review` 只靠配置 + 通用检查器运行。这样离线回放无模型且可被不同应用复用。
+
+### Decision 2: 断言准入、证据分层与一次方向映射
+
+只接受注册谓词；校验对象子集、快照 revision、条件、参数/范围、criteria 绑定，失败标 `assertion_invalid` 并保留合法兄弟项。观察按 `source_tier` 排序，直接证据组成核验，低层相反证据降级为 context 并保留 resolved 冲突，同层直接冲突为 disputed；`supports/refutes` 相对断言谓词 P 只映射一次，`expected`/`stance` 不二次翻转；`likely_false` 永不进入 `verified_ignorable`。`DisplayGroup` 仅影响展示、可撤销，不共享核验/来源/少数派。
+
+### Decision 3: 绑定配方复用 workflow 调度器
+
+编译器按 N 生成 p1..pN + index/gate/analyst/out，N > max_fan_in 时插入受信 gather 层；participant/analyst 节点不写 `max_tokens`，预算由 `RunBinding.limits` 承载。绑定调度器强制 `TruncationSummarizer`，聚合节点只调用受信 `BoundCollectHandler` 一次并跳过 merge/summarize；`out` 是唯一 terminal，只写安全摘要/确定性 ref。绑定图节点缺 binding、缺注册 handler 或自动 llm 聚合节点在计划校验期拒绝。
+
+### Decision 4: 逐 run LLM 路由与受限执行
+
+`RunBinding` 携带模型 key/provider/model/限额/工具/上下文 profile，不可含凭据/回调/路径；manager 通过注入的 `resolve_model(model_key)` 创建每个 run 的 LLM，`AgentLoop(manage_subagent_llm=False)` 不写共享 `manager.llm`。受限 loop 使用白名单工具（participant: 快照/证据读取；analyst: ReadPacket）、`read_only` mode ceiling、`runtime_tool_defaults=False`、无 spawn 工具、无默认记忆/技能/计划上下文、无工具重试；`set_mode` 迁移被拒并记录 capability_violation。`BoundLLMWrapper` 在每次真实调用前按最坏输入+输出预留图预算，失败/取消释放差额并执行 `max_calls`。
+
+### Decision 5: 受限写点、读取强制与状态根
+
+`StateStoreFactory(state_root)` 统一 workflow store、checkpoint、tool artifact、ledger、trace 与受保护原件 store，拒绝符号链接逃逸。受限 run 不写可恢复 checkpoint，`resume_subagent` 明确拒绝绑定 run；原始输出/完整 transcript/trace 仅落 `protected/deliberation/<wf>/`。restricted/binding 标记贯穿 session/run/scheduler 节点；`GetSubagentRun`/`InspectSubagentTranscript`/`GetWorkflow`/`ReadWorkflowResult`/ArtifactResolver/Web 只返回安全投影或拒绝；通用 artifact 读取对绑定 workflow 直接拒绝。必要报告/decision/成本/manifest 经不吞错 wrapper 写入；manifest 最后发布，root 失败只记 `root_missing`。
+
+### Decision 6: 服务生命周期与成本对账
+
+`DeliberationService.start()` 完成授权/编译/持久化/建图后在 supervisor 后台 task 中执行并立即返回 `DeliberationHandle`；`get` 在终态返回 `ReportHandle`；`cancel` 仅属主进程可请求并同步标记排队/pending 节点；service 自持单调批次截止，到期以 `cancelled: batch deadline` 取消未完成臂（报告完整性为 partial/insufficient，非 cancelled）。`finalize` 无模型重放 bundle、附加运行元数据，从 `CostLedger.entries()` 统计 `aggregation_llm_calls`、`phase==workflow_aggregation` 与运行窗口 `workflow_id=None` 条目；不为 0/存在未归因即 `accounting_incomplete` 并阻断 manifest。lease 过期或属主 pid 不存在判 orphaned/incomplete，不显示永久 running。
+
+### Decision 7: 三入口共享服务与安全投影
+
+CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模块的脱敏有界投影：固定输出三个分母、actual accounting 统计、assertion_view 的 predicate/expected/scope/params/validation 与逐证据 relation/effective_relation/mapping_result。CLI 退出码 0/2/3/4/130；Agent 四工具仅主会话 depth 0 注册并在调用时重查部署/owner/上下文，普通与受限子 agent 不可见且直接调用被拒；Web 默认关闭，默认回环，非回环必须 token 鉴权与限流，所有接口按 workspace allowlist 与状态根隔离，提供并发上限与速率限制，不提供 approve/apply/merge 端点或按钮。
+
+## Pre-Implementation Review
+
+- 设计依据：issue #357 v8 终稿（含 DeepSeek/MiniMax/GPT 审阅修订），核心决策已在 v8 §5.1/§5.2/§6/§9 固定。
+- Resolved decisions: 纯核心无 IO/模型；`RunBinding` 与 `BoundCollectHandler` 为受信组合层契约；受限原件与报告分库；`out` 唯一 terminal；批次截止不依赖 `deadline_s`；三入口默认关闭且共享只读投影；profile 仅声明式且 `document_review` 为配置样例。
+- Remaining risks: 实现面大、真实模型调用仅以 fake LLM 验证路由/隔离，真实 provider 差异需后续限额实验校准；grill 独立证据未在本次 worker 任务内生成，PR 归档前需按仓库流程补齐。
+
+## Risks / Trade-offs
+
+- [风险] 复用调度器改动面广可能回归普通 workflow。缓解：绑定路径以 `bound=True` 和显式 binding/handler 开关隔离，普通路径默认行为保持；基线回归测试全跑。
+- [风险] 报告或成本审计漏归因会被误读为完成。缓解：manifest 最后发布、`aggregation_llm_calls`/`workflow_id=None` 从实际 ledger entries 计算，异常阻断并显式标 `accounting_incomplete`/`usage_unknown`。
+- [风险] 受限 run 原文通过内存/envelope/artifact 泄露。缓解：受限写点统一脱敏，scheduler/manager 安全投影，通用读取拒绝，测试扫描非 protected 状态文件。
+- [风险] 前端误提供审批/合并语义。缓解：APIs 无对应端点，前端无对应按钮/文案并用静态与行为测试断言。
+- [风险] 多 workspace 共用显式 state_root 造成跨 workspace 读取。缓解：计划记录 workspace_root，Web 列表/详情/报告/证据/工作流/WS 均校验归属。
+
+## Testing Strategy
+
+- 纯核心：确定性/无 IO 探针、顺序/重复扰动、partial/insufficient/cancelled/单路/合法空审阅、断言准入与绑定错配、一次方向映射、证据分层与冲突、likely_false 安全、复合断言、少数派、分组撤销、遗漏清单、核心纯度和 profile 加载拒绝非法 YAML。
+- Profile：code_review 各检查器（含受信测试/CI 导入与 stale）、根因分组正反例、solution_design 矩阵/无可行解/无独立备选/unknown 条件推荐/无 `prototype_run`、document_review 仅配置离线与服务运行。
+- 运行时：动态 N 与层化、限额/部署上限/路径拒绝、成功/partial/insufficient/analyst 失败、逐 run 路由与 `manager.llm` 不变、受限工具/mode/白名单、无隐藏聚合、读取隔离与无 checkpoint、写失败/persistence/root_missing、批次截止、取消/非属主/orphaned、幂等 finalize、usage_missing、ledger 未归因。
+- 入口：CLI list/dry-run/run/show/replay 与退出码；Agent 工具主会话注册/生命周期/分页/拒绝子 agent/默认关闭；Web API/WS 默认关闭、鉴权、限流、并发、workspace allowlist 与跨 workspace 隔离、无审批端点；前端 JS 语法/静态契约。
+- 回归：修改区域既有测试与全量 pytest、OpenSpec validate、瘦项目规则 checker、benchmark smoke。

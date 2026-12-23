@@ -139,6 +139,27 @@ class WorkflowStore(ArtifactReader):
 
     # -- 读取（``load`` / ``read`` 由 ``ArtifactReader`` 提供）------------------
 
+    def is_bound_workflow(self) -> bool:
+        """Bound deliberation workflows carry reserved deliberation artifacts.
+
+        Generic ``ArtifactResolver``/``ReadWorkflowResult`` paths must refuse
+        them; authorized entries read through ``DeliberationService``/views.
+        """
+        results = self._root / "results"
+        if not results.is_dir():
+            return False
+        for name in (
+            "delib.plan.txt",
+            "delib.input.txt",
+            "delib.lease.txt",
+            "delib.manifest.txt",
+            "delib.report.txt",
+            "delib.decisions.txt",
+        ):
+            if (results / name).exists():
+                return True
+        return False
+
     def read_events(self) -> list[dict]:
         """读回全部事件；半行/损坏行跳过（日志不应因一行损坏整体不可用）。"""
         path = self._root / "events.jsonl"

@@ -264,6 +264,18 @@ class ArtifactResolver:
             if self._workflow_store is None:
                 return _missing(ref, offset, limit, "workflow store unavailable")
             store = self._workflow_store(parsed.scope_id)
+            # Bound deliberation workflows keep originals in a protected store;
+            # generic artifact reads only receive a safe denial projection.
+            checker = getattr(store, "is_bound_workflow", None)
+            if callable(checker):
+                try:
+                    bound = bool(checker())
+                except Exception:  # noqa: BLE001
+                    bound = True
+                if bound:
+                    return _missing(
+                        ref, offset, limit, "bound_workflow_requires_deliberation_read_api"
+                    )
             return store.read(ref, offset=offset, limit=limit)
         store = AgentArtifactStore.for_workspace(self._workspace_root, parsed.scope_id)
         return store.read(ref, offset=offset, limit=limit)

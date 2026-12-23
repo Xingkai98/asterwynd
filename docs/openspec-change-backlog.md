@@ -117,6 +117,10 @@
 
 ## 未实现队列
 
+### 第二十一批：通用多 Agent 审议框架（#357）
+
+- `add-multi-agent-deliberation`（issue [#357](https://github.com/Xingkai98/asterwynd/issues/357)）：**实现完成，待人工审阅与 PR 归档**。按 issue #357 v8 方案交付 P1：纯核心 `agent/deliberation/`（严格契约、断言准入、证据分层/一次方向映射、议题/冲突/少数派/待决/报告、离线无模型 `replay`/`render`）；`code_review`、`solution_design` 内置 profile 与仅配置的 `document_review` 解耦样例；复用 workflow DSL 的 `RunBinding`/`BoundCollectHandler`/受限只读 loop/逐 run 模型路由/预算预留/零隐藏聚合/受限写点与读取侧隔离/`StateStoreFactory`/无模型 `finalize`；`DeliberationService` + `DeliberationSupervisor`（lease/orphaned、批次截止、幂等 finalize、`persistence_error`/`accounting_incomplete` 阻断）；CLI `deliberate run|show|list-profiles|replay`、主会话独占 Agent 工具四件套、Web API/WS + `Deliberation` 标签页。research_tier = full。**未做**：P2（定向 debate、现场沙箱/原型执行、自动改代码/PR 审批替代）；归档/关闭 issue 待 PR 阶段按 `(post-merge)` 任务处理。
+
 ### 第二十批：workflow foreach 预算截断可见性（#286）
 
 - `foreach-budget-truncation-visibility`（issue [#286](https://github.com/Xingkai98/asterwynd/issues/286)）：**已归档 2026-10-03**。#279（静态截断可见）的独立对抗验证拆出的**同缺陷类、范围外**项——治 `max_items=0` 路径下的**预算**截断静默。`_resolve_items`（`scheduler.py:2675-2678`）在 `max_items==0` 时返回 `items[:remaining_expansion_capacity()]`，切片使 `_check_foreach_budget`（`:2167`）的 `run+delta>limit` **刚好不触发** ⇒ 超预算项**静默丢弃**（实测：60 声明 / 24 展开 / 36 静默丢，`status=completed`、`diagnostics={}`）。**交付**：扩展 #279 共享 helper `_foreach_visibility_fields`（去 `max_items>0` 前置、加成因判别字段 `items_omitted_cause`），**三出口**一致报告「声明 N / 展开 M / 省略 K」+ 成因（`max_items` vs `budget`）——dry-run 条目、`GetWorkflow(detail='nodes')` 投影、**`RunWorkflow` 结果信封**（用户拍板 OQ2=(b) 新增出口，一并补 #279 静态字段缺口）；字段**后写**绕过 `_bounded_node` 白名单；成因字段不复用既有 `reason` 键。**对抗验证修正**：proposal 的「非 terminal 一律响亮」被实测证伪（切片 ≤ `max_fan_in` 时非 terminal 同样静默），边界文字改「切片后预算仍够图跑完即静默」；design「静态路径逐字节不变」改为「既有字段值不变 + 新增成因键」。**Non-Goal**：不改 `max_items` 默认值（#276）、不改 `max_items=0` 语义、不改 #279 静态面、成因不细化到绑定维度、不改 `GetWorkflow` 默认 `detail='summary'` 出口。research_tier = light。**验收**：review-loop 2 轮 PASS（R1 PASS + 3 Low → 修 → R2 确认 PASS）；新测试 7 条（`test_foreach_truncation_visibility.py` 25 passed）；`agent/{subagent,tools}` 1710 passed；benchmark-gate PASS（1.0000）；全量除 2 处预存在 `/tmp` 环境失败外全绿。
