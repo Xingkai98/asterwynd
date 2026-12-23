@@ -28,6 +28,7 @@ _REQUEST_LIMIT_FIELDS = {
     "max_active", "max_queued_runs", "max_spawns", "max_total_tokens",
     "max_total_cost_usd", "max_total_runs", "max_wall_time_s",
     "allow_oversubscription", "max_nodes", "max_runs", "recursion_limit",
+    "max_fan_in",
 }
 _LIMIT_FIELDS = {"max_tokens", "max_time_s", "max_calls", "per_call_output_tokens"}
 
@@ -69,6 +70,7 @@ class EffectiveLimits:
     max_runs: int
     recursion_limit: int
     effective_spawn_bucket: int
+    max_fan_in: int = 10
     per_lane: Mapping[str, dict[str, Any]] = field(default_factory=dict)
     analyst_limits: dict[str, Any] | None = None
     derived: Mapping[str, Any] = field(default_factory=dict)
@@ -93,6 +95,7 @@ class EffectiveLimits:
             "max_runs": self.max_runs,
             "recursion_limit": self.recursion_limit,
             "effective_spawn_bucket": self.effective_spawn_bucket,
+            "max_fan_in": self.max_fan_in,
             "per_lane": dict(self.per_lane),
             "analyst_limits": self.analyst_limits,
             "derived": dict(self.derived),
@@ -450,6 +453,12 @@ def resolve_effective_limits(
             f"max_queued_runs must be >= {min_queued} for N={n}, max_active={max_active}",
         )
     max_spawns = request.get("max_spawns", 2 * n + 2)
+    profile_max_fan_in = profile.limits.get("max_fan_in", 10)
+    if isinstance(profile_max_fan_in, bool) or not isinstance(profile_max_fan_in, int) or profile_max_fan_in < 2:
+        profile_max_fan_in = 10
+    max_fan_in = request.get("max_fan_in", profile_max_fan_in)
+    if isinstance(max_fan_in, bool) or not isinstance(max_fan_in, int) or max_fan_in < 2:
+        raise DeliberationError("invalid_max_fan_in", "limits.max_fan_in must be an integer >= 2")
     waves = math.ceil(n / max_active)
     index_deadline = float(waves * arm_max_time + DEFAULT_INDEX_SLACK_S)
     wall_default = float(index_deadline + analyst_time + DEFAULT_FINALIZE_SLACK_S)
@@ -467,6 +476,7 @@ def resolve_effective_limits(
         "max_active": max_active,
         "max_queued_runs": max_queued,
         "max_spawns": max_spawns,
+        "max_fan_in": max_fan_in,
         "max_depth": (entry_depth if entry_depth is not None else scope.entry_depth) + 1,
     }
     deployment = scope.deployment_limits
@@ -648,6 +658,7 @@ def resolve_effective_limits(
         max_runs=max_total_runs,
         recursion_limit=recursion_limit,
         effective_spawn_bucket=2 * max_total_runs,
+        max_fan_in=max_fan_in,
         per_lane={
             lane.participant_id: {
                 "node_id": lane.node_id,

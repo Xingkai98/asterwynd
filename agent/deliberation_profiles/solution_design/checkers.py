@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from agent.deliberation.canonical import canonical_json, sha256_hex
+from agent.deliberation.canonical import canonical_copy, canonical_json, sha256_hex
 from agent.deliberation.models import CheckSpec, ObjectRef, Observation, Snapshot
 from agent.deliberation.policy import CheckerSpec, PredicateSpec
 
@@ -140,6 +140,57 @@ def _dependencies(snapshot: Snapshot) -> list[ObjectRef]:
     return [obj for obj in snapshot.objects if obj.kind == "dependency"]
 
 
+def _key_params(query: CheckSpec, snapshot: Snapshot) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve params from the assertion key and reject query-param overrides."""
+    key = query.assertion_key
+    key_params = key.params if isinstance(key.params, Mapping) else None
+    query_params = query.params if isinstance(query.params, Mapping) else None
+    if key_params is None or query_params is None:
+        return None, "missing_params"
+    if canonical_json(canonical_copy(key_params)) != canonical_json(canonical_copy(query_params)):
+        return None, "assertion_binding_mismatch"
+    return dict(key_params), None
+
+
+def _inventory_state(snapshot: Snapshot, kind: str, flag_key: str) -> bool:
+    """Return True only when the snapshot explicitly covers this inventory."""
+    extension = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
+    if extension.get(flag_key) != "provided":
+        return False
+    for item in snapshot.omitted:
+        if not isinstance(item, Mapping):
+            continue
+        item_kind = str(item.get("kind", ""))
+        if kind in item_kind and item.get("blocking", True):
+            return False
+    return True
+
+
+def _ref_matches_name(query: CheckSpec, kind: str, name: str) -> bool:
+    """Reject object refs that target a different object of the same kind.
+
+    Requirement/criterion refs legitimately support an absence/presence claim
+    about an inventory item that has no object of its own.
+    """
+    for ref in query.assertion_key.object_refs:
+        ref_is_target_kind = ref.kind == kind or ref.object_id.startswith(f"{kind}:")
+        if not ref_is_target_kind:
+            continue
+        if ref.kind not in (kind, "unknown", ""):
+            return False
+        if ref.object_id.startswith(f"{kind}:") and ref.object_id != f"{kind}:{name}":
+            return False
+        if isinstance(ref.extension, Mapping):
+            ref_name = ref.extension.get("name")
+            if ref_name is not None and ref_name != name:
+                return False
+        locator = ref.locator
+        if isinstance(locator, str) and locator.startswith(f"{kind}:"):
+            if locator != f"{kind}:{name}":
+                return False
+    return True
+
+
 class _SolutionDesignCheckers:
     def check(self, capability_id: str, query: CheckSpec, snapshot: Snapshot) -> Observation:
         try:
@@ -159,55 +210,56 @@ class _SolutionDesignCheckers:
         )
 
     def _interface_lookup(self, query: CheckSpec, snapshot: Snapshot) -> Observation:
-        params = query.params if isinstance(query.params, Mapping) else {}
+        params, param_err = _key_params(query, snapshot)
         predicate = query.assertion_key.predicate
+        if params is None:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": param_err or "missing_params"},
+                        reason=param_err or "missing_params")
         interfaces = _interfaces(snapshot)
+        complete = _inventory_state(snapshot, "interface", "interfaces_inventory")
         if predicate == "interface_exists":
             name = params.get("name")
-            if isinstance(name, str) and name:
-                matches = [
-                    obj
-                    for obj in interfaces
-                    if isinstance(obj.extension, Mapping) and obj.extension.get("name") == name
-                ]
-            else:
-                ref_ids = {ref.object_id for ref in query.assertion_key.object_refs}
-                matches = [obj for obj in interfaces if obj.object_id in ref_ids]
-                if not matches and not ref_ids:
-                    matches = interfaces
-            if not matches and not interfaces:
-                # No interface inventory in the frozen snapshot: absence cannot be
-                # confirmed as a complete negative.
-                omitted = [
-                    item for item in snapshot.omitted
-                    if isinstance(item, Mapping) and "interface" in str(item.get("kind", ""))
-                ]
-                if omitted:
-                    return _obs(
-                        query, snapshot, status="missing", relation="context",
-                        strength="none", result={"interface_exists": False, "reason": "omitted"},
-                        reason="interface_inventory_omitted",
-                    )
+            if not isinstance(name, str) or not name:
+                return _obs(query, snapshot, status="denied", relation="context",
+                            strength="none", result={"error": "missing_name_param"},
+                            reason="missing_name_param")
+            if not _ref_matches_name(query, "interface", name):
+                return _obs(query, snapshot, status="denied", relation="context",
+                            strength="none",
+                            result={"error": "assertion_binding_mismatch"},
+                            reason="assertion_binding_mismatch")
+            matches = [
+                obj
+                for obj in interfaces
+                if isinstance(obj.extension, Mapping) and obj.extension.get("name") == name
+            ]
+            if matches:
+                return _obs(
+                    query, snapshot, status="ok", relation="supports", strength="direct",
+                    result={
+                        "interface_exists": True,
+                        "interfaces": [
+                            {
+                                "name": obj.extension.get("name"),
+                                "signature": obj.extension.get("signature"),
+                                "revision": obj.revision,
+                            }
+                            for obj in matches
+                        ],
+                    },
+                    reason="interface inventory existence only; not behavior compatibility",
+                )
+            if not complete:
+                return _obs(
+                    query, snapshot, status="missing", relation="context", strength="none",
+                    result={"interface_exists": None, "reason": "interface_inventory_incomplete"},
+                    reason="interface_inventory_incomplete",
+                )
             return _obs(
-                query,
-                snapshot,
-                status="ok",
-                relation="supports" if matches else "refutes",
-                strength="direct",
-                result={
-                    "interface_exists": bool(matches),
-                    "interfaces": [
-                        {
-                            "name": obj.extension.get("name"),
-                            "signature": obj.extension.get("signature"),
-                            "revision": obj.revision,
-                        }
-                        if isinstance(obj.extension, Mapping)
-                        else obj.object_id
-                        for obj in matches
-                    ],
-                },
-                reason="interface inventory existence only; not behavior compatibility",
+                query, snapshot, status="ok", relation="refutes", strength="direct",
+                result={"interface_exists": False, "interfaces": []},
+                reason="complete interface inventory contains no matching interface",
             )
         if predicate == "signature_matches":
             name = params.get("name")
@@ -216,24 +268,41 @@ class _SolutionDesignCheckers:
                 return _obs(query, snapshot, status="denied", relation="context",
                             strength="none", result={"error": "missing_signature_param"},
                             reason="missing_signature_param")
+            if not _ref_matches_name(query, "interface", name):
+                return _obs(query, snapshot, status="denied", relation="context",
+                            strength="none",
+                            result={"error": "assertion_binding_mismatch"},
+                            reason="assertion_binding_mismatch")
             matches = [
                 obj
                 for obj in interfaces
                 if isinstance(obj.extension, Mapping) and obj.extension.get("name") == name
             ]
             if not matches:
-                return _obs(query, snapshot, status="missing", relation="context",
-                            strength="none",
-                            result={"signature_matches": False, "reason": "interface_missing"},
-                            reason="interface_missing")
-            actual = matches[0].extension.get("signature")
+                return _obs(
+                    query, snapshot,
+                    status="missing" if complete or not interfaces else "missing",
+                    relation="context", strength="none",
+                    result={"signature_matches": False, "reason": "interface_missing"},
+                    reason="interface_missing",
+                )
+            signatures = {
+                obj.extension.get("signature")
+                for obj in matches
+                if isinstance(obj.extension, Mapping)
+            }
+            if len(signatures) != 1:
+                return _obs(
+                    query, snapshot, status="missing", relation="context", strength="none",
+                    result={"signature_matches": None, "reason": "ambiguous_interface",
+                            "signatures": sorted(str(item) for item in signatures)},
+                    reason="ambiguous_interface",
+                )
+            actual = next(iter(signatures))
             matched = actual == signature
             return _obs(
-                query,
-                snapshot,
-                status="ok",
-                relation="supports" if matched else "refutes",
-                strength="direct",
+                query, snapshot, status="ok",
+                relation="supports" if matched else "refutes", strength="direct",
                 result={
                     "signature_matches": matched,
                     "name": name,
@@ -246,13 +315,22 @@ class _SolutionDesignCheckers:
                     result={"error": "predicate_not_handled"}, reason="predicate_not_handled")
 
     def _dependency_snapshot(self, query: CheckSpec, snapshot: Snapshot) -> Observation:
-        params = query.params if isinstance(query.params, Mapping) else {}
+        params, param_err = _key_params(query, snapshot)
         predicate = query.assertion_key.predicate
+        if params is None:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": param_err or "missing_params"},
+                        reason=param_err or "missing_params")
         name = params.get("name")
         if not isinstance(name, str) or not name:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_name_param"}, reason="missing_name_param")
+        if not _ref_matches_name(query, "dependency", name):
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": "assertion_binding_mismatch"},
+                        reason="assertion_binding_mismatch")
         dependencies = _dependencies(snapshot)
+        complete = _inventory_state(snapshot, "dependency", "dependencies_inventory")
         present_objs = [
             obj
             for obj in dependencies
@@ -260,28 +338,51 @@ class _SolutionDesignCheckers:
         ]
         present = bool(present_objs)
         if predicate == "dependency_present":
-            holds = present
-        elif predicate == "dependency_absent":
-            holds = not present
-        else:
-            return _obs(query, snapshot, status="denied", relation="context", strength="none",
-                        result={"error": "predicate_not_handled"}, reason="predicate_not_handled")
-        return _obs(
-            query,
-            snapshot,
-            status="ok",
-            relation="supports" if holds else "refutes",
-            strength="direct",
-            result={
-                predicate: holds,
-                "dependency": name,
-                "matches": [
-                    {"name": obj.extension.get("name"), "version": obj.extension.get("version")}
-                    for obj in present_objs
-                ],
-            },
-            reason="frozen dependency snapshot lookup",
-        )
+            if present:
+                return _obs(
+                    query, snapshot, status="ok", relation="supports", strength="direct",
+                    result={"dependency_present": True, "dependency": name,
+                            "matches": [
+                                {"name": obj.extension.get("name"), "version": obj.extension.get("version")}
+                                for obj in present_objs
+                            ]},
+                    reason="frozen dependency snapshot lookup",
+                )
+            if not complete:
+                return _obs(
+                    query, snapshot, status="missing", relation="context", strength="none",
+                    result={"dependency_present": None, "reason": "dependency_inventory_incomplete"},
+                    reason="dependency_inventory_incomplete",
+                )
+            return _obs(
+                query, snapshot, status="ok", relation="refutes", strength="direct",
+                result={"dependency_present": False, "dependency": name, "matches": []},
+                reason="complete dependency inventory contains no matching dependency",
+            )
+        if predicate == "dependency_absent":
+            if present:
+                return _obs(
+                    query, snapshot, status="ok", relation="refutes", strength="direct",
+                    result={"dependency_absent": False, "dependency": name,
+                            "matches": [
+                                {"name": obj.extension.get("name"), "version": obj.extension.get("version")}
+                                for obj in present_objs
+                            ]},
+                    reason="frozen dependency snapshot shows dependency present",
+                )
+            if not complete:
+                return _obs(
+                    query, snapshot, status="missing", relation="context", strength="none",
+                    result={"dependency_absent": None, "reason": "dependency_inventory_incomplete"},
+                    reason="dependency_inventory_incomplete",
+                )
+            return _obs(
+                query, snapshot, status="ok", relation="supports", strength="direct",
+                result={"dependency_absent": True, "dependency": name, "matches": []},
+                reason="complete dependency inventory contains no matching dependency",
+            )
+        return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                    result={"error": "predicate_not_handled"}, reason="predicate_not_handled")
 
 
 _CHECKERS = _SolutionDesignCheckers()

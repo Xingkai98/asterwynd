@@ -156,6 +156,29 @@ class AssertionAdmission:
     predicate_spec: PredicateSpec | None
 
 
+def _normalize_scope_path(value: str) -> str | None:
+    """Lexically normalize a scope path; reject traversal/absolute paths."""
+    if not isinstance(value, str) or not value:
+        return None
+    if "\x00" in value or "\\" in value:
+        return None
+    if value.startswith("/") or (len(value) >= 2 and value[1] == ":"):
+        return None
+    parts: list[str] = []
+    for segment in value.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(segment)
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
 def _scope_authorized(scope: Any, snapshot: Snapshot) -> bool:
     if not snapshot.scope:
         return True
@@ -173,11 +196,23 @@ def _scope_authorized(scope: Any, snapshot: Snapshot) -> bool:
                         return True
         return False
     if isinstance(scope, str):
+        normalized_scope = _normalize_scope_path(scope)
+        if normalized_scope is None:
+            return False
         for allowed in snapshot.scope:
             if isinstance(allowed, str):
                 if scope == allowed:
                     return True
-                if scope.startswith(allowed + ":") or scope.startswith(allowed + "/"):
+                # Colon-delimited namespace scopes (e.g. object:revision) are
+                # matched exactly or by a safe namespace prefix.
+                if ":" in allowed and scope.startswith(allowed + ":"):
+                    return True
+                normalized_allowed = _normalize_scope_path(allowed)
+                if normalized_allowed is None:
+                    continue
+                if normalized_scope == normalized_allowed:
+                    return True
+                if normalized_scope.startswith(normalized_allowed + "/"):
                     return True
             elif isinstance(allowed, Mapping):
                 for key in ("id", "name", "scope", "root"):
@@ -249,37 +284,12 @@ def _interim_checker_for(
     if not declaring:
         return None, None, ("unknown_predicate",)
 
-    # Check explicit checker bindings supplied on the assertion (host re-admission
-    # path / offline fixture).  Raw model output never trusts these fields; the
-    # normalizer strips them before admission.
+    # Assertion admission only considers the host-stamped binding (if any).
+    # Request-level check_id/version selection is validated in build_check_specs;
+    # a bad request must not invalidate an otherwise admissible assertion.
     explicit: list[tuple[str, str | None]] = []
     if assertion.admitted_check_id:
         explicit.append((assertion.admitted_check_id, assertion.admitted_checker_version))
-    for item in claim.suggested_checks:
-        if isinstance(item, str):
-            explicit.append((item, None))
-        elif isinstance(item, Mapping):
-            check_id = item.get("check_id")
-            if isinstance(check_id, str) and check_id:
-                version = item.get("checker_version")
-                explicit.append((check_id, version if isinstance(version, str) else None))
-                req_pred = item.get("predicate")
-                if isinstance(req_pred, str) and req_pred != predicate:
-                    gaps.append("check_predicate_mismatch")
-    for request in claim.evidence_requests:
-        if not isinstance(request, Mapping):
-            continue
-        if not _request_targets_assertion(request, claim, assertion, strict=False):
-            continue
-        check_id = request.get("check_id")
-        if isinstance(check_id, str) and check_id:
-            version = request.get("checker_version")
-            explicit.append((check_id, version if isinstance(version, str) else None))
-            req_pred = request.get("predicate")
-            if isinstance(req_pred, str) and req_pred != predicate:
-                # Separately rejected at request level; the assertion itself remains
-                # valid when another checker can perform the predicate.
-                pass
 
     chosen: list[tuple[CheckerSpec, PredicateSpec]] = []
     for check_id, version in explicit:
@@ -504,16 +514,32 @@ def build_check_specs(
         target_assertion = request.get("target_assertion_id", request.get("assertion_id"))
         target_claim = request.get("target_claim_id", request.get("claim_id"))
         if target_claim is not None and target_claim not in (claim.id, claim.identifier):
-            # Request belongs to a different (or unknown) claim.
+            rejected.append(
+                {
+                    "request_index": index,
+                    "reason": "assertion_binding_mismatch",
+                    "detail": "evidence request targets a different or unknown claim",
+                    "target_claim_id": target_claim,
+                    "target_assertion_id": target_assertion,
+                }
+            )
             continue
         if target_assertion != assertion.assertion_id:
             if target_assertion is None:
                 mismatch_reason = "assertion_binding_mismatch"
-            elif request.get("target_claim_id") in (claim.id, claim.identifier) or (
-                target_assertion == assertion.assertion_id
-            ):
-                mismatch_reason = "assertion_binding_mismatch"
+            elif target_assertion in {item.assertion_id for item in claim.assertions}:
+                # Belongs to a sibling assertion; that assertion's pass handles it.
+                continue
             else:
+                rejected.append(
+                    {
+                        "request_index": index,
+                        "reason": "assertion_binding_mismatch",
+                        "detail": "evidence request targets an unknown assertion",
+                        "target_claim_id": target_claim,
+                        "target_assertion_id": target_assertion,
+                    }
+                )
                 continue
         if mismatch_reason is None:
             # Requests may echo key fields; any disagreement is a rewrite attempt.
@@ -740,6 +766,8 @@ def _observation_trusted(
     if checker is None:
         return False, "checker_not_registered", None
     if observation.source_tier == "trusted_checker":
+        if observation.issuer != observation.check_id:
+            return False, "untrusted_checker_issuer", checker
         return True, None, checker
     if observation.source_tier == "verified_material":
         if not observation.issuer or observation.issuer not in policy.verified_material_sources:

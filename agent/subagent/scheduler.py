@@ -510,8 +510,18 @@ class WorkflowScheduler:
         collect_handlers: Mapping[str, BoundCollectHandler] | None = None,
         expected_nodes: tuple[ExpectedNode, ...] | list[ExpectedNode] | None = None,
         budget_config: object | None = None,
+        max_active_override: int | None = None,
+        dispatch_capacity_override: int | None = None,
     ) -> None:
         self.manager = manager
+        self._max_active_override = (
+            int(max_active_override) if max_active_override is not None else None
+        )
+        self._dispatch_capacity_override = (
+            int(dispatch_capacity_override)
+            if dispatch_capacity_override is not None
+            else None
+        )
         self.workflow_id = workflow_id or f"wf_{uuid.uuid4().hex[:8]}"
         self.bus = bus
         self._bound = bool(bound)
@@ -610,6 +620,7 @@ class WorkflowScheduler:
         self._accepting = True
         #: 节点任务里抛出的图级闸门异常，由主循环冒泡成 envelope 诊断
         self._fatal_error: GraphRecursionError | None = None
+        self._persistence_error: Exception | None = None
         self._diagnostics: dict[str, Any] = {}
         self._cost_before = 0.0
         if self._bound:
@@ -1864,7 +1875,10 @@ class WorkflowScheduler:
         return bool(plan is not None and node_id in plan.entry)
 
     def _dispatch_capacity(self) -> int:
-        return self.manager.max_active + self.manager.max_queued_runs
+        manager_capacity = self.manager.max_active + self.manager.max_queued_runs
+        if self._dispatch_capacity_override is not None:
+            return min(manager_capacity, self._dispatch_capacity_override)
+        return manager_capacity
 
     def _run_cost(self, node: WorkflowNode) -> int:
         if node.kind == "subagent":
@@ -1910,6 +1924,12 @@ class WorkflowScheduler:
                 ),
             )
         if cost and self._in_flight_runs + cost > self._dispatch_capacity():
+            return False
+        if (
+            cost
+            and self._max_active_override is not None
+            and self._in_flight_runs + cost > self._max_active_override
+        ):
             return False
 
         if state.node.kind == "route":
@@ -1980,6 +2000,17 @@ class WorkflowScheduler:
             state.status = "failed"
             state.error = f"{type(exc).__name__}: {exc}"
             state.reason = state.reason or state.error
+            if type(exc).__name__ == "PersistenceError":
+                # Required artifact persistence failure is fatal for a bound
+                # deliberation: propagate to service/finalize, never publish.
+                self._persistence_error = exc
+                self._accepting = False
+                self._diagnostics["persistence_error"] = {
+                    "message": str(exc),
+                    "key": getattr(exc, "key", None),
+                    "path": getattr(exc, "path", None),
+                    "node_id": state.node.id,
+                }
         finally:
             if state.finished_at is None:
                 state.finished_at = time.time()

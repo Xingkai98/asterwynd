@@ -28,7 +28,25 @@ _DISABLED = "deliberation_web_disabled"
 
 
 def _is_loopback(host: str) -> bool:
-    return (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
+    return (host or "").strip().lower() in (
+        "127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"
+    )
+
+
+def _scope_bind_host(scope: Mapping[str, Any] | None) -> str | None:
+    """Read the actual bound socket host from the ASGI scope when available.
+
+    Starlette TestClient uses the synthetic host "testserver"; ignore it so
+    config-driven tests behave as loopback unless configured otherwise.
+    """
+    if not isinstance(scope, Mapping):
+        return None
+    server = scope.get("server")
+    if isinstance(server, (tuple, list)) and server:
+        host = server[0]
+        if isinstance(host, str) and host and host != "testserver":
+            return host
+    return None
 
 
 def _error_status(code: str) -> int:
@@ -109,11 +127,14 @@ class WebDeliberationManager:
                 exit_code=403,
             )
 
-    def check_auth(self, headers: Mapping[str, Any]) -> None:
-        if _is_loopback(self._host):
+    def check_auth(
+        self, headers: Mapping[str, Any], *, bind_host: str | None = None
+    ) -> None:
+        effective_host = bind_host or self._host
+        if _is_loopback(effective_host):
             return
-        if not self.settings.auth_required_on_non_loopback:
-            return
+        # Non-loopback exposure always requires a configured token; the
+        # auth_required_on_non_loopback flag cannot silently disable auth.
         token = os.environ.get(self.settings.auth_token_env, "")
         if not token:
             raise DeliberationError(
@@ -185,17 +206,23 @@ class WebDeliberationManager:
                     owner = inp.get("workspace_root")
         except Exception:  # noqa: BLE001
             owner = None
-        if owner:
-            try:
-                mismatch = Path(owner).resolve() != Path(ws).resolve()
-            except Exception:  # noqa: BLE001
-                mismatch = True
-            if mismatch:
-                raise DeliberationError(
-                    "not_found",
-                    f"deliberation {deliberation_id!r} was not found in this workspace",
-                    exit_code=404,
-                )
+        if not owner:
+            # Fail closed: legacy/unowned artifacts are not visible cross-workspace.
+            raise DeliberationError(
+                "not_found",
+                f"deliberation {deliberation_id!r} was not found in this workspace",
+                exit_code=404,
+            )
+        try:
+            mismatch = Path(owner).resolve() != Path(ws).resolve()
+        except Exception:  # noqa: BLE001
+            mismatch = True
+        if mismatch:
+            raise DeliberationError(
+                "not_found",
+                f"deliberation {deliberation_id!r} was not found in this workspace",
+                exit_code=404,
+            )
 
     def check_rate(self, workspace_key: str) -> None:
         limit = int(self.settings.rate_limit_per_min)
@@ -269,7 +296,9 @@ def register_deliberation_routes(
 
     async def _guard_http(request: Request) -> None:
         manager.require_enabled()
-        manager.check_auth(request.headers)
+        manager.check_auth(
+            request.headers, bind_host=_scope_bind_host(getattr(request, "scope", None))
+        )
 
     @app.get("/api/deliberations")
     async def api_deliberations(request: Request, workspace: str | None = None, status: str | None = None):
@@ -386,6 +415,34 @@ def register_deliberation_routes(
                 DeliberationError("internal_error", f"{type(exc).__name__}: {exc}", exit_code=500)
             )
 
+    @app.post("/api/deliberations/{deliberation_id}/groups/{group_id}/revoke")
+    async def api_deliberation_group_revoke(
+        request: Request,
+        deliberation_id: str,
+        group_id: str,
+        workspace: str | None = None,
+    ):
+        try:
+            await _guard_http(request)
+            ws = manager.resolve_workspace(workspace)
+            service = manager.service_for(ws)
+            manager.assert_workspace(service, deliberation_id, ws)
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001
+                body = {}
+            reason = body.get("reason") if isinstance(body, Mapping) else None
+            result = service.revoke_group(
+                deliberation_id, group_id, reason=str(reason or "user revoked")
+            )
+            return JSONResponse({"ok": True, "workspace": str(ws), **result})
+        except DeliberationError as exc:
+            return _error_response(exc, extra={"status": exc.code})
+        except Exception as exc:  # noqa: BLE001
+            return _error_response(
+                DeliberationError("internal_error", f"{type(exc).__name__}: {exc}", exit_code=500)
+            )
+
     @app.post("/api/deliberations/{deliberation_id}/cancel")
     async def api_deliberation_cancel(
         request: Request, deliberation_id: str, workspace: str | None = None
@@ -394,6 +451,7 @@ def register_deliberation_routes(
             await _guard_http(request)
             ws = manager.resolve_workspace(workspace)
             service = manager.service_for(ws)
+            manager.assert_workspace(service, deliberation_id, ws)
             try:
                 body = await request.json()
             except Exception:  # noqa: BLE001
@@ -441,7 +499,9 @@ def register_deliberation_routes(
         await ws.accept()
         try:
             manager.require_enabled()
-            manager.check_auth(ws.headers)
+            manager.check_auth(
+                ws.headers, bind_host=_scope_bind_host(getattr(ws, "scope", None))
+            )
             ws_path = manager.resolve_workspace(ws.query_params.get("workspace") or None)
             service = manager.service_for(ws_path)
             manager.assert_workspace(service, deliberation_id, ws_path)
@@ -461,7 +521,15 @@ def register_deliberation_routes(
                 }
             )
             last_status = detail.get("status")
-            if detail.get("terminal") or detail.get("published"):
+
+            def _ws_terminal(item: Mapping[str, Any]) -> bool:
+                return bool(
+                    item.get("terminal")
+                    or item.get("published")
+                    or item.get("status") in ("orphaned", "incomplete")
+                )
+
+            if _ws_terminal(detail):
                 return
             while True:
                 try:
@@ -483,7 +551,7 @@ def register_deliberation_routes(
                     graph = service.safe_workflow_graph(deliberation_id)
                 except DeliberationError:
                     break
-                if detail.get("status") != last_status or detail.get("terminal") or detail.get("published"):
+                if detail.get("status") != last_status or _ws_terminal(detail):
                     await ws.send_json(
                         {
                             "type": "deliberation_snapshot",
@@ -494,7 +562,7 @@ def register_deliberation_routes(
                         }
                     )
                     last_status = detail.get("status")
-                if detail.get("terminal") or detail.get("published"):
+                if _ws_terminal(detail):
                     return
         except DeliberationError as exc:
             try:

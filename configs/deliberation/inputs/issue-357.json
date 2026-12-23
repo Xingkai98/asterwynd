@@ -1,0 +1,34 @@
+{
+  "schema_version": "requirements_bundle.v1",
+  "id": "req-357",
+  "subject": "Offline requirement example",
+  "requirements": [
+    {
+      "id": "R1",
+      "text": "Support batch read for existing callers"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "C1",
+      "text": "Existing interface signature must stay compatible",
+      "priority": "hard",
+      "check_id": "interface_lookup"
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "batch_read",
+      "signature": "batch_read(ids)->items",
+      "input": "ids",
+      "output": "items"
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "pydantic",
+      "present": true
+    }
+  ],
+  "criteria": []
+}

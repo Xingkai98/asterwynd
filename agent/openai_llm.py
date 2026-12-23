@@ -31,6 +31,7 @@ class OpenAILLM(BaseLLM):
         messages: list[Message],
         tools: Optional[list[dict]] = None,
         model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         model = model or self.model
         client = await self._get_client()
@@ -44,6 +45,8 @@ class OpenAILLM(BaseLLM):
             "model": model,
             "messages": openai_messages,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = int(max_tokens)
         if tools:
             payload["tools"] = tools
 

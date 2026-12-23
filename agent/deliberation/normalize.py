@@ -211,19 +211,31 @@ def _strip_assertion_host_fields(assertion: Assertion) -> Assertion:
     )
 
 
+_HOST_CLAIM_FIELDS = {
+    "validation", "gap_reasons", "source_claim_id", "anchor_key",
+    "source", "admitted_check_id", "admitted_checker_version",
+    "raw_ref", "raw_pointer", "local_id", "validation_gaps",
+}
+
+
+def _strip_host_metadata(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _strip_host_metadata(item)
+            for key, item in value.items()
+            if key not in _HOST_CLAIM_FIELDS
+        }
+    if isinstance(value, list):
+        return [_strip_host_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_host_metadata(item) for item in value]
+    return value
+
+
 def _claim_content_digest(raw_item: Any, claim: Claim) -> str:
     """Digest of the participant-supplied content (host fields excluded)."""
     if isinstance(raw_item, Mapping):
-        filtered = {
-            key: value
-            for key, value in raw_item.items()
-            if key
-            not in {
-                "validation", "gap_reasons", "source_claim_id", "anchor_key",
-                "source", "admitted_check_id", "admitted_checker_version",
-                "raw_ref", "raw_pointer", "local_id",
-            }
-        }
+        filtered = _strip_host_metadata(raw_item)
         try:
             return digest_value(canonical_copy(filtered))
         except Exception:
@@ -612,9 +624,9 @@ def normalize_pass(
             source=claim_source,
             raw_ref=raw_ref,
             raw_pointer=source_pointer,
-            validation_gaps=tuple(
-                dict.fromkeys([*parsed_claim.validation_gaps, *structure_gaps])
-            ),
+            # Host recomputes structure gaps; participant-supplied
+            # validation_gaps/metadata are never trusted.
+            validation_gaps=tuple(dict.fromkeys(structure_gaps)),
         )
         # Truncate evidence requests beyond the per-claim cap, preserving omission.
         requests = list(claim.evidence_requests)

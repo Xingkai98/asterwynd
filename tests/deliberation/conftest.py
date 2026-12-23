@@ -406,7 +406,9 @@ def builders(builtin_profiles):
                 "observed_at": observed_at,
                 "reason": reason,
                 "excerpt": excerpt,
-                "issuer": issuer,
+                "issuer": issuer
+                if issuer is not None
+                else (check_id if source_tier == "trusted_checker" else None),
             }
 
         def bundle(
@@ -439,11 +441,11 @@ def builders(builtin_profiles):
                 "required_checks": required_checks or [],
                 "analyst": analyst
                 or {
-                    "planned": True,
-                    "status": "skipped",
-                    "reason": "not_needed",
+                    "planned": False,
+                    "status": "not_run",
+                    "reason": "analyst_not_planned",
                     "coverage": {},
-                    "skip_allowed": True,
+                    "skip_allowed": False,
                 },
                 "passes": passes,
                 "observations": filled_observations,

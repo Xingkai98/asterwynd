@@ -82,6 +82,19 @@ def _pid_alive(pid: Any) -> bool:
     return True
 
 
+def _scrub_ref_value(value: Any) -> Any:
+    """Redact only true protected refs; preserve non-protected fixture refs."""
+    if isinstance(value, str):
+        if "protected://" in value:
+            return _PROTECTED_RE.sub("[protected-ref]", value)
+        return value
+    if isinstance(value, Mapping):
+        return {key: _scrub_ref_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_ref_value(item) for item in value]
+    return value
+
+
 def _strip_protected_refs(value: Any) -> Any:
     if isinstance(value, str):
         if "protected://" in value:
@@ -92,10 +105,10 @@ def _strip_protected_refs(value: Any) -> Any:
         for key, item in value.items():
             name = str(key)
             if name in _UNSAFE_REF_KEYS:
-                if name in ("raw_refs",):
-                    out[name] = ["[protected-ref]"] if item else []
-                else:
+                if name in ("messages", "transcript", "raw_output", "raw_text", "full_trace"):
                     out[name] = "[protected-ref]" if item else None
+                else:
+                    out[name] = _scrub_ref_value(item) if item else item
                 continue
             out[name] = _strip_protected_refs(item)
         return out
@@ -232,6 +245,12 @@ def _lease_live(
 ) -> tuple[bool, str]:
     if not isinstance(lease, Mapping):
         return False, "missing_lease"
+    lease_status = str(lease.get("status") or "").strip().lower()
+    if lease_status in (
+        "released", "cancelled", "terminal", "failed", "complete", "completed",
+        "published", "orphaned",
+    ):
+        return False, f"lease_{lease_status}"
     pid = lease.get("owner_pid")
     alive = _pid_alive(pid)
     if callable(process_alive):
@@ -304,8 +323,10 @@ def read_deliberation_state(
     plan = store.read_artifact_json(workflow_id, "delib.plan")
     input_doc = store.read_artifact_json(workflow_id, "delib.input")
     decisions = store.read_artifact_json(workflow_id, "delib.decisions")
+    group_revocations = store.read_artifact_json(workflow_id, "delib.group_revocations")
     has_any = any(
-        item is not None for item in (manifest, report, lease, plan, input_doc, decisions)
+        item is not None
+        for item in (manifest, report, lease, plan, input_doc, decisions, group_revocations)
     )
     if not has_any:
         raise DeliberationError(
@@ -320,6 +341,11 @@ def read_deliberation_state(
         "plan": plan if isinstance(plan, dict) else None,
         "input": input_doc if isinstance(input_doc, dict) else None,
         "decisions": decisions if isinstance(decisions, dict) else None,
+        "group_revocations": (
+            group_revocations
+            if isinstance(group_revocations, Mapping)
+            else None
+        ),
         "now": current.isoformat(),
     }
     if isinstance(manifest, dict) and isinstance(report, dict):
@@ -355,7 +381,36 @@ def read_deliberation_state(
             }
         )
         return result
-    # No final manifest: incomplete / orphaned.
+    # No final manifest: distinguish an unfinished publication from a crashed
+    # orphan.  A written report/decisions or a terminal failed lease is
+    # "incomplete", while a missing/expired running lease with no report is
+    # "orphaned".
+    lease_status = str(lease.get("status") or "") if isinstance(lease, Mapping) else ""
+    lease_error = str(lease.get("error_code") or "") if isinstance(lease, Mapping) else ""
+    publication_incomplete = bool(
+        isinstance(report, dict)
+        or isinstance(decisions, dict)
+        or lease_status in ("failed", "cancelled")
+        or lease_error
+    )
+    if publication_incomplete:
+        result.update(
+            {
+                "status": "incomplete",
+                "completeness": "incomplete",
+                "workflow_status": "incomplete",
+                "published": False,
+                "terminal": True,
+                "orphaned": False,
+                "publication_status": "incomplete",
+                "reason": lease_error or "publication_incomplete",
+            }
+        )
+        if isinstance(report, dict):
+            result["incomplete_report"] = (
+                "report exists but manifest is unpublished; accounting/publication incomplete"
+            )
+        return result
     result.update(
         {
             "status": "orphaned",
@@ -368,10 +423,6 @@ def read_deliberation_state(
             "reason": reason,
         }
     )
-    if isinstance(report, dict) and not isinstance(manifest, dict):
-        result["incomplete_report"] = (
-            "report exists but manifest is unpublished; accounting/publication incomplete"
-        )
     return result
 
 
@@ -641,7 +692,10 @@ def list_deliberations(
                 owner_ws = state["plan"].get("workspace_root")
             if not owner_ws and isinstance(state.get("input"), Mapping):
                 owner_ws = state["input"].get("workspace_root")
-            if owner_ws and str(Path(owner_ws).resolve()) != ws_str:
+            if not owner_ws:
+                # Fail closed: unowned artifacts never leak into a workspace list.
+                continue
+            if str(Path(owner_ws).resolve()) != ws_str:
                 continue
         display = _display_status(state)
         if status and display != status:
@@ -958,6 +1012,7 @@ def _report_view_data(state: Mapping[str, Any]) -> dict[str, Any]:
         "estimated": bool(accounts.get("estimated", False)),
         "accounting_incomplete": bool(accounts.get("accounting_incomplete", False)),
         "groups": sanitize_external(report.get("groups") or []),
+        "matters": sanitize_external(report.get("matters") or []),
         "options": sanitize_external(report.get("options") or []),
         "pending": sanitize_external(report.get("pending") or []),
         "questions": sanitize_external(report.get("questions") or []),
@@ -1053,18 +1108,31 @@ def read_safe_events(
     workflow_id: str,
     *,
     limit: int = 200,
+    include_workflow_node_events: bool = False,
 ) -> list[dict[str, Any]]:
-    """Read deliberation.event.v1 events (safe metadata, no raw content)."""
+    """Read deliberation events (safe metadata, no raw content).
+
+    When ``include_workflow_node_events`` is true, also include scheduler
+    ``node_terminal`` events persisted by the workflow store so cross-process
+    workflow graphs can reconstruct node status.
+    """
     trace_artifact = store.read_artifact_json(workflow_id, "delib.trace")
     try:
-        persisted = store.workflow_store(workflow_id).read_events()
+        persisted = store.workflow_store(workflow_id, create=False).read_events()
     except Exception:  # noqa: BLE001
         persisted = []
     persisted_delib = [
         dict(item)
         for item in persisted
         if isinstance(item, Mapping)
-        and item.get("schema_version") == "deliberation.event.v1"
+        and (
+            item.get("schema_version") == "deliberation.event.v1"
+            or (
+                include_workflow_node_events
+                and item.get("type") == "node_terminal"
+                and not item.get("schema_version")
+            )
+        )
     ]
     events: list[dict[str, Any]] = []
     if persisted_delib:
@@ -1122,6 +1190,44 @@ def read_report_view(
         )
     report = state.get("report") if isinstance(state.get("report"), Mapping) else {}
     decisions = state.get("decisions") if isinstance(state.get("decisions"), Mapping) else {}
+    revocation_record = state.get("group_revocations")
+    revoked_groups: set[str] = set()
+    if isinstance(revocation_record, Mapping):
+        revoked_groups = {
+            str(item)
+            for item in (revocation_record.get("revoked_group_ids") or [])
+            if isinstance(item, str)
+        }
+    if revoked_groups:
+        def _strip_groups(items: Any) -> list[Any]:
+            out: list[Any] = []
+            for item in items or []:
+                if not isinstance(item, Mapping):
+                    continue
+                item_id = item.get("id")
+                if item.get("record_type") == "group" or (
+                    item_id in revoked_groups and "members" in item
+                ):
+                    continue
+                copied = dict(item)
+                if isinstance(copied.get("grouping_ids"), (list, tuple)):
+                    copied["grouping_ids"] = [
+                        gid for gid in copied["grouping_ids"] if gid not in revoked_groups
+                    ]
+                out.append(copied)
+            return out
+        report = dict(report)
+        report["groups"] = _strip_groups(report.get("groups"))
+        report["conclusions"] = _strip_groups(report.get("conclusions"))
+        report["matters"] = _strip_groups(report.get("matters"))
+        decisions = dict(decisions)
+        if isinstance(decisions.get("groups"), (list, tuple)):
+            decisions["groups"] = _strip_groups(decisions.get("groups"))
+        if isinstance(decisions.get("conclusions"), (list, tuple)):
+            decisions["conclusions"] = _strip_groups(decisions.get("conclusions"))
+        if isinstance(decisions.get("matters"), (list, tuple)):
+            decisions["matters"] = _strip_groups(decisions.get("matters"))
+        state = {**state, "report": report, "decisions": decisions}
     header = {
         "workflow_id": workflow_id,
         "deliberation_id": workflow_id,

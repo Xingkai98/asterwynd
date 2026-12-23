@@ -187,7 +187,8 @@
           state.detail = msg.deliberation;
           state.workflow = msg.workflow;
           renderDetailHeader();
-          if (msg.deliberation.terminal || msg.deliberation.published) {
+          if (msg.deliberation.terminal || msg.deliberation.published ||
+              msg.deliberation.status === 'orphaned' || msg.deliberation.status === 'incomplete') {
             loadSubtabData();
           }
         }
@@ -380,7 +381,9 @@
       return;
     }
     clear(content);
+    renderProgressBar(content);
     renderReportOverview(content, reportResp.body);
+    renderMatters(content, reportResp.body.matters || []);
     if (!conclusionsResp.ok) {
       content.appendChild(create('div', 'delib-empty', `结论加载失败：${errorText(conclusionsResp)}`));
       return;
@@ -406,6 +409,54 @@
     state.activeData = { report: reportResp.body, conclusions: items };
   }
 
+  function renderProgressBar(container) {
+    const wf = state.workflow;
+    if (!wf || !Array.isArray(wf.nodes) || !wf.nodes.length) return;
+    const box = create('div', 'delib-progress-bar');
+    box.appendChild(create('div', 'delib-section-label', '进度 / 阶段状态'));
+    const nodes = wf.nodes || [];
+    const counts = {};
+    nodes.forEach(n => { const st = n.status || 'unknown'; counts[st] = (counts[st] || 0) + 1; });
+    box.appendChild(create('div', 'delib-muted',
+      `nodes ${nodes.length} · edges ${(wf.edges || []).length} · ` +
+      Object.keys(counts).sort().map(k => `${k}=${counts[k]}`).join(' ')));
+    const strip = create('div', 'delib-stage-strip');
+    nodes.forEach(n => {
+      const chip = create('span', `delib-chip status-${n.status || 'unknown'}`,
+        `${n.id || '?'}${n.kind ? '(' + n.kind + ')' : ''}: ${n.status || 'unknown'}`);
+      strip.appendChild(chip);
+    });
+    box.appendChild(strip);
+    container.appendChild(box);
+  }
+
+  function renderMatters(container, matters) {
+    if (!matters || !matters.length) return;
+    const box = create('div', 'delib-matters');
+    box.appendChild(create('div', 'delib-section-label', `Matters / 议题 (${matters.length})`));
+    matters.forEach(matter => {
+      const card = create('div', 'delib-matter-card');
+      card.appendChild(create('strong', '', `${matter.id || ''} · ${matter.kind || 'proposition'}`));
+      if (matter.statement) card.appendChild(create('div', 'delib-muted', `statement: ${matter.statement}`));
+      if (matter.ref) card.appendChild(create('div', 'delib-muted', `ref: ${matter.ref}`));
+      const positions = matter.positions || [];
+      if (positions.length) {
+        positions.forEach(pos => {
+          card.appendChild(create('div', 'delib-muted',
+            `claims: ${(pos.claim_ids || []).join(', ') || '-'} · options: ${(pos.option_ids || []).join(', ') || '-'}`));
+        });
+      }
+      if (matter.grouping_ids && matter.grouping_ids.length) {
+        card.appendChild(create('div', 'delib-muted', `grouping_ids: ${matter.grouping_ids.join(', ')}`));
+      }
+      if (matter.pending_ids && matter.pending_ids.length) {
+        card.appendChild(create('div', 'delib-muted', `pending: ${matter.pending_ids.join(', ')}`));
+      }
+      box.appendChild(card);
+    });
+    container.appendChild(box);
+  }
+
   function renderReportOverview(container, data) {
     const box = create('div', 'delib-report-overview');
     box.appendChild(create('div', 'delib-section-label', '报告摘要（只读投影）'));
@@ -423,6 +474,9 @@
     }
     if (data.groups && data.groups.length) {
       box.appendChild(create('div', 'delib-muted', `展示分组 ${data.groups.length} 个（仅展示，不共享核验）`));
+    }
+    if (data.matters && data.matters.length) {
+      box.appendChild(create('div', 'delib-muted', `Matters ${data.matters.length} 个`));
     }
     if (data.unmentioned_by_analyst && data.unmentioned_by_analyst.length) {
       box.appendChild(create('div', 'delib-muted', `unmentioned_by_analyst: ${data.unmentioned_by_analyst.length}`));
@@ -522,7 +576,22 @@
     const report = reportResp.body;
     const groups = report.groups || [];
     const options = report.options || [];
+    const matters = report.matters || [];
     const wrap = create('div', 'delib-opinions');
+    if (matters.length) {
+      wrap.appendChild(create('div', 'delib-section-label', `Matters / 议题 (${matters.length})`));
+      matters.forEach(matter => {
+        const mcard = create('div', 'delib-matter-card');
+        mcard.appendChild(create('strong', '', `${matter.id || ''} · ${matter.kind || 'proposition'}`));
+        if (matter.statement) mcard.appendChild(create('div', 'delib-muted', `statement: ${matter.statement}`));
+        if (matter.ref) mcard.appendChild(create('div', 'delib-muted', `ref: ${matter.ref}`));
+        (matter.positions || []).forEach(pos => {
+          mcard.appendChild(create('div', 'delib-muted',
+            `positions: claims=${(pos.claim_ids || []).join(', ') || '-'} options=${(pos.option_ids || []).join(', ') || '-'}`));
+        });
+        wrap.appendChild(mcard);
+      });
+    }
     wrap.appendChild(create('div', 'delib-muted', 'DisplayGroup 仅影响展示与阅读顺序，可撤销，不共享核验/来源/异议；未建立关系的项保持 unknown。'));
     if (groups.length) {
       groups.forEach(group => {
@@ -536,6 +605,22 @@
           group.related.forEach(rel => {
             card.appendChild(create('div', 'delib-muted', `related ${rel.left} ↔ ${rel.right} (${rel.relation}) ${rel.common_mechanism ? 'mechanism=' + rel.common_mechanism : ''}`));
           });
+        }
+        if (group.revocable !== false && group.id) {
+          const revokeBtn = create('button', 'delib-link-btn', '撤销展示分组（仅展示层）');
+          revokeBtn.type = 'button';
+          revokeBtn.addEventListener('click', async () => {
+            const resp = await api(withWorkspace(`/api/deliberations/${encodeURIComponent(state.selectedId)}/groups/${encodeURIComponent(group.id)}/revoke`), {
+              method: 'POST',
+              body: JSON.stringify({ reason: 'user revoked' }),
+            });
+            if (!resp.ok) {
+              showStatus(errorText(resp), true);
+              return;
+            }
+            await loadOpinions();
+          });
+          card.appendChild(revokeBtn);
         }
         wrap.appendChild(card);
       });

@@ -395,8 +395,8 @@ def test_solution_design_adapter_and_checkers_no_prototype_run(tmp_path, builder
         check_id="dependency_snapshot",
         predicate="dependency_absent",
         params={"name": "never-installed"},
-        scope="pydantic",
-        object_id="dependency:pydantic",
+        scope="never-installed",
+        object_id="requirement:R1",
         revision="r1",
     )
     assert ad("dependency_snapshot")(q_abs, snapshot).relation == "supports"
@@ -729,16 +729,38 @@ def test_core_purity_no_domain_literals_or_runtime_imports():
         "prototype_run",
         "hunk_id",
     ]
+    # Top-level service.py / views.py are explicit compatibility re-export shims
+    # for the runtime/product layer; all other core modules must remain pure.
+    allowed_core = {
+        "assertions.py", "canonical.py", "checkers.py", "models.py",
+        "normalize.py", "parse.py", "parsing.py", "policy.py", "render.py",
+        "replay.py", "__init__.py",
+    }
+    forbidden_import_roots = (
+        "agent.deliberation.runtime",
+        "agent.deliberation_profiles",
+        "agent.subagent",
+        "agent.loop",
+        "agent.llm",
+        "agent.state_store",
+        "agent.tools",
+        "web",
+    )
     files = sorted(p for p in core_dir.glob("*.py"))
     assert files
     for path in files:
         text = path.read_text(encoding="utf-8")
         for literal in forbidden_literals:
             assert literal not in text, f"{path.name} contains domain literal {literal!r}"
+        if path.name in ("service.py", "views.py"):
+            continue
+        assert path.name in allowed_core, f"unexpected core module {path.name}"
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith(("from agent.", "import agent.")):
-                assert "agent.deliberation" in stripped, f"core imports runtime/profile: {path.name}: {line}"
+                for root in forbidden_import_roots:
+                    assert root not in stripped, f"core imports runtime/profile: {path.name}: {line}"
+                assert "agent.deliberation" in stripped, f"core imports external module: {path.name}: {line}"
             if stripped.startswith("from .") or stripped.startswith("import ."):
                 assert False, f"unexpected relative import in {path.name}"
 

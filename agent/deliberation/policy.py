@@ -640,6 +640,7 @@ def _validate_profile_limits(limits: Mapping[str, Any], path: str) -> None:
     allowed = {
         "max_participants", "max_claims", "max_options", "max_evidence_requests",
         "max_output_bytes", "max_links", "max_group_members", "max_packet_claims",
+        "max_fan_in",
     }
     unknown = sorted(set(limits) - allowed)
     if unknown:
@@ -1150,6 +1151,57 @@ def parse_resolved_policy(raw: Any, *, path: str = "policy") -> ResolvedPolicy:
         or max_group_members < 1
     ):
         raise SchemaError(f"{path}.max_group_members", "must be a positive integer")
+    # Cross-validate declared decision policy against declared checkers so an
+    # offline bundle cannot invent checker permissions or dispositions.
+    checker_by_id_version = {
+        (checker.check_id, checker.checker_version): checker for checker in checkers
+    }
+    checker_by_id: dict[str, list[CheckerSpec]] = {}
+    for checker in checkers:
+        checker_by_id.setdefault(checker.check_id, []).append(checker)
+    dispositions = expect_str_list(data.get("dispositions"), f"{path}.dispositions")
+    fallback = decision_policy.fallback
+    human_disp = decision_policy.human_disposition
+    if dispositions:
+        for name in (fallback, human_disp):
+            if name is not None and name not in dispositions:
+                raise SchemaError(
+                    f"{path}.decision_policy",
+                    f"disposition {name!r} is not in policy dispositions",
+                )
+    for grant in decision_policy.grants:
+        if dispositions and grant.disposition not in dispositions:
+            raise SchemaError(
+                f"{path}.decision_policy.grants",
+                f"grant disposition {grant.disposition!r} is not in dispositions",
+            )
+        candidates = checker_by_id.get(grant.check_id, [])
+        if not candidates:
+            raise SchemaError(
+                f"{path}.decision_policy.grants",
+                f"grant references unknown checker {grant.check_id!r}",
+            )
+        if not any(
+            checker.predicate(grant.predicate) is not None for checker in candidates
+        ):
+            raise SchemaError(
+                f"{path}.decision_policy.grants",
+                f"grant predicate {grant.predicate!r} is not declared by {grant.check_id!r}",
+            )
+    for rule in decision_policy.evidence_rules:
+        candidates = checker_by_id.get(rule.check_id, [])
+        if not candidates:
+            raise SchemaError(
+                f"{path}.decision_policy.evidence_rules",
+                f"evidence rule references unknown checker {rule.check_id!r}",
+            )
+        if not any(
+            checker.predicate(rule.predicate) is not None for checker in candidates
+        ):
+            raise SchemaError(
+                f"{path}.decision_policy.evidence_rules",
+                f"evidence rule predicate {rule.predicate!r} is not declared by {rule.check_id!r}",
+            )
     return ResolvedPolicy(
         profile_id=profile_id,
         profile_version=profile_version,
@@ -1164,7 +1216,7 @@ def parse_resolved_policy(raw: Any, *, path: str = "policy") -> ResolvedPolicy:
         object_kinds=expect_str_list(data.get("object_kinds"), f"{path}.object_kinds"),
         categories=expect_str_list(data.get("categories"), f"{path}.categories"),
         impact_scale=expect_str_list(data.get("impact_scale"), f"{path}.impact_scale"),
-        dispositions=expect_str_list(data.get("dispositions"), f"{path}.dispositions"),
+        dispositions=dispositions,
         checkers=checkers,
         decision_policy=decision_policy,
         verified_material_sources=expect_str_list(

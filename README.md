@@ -175,8 +175,10 @@ cp .env.example .env
 uv run asterwynd run "Hello"          # CLI 单轮
 uv run asterwynd                       # CLI 交互模式
 uv run asterwynd web --port 8000       # Web UI
-uv run asterwynd deliberate list-profiles
-uv run asterwynd deliberate run --config configs/deliberation/code-review.example.yaml --dry-run
+uv run asterwynd deliberate list-profiles --app-config configs/deliberation/deployment.example.yaml
+uv run asterwynd deliberate run --config configs/deliberation/code-review.example.yaml \
+  --app-config configs/deliberation/deployment.example.yaml --workspace . --dry-run
+# 自包含输入 fixture：configs/deliberation/inputs/{pr-42.json,issue-357.json}
 uv run pytest -q                       # 跑测试
 
 # 本地 benchmark（fake runner smoke，确定性）

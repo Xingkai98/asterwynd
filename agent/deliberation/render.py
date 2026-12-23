@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Mapping
 
+from agent.deliberation.assertions import _observation_trusted
 from agent.deliberation.canonical import canonical_copy, canonical_json
 from agent.deliberation.models import (
     Claim,
@@ -378,12 +379,23 @@ def _project_conclusion_disposition(
 
         # Core safety invariant: likely_false stays in the pending bucket and is
         # never projected as a refuted/ignorable fact.  A profile can only opt
-        # into a specific non-ignorable handling via a grant; otherwise fallback.
-        if conclusion.verification == "likely_false" and chosen not in (fallback, human):
-            rule_ids.append(f"rejected_disposition:{chosen}")
-            chosen = fallback if fallback is not None else None
-            if chosen is not None:
-                rule_ids.append(f"fallback:{chosen}")
+        # into fallback/human handling; verified_ignorable is always forbidden.
+        if conclusion.verification == "likely_false":
+            allowed_likely = {
+                item for item in (fallback, human) if item not in (None, "verified_ignorable")
+            }
+            if chosen not in allowed_likely:
+                if chosen is not None:
+                    rule_ids.append(f"rejected_disposition:{chosen}")
+                if fallback in allowed_likely:
+                    chosen = fallback
+                    rule_ids.append(f"fallback:{chosen}")
+                elif human in allowed_likely:
+                    chosen = human
+                    rule_ids.append(f"human:{chosen}")
+                else:
+                    chosen = None
+                    rule_ids.append("no_permitted_disposition")
 
     if chosen is not None and dispositions and chosen not in dispositions:
         rule_ids.append(f"rejected_disposition:{chosen}")
@@ -423,15 +435,18 @@ def _evidence_rule_allows_cell(
     policy: ResolvedPolicy,
     criterion: Any,
     obs_by_id: Mapping[str, Any],
+    assertion: Any,
 ) -> bool:
     rules = policy.decision_policy.evidence_rules
     if not rules:
         return True
-    if conclusion.assertion_view is None:
+    if conclusion.assertion_view is None or assertion is None:
         return False
     view = conclusion.assertion_view
     for rule in rules:
         if rule.predicate != view.predicate:
+            continue
+        if assertion.role != rule.role or assertion.expected != rule.expected:
             continue
         if conclusion.verification not in rule.allowed_verifications:
             continue
@@ -446,6 +461,13 @@ def _evidence_rule_allows_cell(
             if obs is None or obs.check_id != rule.check_id:
                 continue
             if obs.assertion_key is not None and obs.assertion_key.predicate != rule.predicate:
+                continue
+            if obs.status != "ok" or obs.strength != "direct":
+                continue
+            if obs.relation not in ("supports", "refutes"):
+                continue
+            trusted, _, _ = _observation_trusted(obs, policy)
+            if not trusted:
                 continue
             return True
     return False
@@ -486,6 +508,7 @@ def _derive_option_statuses(
     hard_violated: dict[str, list[str]] = {option.id: [] for option in active_options}
     hard_unknown: dict[str, list[str]] = {option.id: [] for option in active_options}
     hard_met: dict[str, list[str]] = {option.id: [] for option in active_options}
+    hard_not_applicable: dict[str, list[str]] = {option.id: [] for option in active_options}
 
     for option in active_options:
         option_status: dict[str, dict[str, Any]] = {}
@@ -504,23 +527,36 @@ def _derive_option_statuses(
                     if conclusion.claim_ids
                     else None
                 )
-                assessment = None
-                if claim is not None and isinstance(claim.extension, Mapping):
-                    raw = claim.extension.get("assessment", claim.extension.get("criterion_assessment"))
-                    if isinstance(raw, str) and raw in ("met", "violated", "unknown", "not_applicable"):
-                        assessment = raw
                 if conclusion.kind != "assertion":
                     continue
                 criterion = snapshot.criterion_by_id(criterion_id) if snapshot is not None else None
+                assertion = (
+                    _assertion_by_id(claim, conclusion.assertion_ids[0])
+                    if claim is not None and conclusion.assertion_ids
+                    else None
+                )
                 if criterion is None or not _evidence_rule_allows_cell(
-                    conclusion, decisions, policy, criterion, obs_by_id
+                    conclusion, decisions, policy, criterion, obs_by_id, assertion
                 ):
                     continue
                 verification = conclusion.verification
-                if verification == "verified_true":
-                    cell = assessment or "met"
-                elif verification == "verified_false":
-                    cell = _OPPOSITE_ASSESSMENT.get(assessment or "met", "unknown")
+                # Model-authored claim.extensions.assessment is only a suggestion;
+                # verified cells derive exclusively from trusted verification plus
+                # the assertion's declared direction (one-time mapping).
+                if assertion is not None and assertion.expected == "holds":
+                    if verification == "verified_true":
+                        cell = "met"
+                    elif verification == "verified_false":
+                        cell = "violated"
+                    else:
+                        cell = "unknown"
+                elif assertion is not None and assertion.expected == "not_holds":
+                    if verification == "verified_true":
+                        cell = "violated"
+                    elif verification == "verified_false":
+                        cell = "met"
+                    else:
+                        cell = "unknown"
                 else:
                     cell = "unknown"
                 verified_cell.append((cell, conclusion.id, verification or "unknown"))
@@ -561,8 +597,11 @@ def _derive_option_statuses(
                 if criterion is not None and criterion.priority == "hard":
                     if cell_status == "violated":
                         hard_violated[option.id].append(criterion_id)
-                    elif cell_status == "met" or cell_status == "not_applicable":
+                    elif cell_status == "met":
                         hard_met[option.id].append(criterion_id)
+                    elif cell_status == "not_applicable":
+                        hard_not_applicable[option.id].append(criterion_id)
+                        hard_unknown[option.id].append(criterion_id)
                     else:
                         hard_unknown[option.id].append(criterion_id)
         statuses[option.id] = option_status
@@ -572,8 +611,10 @@ def _derive_option_statuses(
         bool(hard_violated[option.id]) for option in active_options
     )
     any_hard_unknown = any(bool(ids) for ids in hard_unknown.values())
-    all_hard_met = bool(active_options) and all(
-        not hard_violated[option.id] and not hard_unknown[option.id]
+    all_hard_met = bool(active_options) and bool(hard_criteria) and all(
+        len(hard_met[option.id]) == len(hard_criteria)
+        and not hard_violated[option.id]
+        and not hard_unknown[option.id]
         for option in active_options
     )
     unresolved_tradeoff = any(
@@ -592,6 +633,7 @@ def _derive_option_statuses(
         "hard_violated": hard_violated,
         "hard_unknown": hard_unknown,
         "hard_met": hard_met,
+        "hard_not_applicable": hard_not_applicable,
         "any_hard_violated": any_hard_violated,
         "all_hard_violated": all_hard_violated,
         "any_hard_unknown": any_hard_unknown,

@@ -650,8 +650,10 @@ def parse_analysis_output(raw: Any, path: str = "analysis") -> AnalysisOutput | 
             required={"members"},
         )
         origin = expect_str(group_data.get("origin", "analyst"), f"{group_path}.origin")
-        if origin not in ("analyst", "host"):
-            raise SchemaError(f"{group_path}.origin", "must be analyst or host")
+        if origin != "analyst":
+            # Analysis output comes from the untrusted analyst lane; host-only
+            # groups must use the separate top-level host_groups channel.
+            raise SchemaError(f"{group_path}.origin", "must be analyst")
         groups.append(
             AnalysisGroup(
                 members=expect_str_list(group_data["members"], f"{group_path}.members"),

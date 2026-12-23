@@ -94,15 +94,10 @@ class ProtectedStore:
         target = self._root.joinpath(*validated)
         base = self._root.resolve() if self._root.exists() else self._root.absolute()
         try:
+            _check_no_symlink_components(self._root)
             _check_no_symlink_components(target, stop=self._root)
         except StateStoreError as exc:
             raise ProtectedStoreError(str(exc)) from exc
-        if not self._root.exists():
-            # parent chain check for root itself
-            try:
-                _check_no_symlink_components(self._root)
-            except StateStoreError as exc:
-                raise ProtectedStoreError(str(exc)) from exc
         return target
 
     def ref_for(self, key: str) -> str:
@@ -247,12 +242,16 @@ class StateStoreFactory:
             raise PersistenceError(f"cannot create directory {path}: {exc}", path=str(path)) from exc
         _check_no_symlink_components(path, stop=self.state_root)
 
-    def workflow_store(self, workflow_id: str) -> WorkflowStore:
+    def workflow_store(self, workflow_id: str, *, create: bool = True) -> WorkflowStore:
         wid = validate_segment(workflow_id, "workflow_id")
         store = self._workflow_stores.get(wid)
         if store is None:
             root = self.state_root / "workflows" / wid
-            self._ensure_dir(root)
+            if create:
+                self._ensure_dir(root)
+            else:
+                # Read-only access must not create state directories as a side effect.
+                _check_no_symlink_components(root, stop=self.state_root)
             store = WorkflowStore(root)
             self._workflow_stores[wid] = store
         return store
@@ -334,7 +333,7 @@ class StateStoreFactory:
 
     def read_artifact(self, workflow_id: str, key: str) -> str | None:
         try:
-            store = self.workflow_store(workflow_id)
+            store = self.workflow_store(workflow_id, create=False)
             ref = store.ref(key)
             return store.path_for(ref).read_text(encoding="utf-8")
         except (OSError, ValueError, StateStoreError, PersistenceError):

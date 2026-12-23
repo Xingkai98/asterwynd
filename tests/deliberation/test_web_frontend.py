@@ -57,6 +57,9 @@ def test_deliberation_js_syntax_and_required_behaviors():
     assert "/report" in js
     assert "/evidence/" in js
     assert "/cancel" in js
+    assert "/groups/" in js and "/revoke" in js
+    assert "renderMatters" in js
+    assert "renderProgressBar" in js
     # Untrusted content rendered via textContent helpers, not innerHTML.
     assert "innerHTML" not in js
     assert "textContent" in js
@@ -82,6 +85,8 @@ def test_deliberation_js_syntax_and_required_behaviors():
         "unmentioned_by_analyst",
         "unassigned",
         "human_required",
+        "matters",
+        "delib-matter-card",
     ):
         assert token in js, token
     # No approval / merge/apply buttons or misleading positive wording.

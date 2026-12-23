@@ -367,6 +367,10 @@ class GetDeliberationTool(_DeliberationToolBase):
             "evidence_id": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 20000},
+            "revoke_group_id": {
+                "type": "string",
+                "description": "Optional display-only revocation of a revocable DisplayGroup before reading.",
+            },
         },
         "required": ["deliberation_id"],
         "additionalProperties": False,
@@ -387,6 +391,15 @@ class ReadDeliberationReportTool(_DeliberationToolBase):
             offset = kwargs.get("offset", 0)
             if isinstance(offset, bool) or not isinstance(offset, int):
                 offset = 0
+            revoke_group_id = kwargs.get("revoke_group_id")
+            if revoke_group_id is not None:
+                if not isinstance(revoke_group_id, str) or not revoke_group_id:
+                    return _error_payload(
+                        "invalid_config", "revoke_group_id must be a non-empty string"
+                    )
+                self.service.revoke_group(
+                    str(kwargs["deliberation_id"]), revoke_group_id
+                )
             data = self.service.report_view(
                 str(kwargs["deliberation_id"]),
                 view=str(kwargs.get("view") or "report"),

@@ -93,8 +93,51 @@ def load_replay_bundle(path: str | Path) -> Any:
         ) from exc
 
 
-def replay_to_report(bundle: Any) -> dict[str, Any]:
-    decisions = replay(bundle)
+def resolve_replay_profile(bundle: Any, *, profile_dir: str | Path | None = None) -> Any:
+    """Resolve the trusted profile for an offline bundle before replay.
+
+    Offline replay must validate profile-specific extension schemas and policy
+    consistency; it never trusts a bundle's self-declared checkers/policy.
+    """
+    from agent.deliberation_profiles.loader import (
+        build_trusted_components,
+        load_builtin_registry,
+        load_document_review_sample,
+        load_profile_yaml,
+        load_profiles_from_directory,
+    )
+    from agent.deliberation.policy import ProfileRegistry
+
+    profile_id = bundle.policy.profile_id
+    profile_version = bundle.policy.profile_version
+    builtins = load_builtin_registry()
+    registry = builtins.registry
+    if profile_dir is not None:
+        root = Path(profile_dir)
+        if not root.is_absolute():
+            root = (Path.cwd() / root).absolute()
+        load_profiles_from_directory(root, registry, builtins.components)
+    elif profile_id == "document_review":
+        try:
+            load_document_review_sample(registry, builtins.components)
+        except Exception:
+            pass
+    try:
+        return registry.resolve(profile_id, profile_version)
+    except KeyError as exc:
+        raise DeliberationError(
+            "unknown_profile",
+            f"offline replay cannot resolve trusted profile {profile_id!r}@{profile_version!r}",
+            detail={"profile_id": profile_id, "profile_version": profile_version},
+            exit_code=2,
+        ) from exc
+
+
+def replay_to_report(
+    bundle: Any, *, profile_spec: Any = None, profile_dir: str | Path | None = None
+) -> dict[str, Any]:
+    resolved = profile_spec or resolve_replay_profile(bundle, profile_dir=profile_dir)
+    decisions = replay(bundle, profile_spec=resolved)
     report = render(decisions, bundle.policy)
     data = report.to_dict()
     data["offline_replay"] = {

@@ -2,19 +2,36 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
 
 from agent.deliberation.canonical import canonical_json
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_MD_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#<>|])")
+
+
+def _safe_text(value: Any) -> str:
+    text = value if isinstance(value, str) else str(value)
+    text = _ANSI_RE.sub("", text)
+    text = "".join(
+        ch if (ord(ch) >= 32 and ord(ch) != 127) or ch == " " else " "
+        for ch in text
+    )
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+
+
 def _bounded(value: Any, limit: int = 1200) -> str:
     if isinstance(value, str):
-        text = value
+        text = _safe_text(value)
     else:
         try:
             text = json.dumps(value, ensure_ascii=False, sort_keys=True)
         except Exception:
-            text = str(value)
+            text = _safe_text(value)
+        text = _ANSI_RE.sub("", text).replace("\r", " ").replace("\n", " ")
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"
@@ -95,6 +112,40 @@ def render_report_markdown(
                     lines.append(f"- option `{option_id}`: {_bounded(cells, 400)}")
         else:
             lines.append(f"- {_bounded(recommendation, 800)}")
+
+    matters = report.get("matters") or []
+    lines.append("")
+    lines.append("## Matters")
+    if not matters:
+        lines.append("- 无议题记录。")
+    for matter in matters:
+        if not isinstance(matter, Mapping):
+            continue
+        lines.append(
+            f"- `{matter.get('id')}` kind=`{matter.get('kind')}` "
+            f"statement={_bounded(matter.get('statement') or '', 400)} "
+            f"ref={_bounded(matter.get('ref') or '', 200)}"
+        )
+        positions = matter.get("positions") or []
+        if positions:
+            lines.append(f"  - positions: {_bounded(positions, 500)}")
+        if matter.get("grouping_ids"):
+            lines.append(f"  - grouping_ids: {_bounded(matter.get('grouping_ids'), 300)}")
+
+    groups = report.get("groups") or []
+    if groups:
+        lines.append("")
+        lines.append("## Display Groups (revocable, display-only)")
+        for group in groups:
+            if not isinstance(group, Mapping):
+                continue
+            lines.append(
+                f"- `{group.get('id')}` origin=`{group.get('origin')}` "
+                f"relation=`{group.get('relation')}` validation=`{group.get('validation')}` "
+                f"revocable={group.get('revocable')} "
+                f"members={_bounded(group.get('members') or [], 500)} "
+                f"rationale={_bounded(group.get('rationale') or [], 400)}"
+            )
 
     # Conclusions grouped by disposition.
     conclusions = report.get("conclusions") or []

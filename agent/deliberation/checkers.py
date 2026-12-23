@@ -337,20 +337,31 @@ def _run_generic_check(
     predicate = key.predicate
 
     if capability_id == "reference_exists":
+        if not key.object_refs:
+            return _denied(query, snapshot, "missing_object_ref")
         object_id = params.get("object_id")
         revision = params.get("revision")
-        candidates = list(snapshot.objects)
         if isinstance(object_id, str):
-            candidates = [obj for obj in candidates if obj.object_id == object_id]
-        else:
-            refs = {(ref.object_id, ref.kind, ref.revision) for ref in key.object_refs}
-            candidates = [
-                obj
-                for obj in candidates
-                if (obj.object_id, obj.kind, obj.revision) in refs
-            ]
-        if isinstance(revision, str):
-            candidates = [obj for obj in candidates if obj.revision == revision]
+            policy_match = any(
+                ref.object_id == object_id
+                and (revision is None or ref.revision == revision)
+                for ref in key.object_refs
+            )
+            if not policy_match:
+                return _denied(query, snapshot, "assertion_binding_mismatch")
+        if isinstance(revision, str) and not any(
+            ref.revision == revision for ref in key.object_refs
+        ):
+            return _denied(query, snapshot, "assertion_binding_mismatch")
+        refs = {
+            (ref.object_id, ref.kind, ref.revision)
+            for ref in key.object_refs
+        }
+        candidates = [
+            obj
+            for obj in snapshot.objects
+            if (obj.object_id, obj.kind, obj.revision) in refs
+        ]
         exists = bool(candidates)
         return _observation(
             query,
@@ -371,16 +382,12 @@ def _run_generic_check(
             return _denied(query, snapshot, "missing_digest_param")
         object_id = params.get("object_id")
         refs = key.object_refs
-        if isinstance(object_id, str):
-            objects = [
-                obj
-                for obj in snapshot.objects
-                if obj.object_id == object_id
-                and (not refs or any(ref.object_id == object_id for ref in refs))
-            ]
-        else:
-            wanted = {ref.object_id for ref in refs}
-            objects = [obj for obj in snapshot.objects if obj.object_id in wanted]
+        if not refs:
+            return _denied(query, snapshot, "missing_object_ref")
+        if isinstance(object_id, str) and not any(ref.object_id == object_id for ref in refs):
+            return _denied(query, snapshot, "assertion_binding_mismatch")
+        wanted = {ref.object_id for ref in refs}
+        objects = [obj for obj in snapshot.objects if obj.object_id in wanted]
         if not objects:
             return _observation(
                 query,
@@ -419,10 +426,16 @@ def _run_generic_check(
         literal = params.get("literal")
         if not isinstance(literal, str) or not literal:
             return _denied(query, snapshot, "missing_literal_param")
-        criterion_id = params.get("criterion_id")
+        param_criterion_id = params.get("criterion_id")
+        key_criterion_id = key.criterion_id
+        if param_criterion_id is not None and key_criterion_id is not None and param_criterion_id != key_criterion_id:
+            return _denied(query, snapshot, "assertion_binding_mismatch")
+        criterion_id = key_criterion_id or param_criterion_id
+        if not isinstance(criterion_id, str) or not criterion_id:
+            return _denied(query, snapshot, "missing_criterion_id")
         texts: list[str] = []
         for criterion in snapshot.criteria:
-            if criterion_id is None or criterion.id == criterion_id:
+            if criterion.id == criterion_id:
                 texts.append(criterion.text)
         for constraint in snapshot.constraints:
             if isinstance(constraint, str):
@@ -444,7 +457,20 @@ def _run_generic_check(
         )
 
     if capability_id == "criteria_read":
-        criterion_id = params.get("criterion_id", key.criterion_id)
+        key_criterion_id = key.criterion_id
+        param_criterion_id = params.get("criterion_id")
+        if (
+            param_criterion_id is not None
+            and key_criterion_id is not None
+            and param_criterion_id != key_criterion_id
+        ):
+            return _denied(query, snapshot, "assertion_binding_mismatch")
+        criterion_id = key_criterion_id or param_criterion_id
+        if criterion_id is None:
+            for ref in key.object_refs:
+                if ref.object_id.startswith("criterion:"):
+                    criterion_id = ref.object_id.split(":", 1)[1]
+                    break
         if predicate == "criterion_declared":
             if not isinstance(criterion_id, str) or not criterion_id:
                 return _denied(query, snapshot, "missing_criterion_id")
@@ -460,21 +486,18 @@ def _run_generic_check(
             )
         if predicate == "criterion_text_matches":
             if not isinstance(criterion_id, str) or not criterion_id:
-                if len(snapshot.criteria) == 0:
-                    return _denied(query, snapshot, "missing_criterion_id")
-                criterion = snapshot.criteria[0]
-            else:
-                criterion = snapshot.criterion_by_id(criterion_id)
-                if criterion is None:
-                    return _observation(
-                        query,
-                        snapshot,
-                        status="missing",
-                        relation="context",
-                        strength="none",
-                        result={"criterion_text_matches": False, "reason": "criterion_missing"},
-                        reason="criterion_missing",
-                    )
+                return _denied(query, snapshot, "missing_criterion_id")
+            criterion = snapshot.criterion_by_id(criterion_id)
+            if criterion is None:
+                return _observation(
+                    query,
+                    snapshot,
+                    status="missing",
+                    relation="context",
+                    strength="none",
+                    result={"criterion_text_matches": False, "reason": "criterion_missing"},
+                    reason="criterion_missing",
+                )
             substring = params.get("substring")
             exact = params.get("text")
             if isinstance(substring, str):

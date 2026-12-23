@@ -104,6 +104,7 @@ class HandlerContext:
     snapshot_handle: str
     node_participants: Mapping[str, ResolvedLane]
     gather_upstreams: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    packet_progress: dict[str, Any] = field(default_factory=dict)
 
 
 def _sanitize_slot_value(value: Any, *, max_len: int = 240) -> str:
@@ -633,9 +634,9 @@ def _denied_observation(spec, snapshot, reason: str) -> Observation:
         check_id=spec.check_id,
         checker_version=spec.checker_version,
         input_hash=snapshot.input_hash,
-        target_claim_id=None,
-        target_assertion_id=None,
-        assertion_key=None,
+        target_claim_id=spec.target_claim_id,
+        target_assertion_id=spec.target_assertion_id,
+        assertion_key=spec.assertion_key,
         scope=spec.scope,
         params=spec.params,
         result={"error": reason},
@@ -775,6 +776,29 @@ class OutCollectHandler:
         )
         skipped = sum(1 for nid in expected_nodes if statuses.get(nid) == "skipped")
         missing = len(expected_nodes) - completed - failed - skipped
+        progress = self.context.packet_progress if isinstance(self.context.packet_progress, dict) else {}
+        pages_read = sorted(
+            int(item) for item in progress.get("pages_read", []) if isinstance(item, int)
+        )
+        pages_total = int(progress.get("total_pages", 0) or 0)
+        after_payload = {
+            "schema_version": "deliberation.index.after.v1",
+            "workflow_id": self.context.workflow_id,
+            "observation_ids": [],
+            "rejected_requests": [],
+            "skipped_due_budget": False,
+            "packet_progress": {
+                "pages_read": pages_read,
+                "total_pages": pages_total,
+                "all_pages_read": pages_total == 0 or len(pages_read) >= pages_total,
+            },
+        }
+        try:
+            self.context.io.write_artifact_json("delib.index.after", after_payload)
+        except PersistenceError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise PersistenceError(f"index after write failed: {exc}") from exc
         report_ref = f"artifact://workflow/{self.context.workflow_id}/delib.report"
         manifest_ref = f"artifact://workflow/{self.context.workflow_id}/delib.manifest"
         text = "\n".join(

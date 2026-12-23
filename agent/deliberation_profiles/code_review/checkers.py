@@ -267,6 +267,72 @@ def _object_path_and_span(snapshot: Snapshot, ref: ObjectRef) -> tuple[str | Non
     return path, span, side
 
 
+def _target_file_binding(
+    snapshot: Snapshot,
+    query: CheckSpec,
+    params: Mapping[str, Any],
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve the target file/side from the assertion key; params may only echo it."""
+    key = query.assertion_key
+    path = None
+    side = None
+    span = None
+    if key.object_refs:
+        ref = key.object_refs[0]
+        obj = None
+        for candidate in snapshot.objects:
+            if candidate.object_id == ref.object_id and (
+                ref.revision is None or candidate.revision == ref.revision
+            ):
+                obj = candidate
+                break
+        path, span, side = _object_path_and_span(snapshot, obj or ref)
+        if side is None and obj is not None:
+            ext = obj.extension if isinstance(obj.extension, Mapping) else {}
+            if isinstance(ext.get("side"), str):
+                side = ext["side"]
+    if side is None:
+        ext = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
+        base_sha = ext.get("base_sha")
+        head_sha = ext.get("head_sha") or snapshot.revision
+        if key.object_refs:
+            rev = key.object_refs[0].revision
+            if rev is not None and rev == head_sha:
+                side = "new"
+            elif rev is not None and rev == base_sha:
+                side = "old"
+    param_file = params.get("file") if isinstance(params.get("file"), str) else None
+    param_side = params.get("side") if isinstance(params.get("side"), str) else None
+    if param_file and path and param_file != path:
+        return None, None, "assertion_binding_mismatch"
+    if param_side and side and param_side != side:
+        return None, None, "assertion_binding_mismatch"
+    return (path or param_file), (side or param_side), None
+
+
+def _file_parse_state(
+    snapshot: Snapshot,
+    file: str | None,
+    side: str | None,
+) -> tuple[str, list[ObjectRef]]:
+    objs = _file_objects(snapshot, file=file, side=side)
+    if not objs:
+        return "file_content_missing", []
+    for obj in objs:
+        ext = obj.extension if isinstance(obj.extension, Mapping) else {}
+        content = ext.get("content")
+        if not isinstance(content, str):
+            return "file_content_missing", objs
+        path = ext.get("path") or obj.locator or file or ""
+        if not str(path).endswith(".py"):
+            return "not_python_file", objs
+        try:
+            ast.parse(content)
+        except SyntaxError:
+            return "unparseable_python_file", objs
+    return "ok", objs
+
+
 class _CodeReviewCheckers:
     def __init__(self) -> None:
         self.reader = CodeSpanReader()
@@ -323,8 +389,15 @@ class _CodeReviewCheckers:
         if not isinstance(symbol, str) or not symbol:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_symbol_param"}, reason="missing_symbol_param")
-        file = params.get("file") if isinstance(params.get("file"), str) else None
-        side = params.get("side") if isinstance(params.get("side"), str) else None
+        file, side, bind_err = _target_file_binding(snapshot, query, params)
+        if bind_err is not None:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": bind_err}, reason=bind_err)
+        state, _objs = _file_parse_state(snapshot, file, side)
+        if state != "ok":
+            return _obs(query, snapshot, status="missing", relation="context", strength="none",
+                        result={"symbol_exists": False, "reason": state},
+                        reason=state)
         matches = []
         for obj in snapshot.objects:
             if obj.kind != "symbol":
@@ -337,12 +410,6 @@ class _CodeReviewCheckers:
             if side is not None and ext.get("side") != side:
                 continue
             matches.append(obj)
-        if not matches:
-            # If no file text was available at all, absence cannot be confirmed.
-            if not _file_objects(snapshot, file=file, side=side):
-                return _obs(query, snapshot, status="missing", relation="context", strength="none",
-                            result={"symbol_exists": False, "reason": "file_content_missing"},
-                            reason="file_content_missing")
         return _obs(
             query,
             snapshot,
@@ -352,9 +419,11 @@ class _CodeReviewCheckers:
             result={
                 "symbol_exists": bool(matches),
                 "symbol": symbol,
+                "file": file,
+                "side": side,
                 "objects": sorted(obj.object_id for obj in matches),
             },
-            reason="snapshot Python AST symbol scan",
+            reason="snapshot Python AST symbol scan (complete in selected file scope)",
         )
 
     # -- call_site_reachable ------------------------------------------------
@@ -364,8 +433,15 @@ class _CodeReviewCheckers:
         if not isinstance(callee, str) or not callee:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_callee_param"}, reason="missing_callee_param")
-        file = params.get("file") if isinstance(params.get("file"), str) else None
-        side = params.get("side") if isinstance(params.get("side"), str) else None
+        file, side, bind_err = _target_file_binding(snapshot, query, params)
+        if bind_err is not None:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": bind_err}, reason=bind_err)
+        state, _objs = _file_parse_state(snapshot, file, side)
+        if state != "ok":
+            return _obs(query, snapshot, status="missing", relation="context", strength="none",
+                        result={"call_site_exists": False, "reason": state},
+                        reason=state)
         matches = []
         for obj in snapshot.objects:
             if obj.kind != "call":
@@ -378,10 +454,6 @@ class _CodeReviewCheckers:
             if side is not None and ext.get("side") != side:
                 continue
             matches.append(obj)
-        if not matches and not _file_objects(snapshot, file=file, side=side):
-            return _obs(query, snapshot, status="missing", relation="context", strength="none",
-                        result={"call_site_exists": False, "reason": "file_content_missing"},
-                        reason="file_content_missing")
         return _obs(
             query,
             snapshot,
@@ -391,6 +463,8 @@ class _CodeReviewCheckers:
             result={
                 "call_site_exists": bool(matches),
                 "callee": callee,
+                "file": file,
+                "side": side,
                 "objects": sorted(obj.object_id for obj in matches),
             },
             reason="static call site existence only (not reachability for a specific input)",
@@ -400,10 +474,14 @@ class _CodeReviewCheckers:
         params = _params(query)
         callee_filter = params.get("callee") if isinstance(params.get("callee"), str) else None
         function_filter = params.get("function") if isinstance(params.get("function"), str) else None
-        file_filter = params.get("file") if isinstance(params.get("file"), str) else None
-        side_filter = params.get("side") if isinstance(params.get("side"), str) else "new"
+        file_bind, side_bind, bind_err = _target_file_binding(snapshot, query, params)
+        if bind_err is not None:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": bind_err}, reason=bind_err)
+        file_filter = file_bind
+        side_filter = side_bind or "new"
         files = _file_objects(snapshot, file=file_filter, side=side_filter)
-        if not files:
+        if not files and side_bind is None:
             files = _file_objects(snapshot, file=file_filter, side=None)
         if not files:
             return _obs(query, snapshot, status="missing", relation="context", strength="none",
@@ -411,14 +489,21 @@ class _CodeReviewCheckers:
                         reason="file_content_missing")
         findings: list[dict[str, Any]] = []
         parsed_any = False
+        unparsed: list[str] = []
         for obj in files:
             ext = obj.extension if isinstance(obj.extension, Mapping) else {}
             content = ext.get("content")
+            path = ext.get("path") or obj.locator or file_filter or ""
             if not isinstance(content, str):
+                unparsed.append(str(path))
+                continue
+            if not str(path).endswith(".py"):
+                unparsed.append(str(path))
                 continue
             try:
                 tree = ast.parse(content)
             except SyntaxError:
+                unparsed.append(str(path))
                 continue
             parsed_any = True
             for node in ast.walk(tree):
@@ -448,23 +533,31 @@ class _CodeReviewCheckers:
                                 "lines": lines,
                             }
                         )
-        if not parsed_any:
-            return _obs(query, snapshot, status="error", relation="context", strength="none",
-                        result={"repeated_query_on_path": False, "reason": "no_parseable_python_file"},
-                        reason="no_parseable_python_file")
-        result = {
-            "repeated_query_on_path": bool(findings),
-            "findings": findings,
-            "basis": "static repeated call sites within one function; strength is indirect",
-        }
         if findings:
+            result = {
+                "repeated_query_on_path": True,
+                "findings": findings,
+                "unparsed_files": sorted(set(unparsed)),
+                "basis": "static repeated call sites within one function; strength is indirect",
+            }
             return _obs(
                 query, snapshot, status="ok", relation="supports", strength="indirect",
                 result=result, reason="static repeated-call path basis only; runtime effect unverified",
             )
+        if unparsed or not parsed_any:
+            return _obs(query, snapshot, status="missing", relation="context", strength="none",
+                        result={"repeated_query_on_path": False, "unparsed_files": sorted(set(unparsed)),
+                                "reason": "scope_not_fully_parseable_python"},
+                        reason="scope_not_fully_parseable_python")
+        result = {
+            "repeated_query_on_path": False,
+            "findings": [],
+            "unparsed_files": [],
+            "basis": "static repeated call sites within one function; complete parsed scope",
+        }
         return _obs(
             query, snapshot, status="ok", relation="refutes", strength="direct",
-            result=result, reason="no repeated call sites found in parsed functions",
+            result=result, reason="no repeated call sites found in fully parsed functions",
         )
 
     # -- diff_attribution ---------------------------------------------------
@@ -472,6 +565,8 @@ class _CodeReviewCheckers:
         params = _params(query)
         extension = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
         changed_lines = extension.get("changed_lines")
+        diff_paths = set(extension.get("diff_paths") or [])
+        deleted_paths = set(extension.get("deleted_paths") or [])
         base_sha = extension.get("base_sha")
         head_sha = extension.get("head_sha")
         if not isinstance(changed_lines, Mapping):
@@ -483,36 +578,55 @@ class _CodeReviewCheckers:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_object_ref"}, reason="missing_object_ref")
         path, span, side = _object_path_and_span(snapshot, ref)
-        if isinstance(params.get("path"), str):
-            path = params["path"]
-        if isinstance(params.get("side"), str):
-            side = params["side"]
         if side is None and ref.revision == base_sha:
             side = "old"
         if side is None and ref.revision == head_sha:
             side = "new"
+        param_path = params.get("path") if isinstance(params.get("path"), str) else None
+        param_side = params.get("side") if isinstance(params.get("side"), str) else None
+        if param_path and path and param_path != path:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": "assertion_binding_mismatch"}, reason="assertion_binding_mismatch")
+        if param_side and side and param_side != side:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        result={"error": "assertion_binding_mismatch"}, reason="assertion_binding_mismatch")
+        path = path or param_path
+        side = side or param_side
         if path is None:
             return _obs(query, snapshot, status="missing", relation="context", strength="none",
                         result={"introduced": "unknown", "reason": "path_unknown"},
                         reason="path_unknown")
         if side == "old":
             return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
-                        result={"introduced": "unknown", "reason": "old_side_line_mapping_missing"},
-                        reason="old_side_line_mapping_missing")
+                        result={"introduced": "unknown", "reason": "old_side_line_mapping_unavailable"},
+                        reason="old_side_line_mapping_unavailable")
         files = extension.get("files")
-        if isinstance(files, list) and path not in files:
+        if path in deleted_paths:
+            return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
+                        result={"introduced": "unknown", "path": path, "reason": "file_deleted_in_diff"},
+                        reason="file_deleted_in_diff")
+        if isinstance(files, list) and files and path not in files and path not in diff_paths:
             return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
                         result={"introduced": "unknown", "reason": "file_not_in_diff"},
                         reason="file_not_in_diff")
-        lines = changed_lines.get(path)
-        if lines is None:
-            result = {"introduced": "no", "path": path, "changed_lines": []}
-            return _obs(query, snapshot, status="ok", relation="refutes", strength="direct",
-                        result=result, reason="no changed lines for path")
-        changed = sorted({int(item) for item in lines if isinstance(item, int)})
+        raw_lines = changed_lines.get(path)
+        if raw_lines is None:
+            if path in diff_paths:
+                return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
+                            result={"introduced": "unknown", "path": path, "reason": "changed_lines_missing"},
+                            reason="changed_lines_missing")
+            return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
+                        result={"introduced": "unknown", "path": path, "reason": "file_not_in_diff"},
+                        reason="file_not_in_diff")
+        if not isinstance(raw_lines, list):
+            return _obs(query, snapshot, status="missing", relation="context", strength="none",
+                        result={"introduced": "unknown", "path": path, "reason": "changed_lines_invalid"},
+                        reason="changed_lines_invalid")
+        changed = sorted({int(item) for item in raw_lines if isinstance(item, int)})
         if not changed:
-            return _obs(query, snapshot, status="ok", relation="refutes", strength="direct",
-                        result={"introduced": "no", "path": path}, reason="no changed lines for path")
+            return _obs(query, snapshot, status="ok", relation="inconclusive", strength="none",
+                        result={"introduced": "unknown", "path": path, "reason": "changed_lines_empty"},
+                        reason="changed_lines_empty")
         if span and isinstance(span.get("start"), int) and isinstance(span.get("end"), int):
             start, end = int(span["start"]), int(span["end"])
             touched = [line for line in changed if start <= line <= end]
@@ -533,7 +647,11 @@ class _CodeReviewCheckers:
             relation="supports" if introduced else "refutes",
             strength="direct",
             result=result,
-            reason="changed-line intersection with snapshot diff attribution",
+            reason=(
+                "changed-line intersection with snapshot diff attribution"
+                if touched
+                else "span has no intersection with changed lines (direct scope check)"
+            ),
         )
 
     # -- imported evidence --------------------------------------------------
@@ -542,31 +660,44 @@ class _CodeReviewCheckers:
         extension = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
         reports = extension.get("test_reports", [])
         head_sha = extension.get("head_sha") or snapshot.revision
+        report_id = params.get("report_id") if isinstance(params.get("report_id"), str) else None
+        case_id = params.get("case_id") if isinstance(params.get("case_id"), str) else None
+        test_name = params.get("test_name") if isinstance(params.get("test_name"), str) else None
+        if not report_id or not (case_id or test_name):
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        source_tier="verified_material", issuer="test_report_import",
+                        result={"contract_case_failed": False, "reason": "missing_target_case_params"},
+                        reason="report_id and case_id/test_name are required for binding")
         if not isinstance(reports, list) or not reports:
             return _obs(query, snapshot, status="missing", relation="context", strength="none",
                         source_tier="verified_material", issuer="test_report_import",
                         result={"contract_case_failed": False, "reason": "no_test_report"},
                         reason="no_test_report")
-        report_id = params.get("report_id") if isinstance(params.get("report_id"), str) else None
-        case_id = params.get("case_id") if isinstance(params.get("case_id"), str) else None
-        test_name = params.get("test_name") if isinstance(params.get("test_name"), str) else None
+        target_path, target_span, _side = _object_path_and_span(
+            snapshot,
+            query.assertion_key.object_refs[0]
+            if query.assertion_key.object_refs
+            else ObjectRef(object_id="_none", kind="unknown"),
+        )
         stale_reports: list[dict[str, Any]] = []
+        unbound_reports: list[dict[str, Any]] = []
         matched_failed: list[dict[str, Any]] = []
         matched_passed: list[dict[str, Any]] = []
         matched_other: list[dict[str, Any]] = []
         for report in reports:
             if not isinstance(report, Mapping):
                 continue
-            if report_id is not None and report.get("id") != report_id:
+            if report.get("id") != report_id:
                 continue
             report_head = report.get("head_sha")
             report_input_hash = report.get("input_hash")
-            stale = False
-            if report_head is not None and head_sha is not None and report_head != head_sha:
-                stale = True
-            if report_input_hash is not None and report_input_hash != snapshot.input_hash:
-                stale = True
-            if stale:
+            if not isinstance(report_head, str) or not report_head:
+                unbound_reports.append({"id": report.get("id"), "reason": "missing_head_sha"})
+                continue
+            if not isinstance(report_input_hash, str) or not report_input_hash:
+                unbound_reports.append({"id": report.get("id"), "reason": "missing_input_hash"})
+                continue
+            if report_head != head_sha or report_input_hash != snapshot.input_hash:
                 stale_reports.append(dict(report))
                 continue
             cases = report.get("cases", [])
@@ -579,18 +710,32 @@ class _CodeReviewCheckers:
                     continue
                 if test_name is not None and case.get("name") != test_name and case.get("test_name") != test_name:
                     continue
+                # If the report carries file/line location, it must match the
+                # assertion target object/span.
+                case_file = case.get("file")
+                if target_path and isinstance(case_file, str) and case_file != target_path:
+                    continue
+                case_line = case.get("line")
+                if (
+                    target_span
+                    and isinstance(case_line, int)
+                    and isinstance(target_span.get("start"), int)
+                    and isinstance(target_span.get("end"), int)
+                    and not (target_span["start"] <= case_line <= target_span["end"])
+                ):
+                    continue
                 entry = {
                     "report_id": report.get("id"),
                     "case_id": case.get("id", case.get("case_id")),
                     "name": case.get("name", case.get("test_name")),
                     "status": case.get("status"),
-                    "file": case.get("file"),
-                    "line": case.get("line"),
+                    "file": case_file,
+                    "line": case_line,
                 }
-                status = str(case.get("status", "")).lower()
-                if status in ("failed", "failure", "error", "broken"):
+                status_text = str(case.get("status", "")).lower()
+                if status_text in ("failed", "failure", "error", "broken"):
                     matched_failed.append(entry)
-                elif status in ("passed", "pass", "success", "ok"):
+                elif status_text in ("passed", "pass", "success", "ok"):
                     matched_passed.append(entry)
                 else:
                     matched_other.append(entry)
@@ -602,8 +747,9 @@ class _CodeReviewCheckers:
                     "contract_case_failed": True,
                     "cases": matched_failed,
                     "head_sha": head_sha,
+                    "input_hash": snapshot.input_hash,
                 },
-                reason="verified imported test report bound to the same head/input hash",
+                reason="verified imported test report bound to the same head/input hash and target",
             )
         if matched_passed:
             return _obs(
@@ -613,6 +759,7 @@ class _CodeReviewCheckers:
                     "contract_case_failed": False,
                     "cases": matched_passed,
                     "head_sha": head_sha,
+                    "input_hash": snapshot.input_hash,
                 },
                 reason="matching contract case passed in verified imported report",
             )
@@ -627,6 +774,17 @@ class _CodeReviewCheckers:
                 },
                 reason="imported report does not match frozen head/input hash",
             )
+        if unbound_reports:
+            return _obs(
+                query, snapshot, status="missing", relation="context", strength="none",
+                source_tier="verified_material", issuer="test_report_import",
+                result={
+                    "contract_case_failed": False,
+                    "reason": unbound_reports[0]["reason"],
+                    "unbound_reports": len(unbound_reports),
+                },
+                reason="imported report lacks head_sha/input_hash binding",
+            )
         return _obs(
             query, snapshot, status="missing", relation="context", strength="none",
             source_tier="verified_material", issuer="test_report_import",
@@ -640,29 +798,36 @@ class _CodeReviewCheckers:
         extension = snapshot.extension if isinstance(snapshot.extension, Mapping) else {}
         records = extension.get("ci_records", [])
         head_sha = extension.get("head_sha") or snapshot.revision
+        record_id = params.get("record_id") if isinstance(params.get("record_id"), str) else None
+        check_name = params.get("check_name") if isinstance(params.get("check_name"), str) else None
+        if not record_id or not check_name:
+            return _obs(query, snapshot, status="denied", relation="context", strength="none",
+                        source_tier="verified_material", issuer="ci_record_import",
+                        result={"ci_check_failed": False, "reason": "missing_target_check_params"},
+                        reason="record_id and check_name are required for binding")
         if not isinstance(records, list) or not records:
             return _obs(query, snapshot, status="missing", relation="context", strength="none",
                         source_tier="verified_material", issuer="ci_record_import",
                         result={"ci_check_failed": False, "reason": "no_ci_record"},
                         reason="no_ci_record")
-        record_id = params.get("record_id") if isinstance(params.get("record_id"), str) else None
-        check_name = params.get("check_name") if isinstance(params.get("check_name"), str) else None
         stale = 0
+        unbound = 0
         failed: list[dict[str, Any]] = []
         passed: list[dict[str, Any]] = []
         for record in records:
             if not isinstance(record, Mapping):
                 continue
-            if record_id is not None and record.get("id") != record_id:
+            if record.get("id") != record_id:
                 continue
-            if (
-                record.get("head_sha") is not None
-                and head_sha is not None
-                and record.get("head_sha") != head_sha
-            ) or (
-                record.get("input_hash") is not None
-                and record.get("input_hash") != snapshot.input_hash
-            ):
+            report_head = record.get("head_sha")
+            report_input_hash = record.get("input_hash")
+            if not isinstance(report_head, str) or not report_head:
+                unbound += 1
+                continue
+            if not isinstance(report_input_hash, str) or not report_input_hash:
+                unbound += 1
+                continue
+            if report_head != head_sha or report_input_hash != snapshot.input_hash:
                 stale += 1
                 continue
             checks = record.get("checks", [])
@@ -672,26 +837,28 @@ class _CodeReviewCheckers:
                 if not isinstance(check, Mapping):
                     continue
                 name = check.get("name", check.get("check_name"))
-                if check_name is not None and name != check_name:
+                if name != check_name:
                     continue
                 entry = {"record_id": record.get("id"), "name": name, "status": check.get("status")}
-                status = str(check.get("status", "")).lower()
-                if status in ("failed", "failure", "error", "cancelled", "timed_out"):
+                status_text = str(check.get("status", "")).lower()
+                if status_text in ("failed", "failure", "error", "cancelled", "timed_out"):
                     failed.append(entry)
-                elif status in ("passed", "pass", "success", "ok"):
+                elif status_text in ("passed", "pass", "success", "ok"):
                     passed.append(entry)
         if failed:
             return _obs(
                 query, snapshot, status="ok", relation="supports", strength="direct",
                 source_tier="verified_material", issuer="ci_record_import",
-                result={"ci_check_failed": True, "checks": failed, "head_sha": head_sha},
-                reason="verified imported CI record bound to the frozen head",
+                result={"ci_check_failed": True, "checks": failed, "head_sha": head_sha,
+                        "input_hash": snapshot.input_hash},
+                reason="verified imported CI record bound to the frozen head/input and check",
             )
         if passed:
             return _obs(
                 query, snapshot, status="ok", relation="refutes", strength="direct",
                 source_tier="verified_material", issuer="ci_record_import",
-                result={"ci_check_failed": False, "checks": passed, "head_sha": head_sha},
+                result={"ci_check_failed": False, "checks": passed, "head_sha": head_sha,
+                        "input_hash": snapshot.input_hash},
                 reason="matching CI check passed in verified imported record",
             )
         if stale:
@@ -701,13 +868,19 @@ class _CodeReviewCheckers:
                 result={"ci_check_failed": False, "reason": "stale", "stale_records": stale},
                 reason="imported CI record does not match frozen head/input hash",
             )
+        if unbound:
+            return _obs(
+                query, snapshot, status="missing", relation="context", strength="none",
+                source_tier="verified_material", issuer="ci_record_import",
+                result={"ci_check_failed": False, "reason": "unbound_ci_record", "unbound_records": unbound},
+                reason="imported CI record lacks head_sha/input_hash binding",
+            )
         return _obs(
             query, snapshot, status="missing", relation="context", strength="none",
             source_tier="verified_material", issuer="ci_record_import",
             result={"ci_check_failed": False, "reason": "check_not_found"},
             reason="requested CI check not found",
         )
-
 
 _CODE_CHECKERS = _CodeReviewCheckers()
 

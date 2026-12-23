@@ -716,6 +716,16 @@ def web(
     from web.debug_hook import debug_enabled
 
     config = _load_cli_config(config_path, mode=mode)
+    if host and getattr(config, "deliberation", None) is not None:
+        import dataclasses as _dataclasses
+
+        config = _dataclasses.replace(
+            config,
+            deliberation=_dataclasses.replace(
+                config.deliberation,
+                web=_dataclasses.replace(config.deliberation.web, host=host),
+            ),
+        )
     workspace_root = _resolve_workspace(workspace)
     normalized_mode = config.agent.default_mode.value
     debug_status = "enabled" if debug_enabled() else "disabled"
@@ -1612,11 +1622,45 @@ def deliberate_show(
         raise
 
 
+@deliberate_app.command("revoke")
+def deliberate_revoke(
+    deliberation_id: str = typer.Argument(..., help="deliberation_id（一期等于 workflow_id）"),
+    group_id: str = typer.Argument(..., help="可撤销 DisplayGroup id"),
+    reason: Optional[str] = typer.Option(None, "--reason", help="撤销理由（仅展示层）"),
+    as_json: bool = typer.Option(False, "--json", help="输出机器可读 JSON"),
+    app_config: Optional[Path] = typer.Option(None, "--app-config", help="asterwynd 部署配置路径"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区（默认当前目录）"),
+    state_root: Optional[str] = typer.Option(None, "--state-root", help="受管状态根"),
+):
+    """撤销一个可撤销展示分组（仅展示层，不改核验/结论/原件）。"""
+    import json as _json
+    from agent.deliberation.runtime.errors import DeliberationError
+
+    try:
+        service = _build_deliberation_service(
+            app_config=app_config, workspace=workspace, state_root=state_root
+        )
+        result = service.revoke_group(deliberation_id, group_id, reason=reason)
+        if as_json:
+            typer.echo(_json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            typer.echo(
+                f"revoked group {result['group_id']} in deliberation {result['workflow_id']} "
+                f"(display-only; verification unchanged)"
+            )
+        raise typer.Exit(code=0)
+    except DeliberationError as exc:
+        _echo_deliberation_error(exc, as_json=as_json)
+    except typer.Exit:
+        raise
+
+
 @deliberate_app.command("replay")
 def deliberate_replay(
     bundle: Path = typer.Option(..., "--bundle", help="冻结回放包 JSON（离线、无模型）"),
     out: Optional[Path] = typer.Option(None, "--out", help="派生报告输出路径（可选）"),
     format: str = typer.Option("json", "--format", help="json|markdown"),
+    profile_dir: Optional[Path] = typer.Option(None, "--profile-dir", help="额外可信 profile 目录（用于自定义 profile 离线校验）"),
 ):
     """离线回放一个冻结 ReplayBundle；不补跑模型、不发布为原运行结果。"""
     import json as _json
@@ -1630,7 +1674,7 @@ def deliberate_replay(
 
     try:
         parsed = load_replay_bundle(bundle)
-        report = replay_to_report(parsed)
+        report = replay_to_report(parsed, profile_dir=profile_dir)
         written = write_replay_output(report, out, format=format)
         if format == "markdown":
             from agent.deliberation.runtime.report_md import render_report_markdown

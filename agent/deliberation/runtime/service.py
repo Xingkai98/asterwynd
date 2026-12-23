@@ -280,6 +280,103 @@ class DeliberationService:
             process_alive=process_alive,
         )
 
+    def revoke_group(
+        self,
+        deliberation_id: str,
+        group_id: str,
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Revoke a revocable DisplayGroup at the read/display layer only."""
+        wf = self._validate_workflow_id(deliberation_id)
+        state = read_deliberation_state(self.store, wf)
+        if state.get("status") == "running":
+            raise DeliberationError(
+                "not_terminal",
+                f"deliberation {wf!r} is still running; cannot revoke a group yet",
+                exit_code=4,
+            )
+        report = state.get("report") if isinstance(state.get("report"), Mapping) else {}
+        groups = report.get("groups") if isinstance(report, Mapping) else []
+        target = None
+        for group in groups or []:
+            if isinstance(group, Mapping) and group.get("id") == group_id:
+                target = group
+                break
+        if target is None:
+            raise DeliberationError(
+                "not_found",
+                f"display group {group_id!r} was not found in deliberation {wf!r}",
+                detail={"workflow_id": wf, "group_id": group_id},
+                exit_code=4,
+            )
+        if target.get("revocable") is False:
+            raise DeliberationError(
+                "group_not_revocable",
+                f"display group {group_id!r} is not revocable",
+                detail={"workflow_id": wf, "group_id": group_id},
+                exit_code=4,
+            )
+        existing = self.store.read_artifact_json(wf, "delib.group_revocations") or {}
+        revoked_list = [
+            str(item)
+            for item in (
+                existing.get("revoked_group_ids")
+                if isinstance(existing, Mapping)
+                else []
+            ) or []
+            if isinstance(item, str)
+        ]
+        if group_id not in revoked_list:
+            revoked_list.append(group_id)
+            revoked_list = sorted(set(revoked_list))
+            try:
+                self.store.write_required_json(
+                    wf,
+                    "delib.group_revocations",
+                    {
+                        "schema_version": "deliberation.group_revocations.v1",
+                        "workflow_id": wf,
+                        "revoked_group_ids": revoked_list,
+                        "reasons": {
+                            **(
+                                dict(existing.get("reasons") or {})
+                                if isinstance(existing, Mapping)
+                                and isinstance(existing.get("reasons"), Mapping)
+                                else {}
+                            ),
+                            group_id: str(reason or "user revoked"),
+                        },
+                    },
+                )
+                self.store.workflow_store(wf).append_event(
+                    {
+                        "type": "display_group_revoked",
+                        "schema_version": "deliberation.event.v1",
+                        "workflow_id": wf,
+                        "stage": "resolve",
+                        "claim_ids": list(target.get("members") or []),
+                        "rule_id": target.get("grouping_policy") or target.get("origin"),
+                        "status": "revoked",
+                        "detail_ref": f"artifact://workflow/{wf}/delib.decisions",
+                        "reason": str(reason or "user revoked"),
+                    }
+                )
+            except PersistenceError as exc:
+                raise DeliberationError(
+                    "persistence_error",
+                    str(exc),
+                    detail={"key": exc.key, "path": exc.path},
+                    exit_code=4,
+                ) from exc
+        return {
+            "workflow_id": wf,
+            "deliberation_id": wf,
+            "group_id": group_id,
+            "revoked": True,
+            "revoked_group_ids": revoked_list,
+        }
+
     def active_count(self) -> int:
         return len([state for state in self._runs.values() if state.status in ("starting", "running", "finalizing")])
 
@@ -343,10 +440,15 @@ class DeliberationService:
             profile,
             scope,
         )
-        max_fan_in_raw = profile.policy.profile_limits.get("max_fan_in", 10)
+        req_limits = req.limits if isinstance(req.limits, Mapping) else {}
+        max_fan_in_raw = req_limits.get(
+            "max_fan_in", profile.spec.limits.get("max_fan_in", 10)
+        )
         max_fan_in = (
             int(max_fan_in_raw)
-            if isinstance(max_fan_in_raw, int) and not isinstance(max_fan_in_raw, bool) and max_fan_in_raw >= 2
+            if isinstance(max_fan_in_raw, int)
+            and not isinstance(max_fan_in_raw, bool)
+            and max_fan_in_raw >= 2
             else 10
         )
         structure = estimate_structure(
@@ -394,6 +496,7 @@ class DeliberationService:
             time_budget=prepared.deadline,
             components=prepared.components,
             store_factory=store_factory,
+            workspace=str(self.scope.workspace) if self.scope is not None else None,
         )
 
     def _new_workflow_id(self, store: StateStoreFactory) -> str:
@@ -904,6 +1007,18 @@ class DeliberationService:
                 envelope.setdefault("diagnostics", {})["batch_deadline_fired"] = True
             if state.cancel_requested:
                 envelope.setdefault("diagnostics", {})["cancel_requested"] = True
+            persistence_error = (
+                (envelope.get("diagnostics") or {}).get("persistence_error")
+                if isinstance(envelope.get("diagnostics"), Mapping)
+                else None
+            )
+            if isinstance(persistence_error, Mapping):
+                raise DeliberationError(
+                    "persistence_error",
+                    str(persistence_error.get("message") or "required artifact persistence failed"),
+                    detail=dict(persistence_error),
+                    exit_code=4,
+                )
             # Determine stop reason and workflow status (kept separate).
             if state.cancel_requested:
                 stop_reason = "cancelled"
@@ -1293,6 +1408,7 @@ class DeliberationService:
         scheduler = local.scheduler if local is not None else None
         participants_map: dict[str, str] = {}
         nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
         workflow_status = None
         if scheduler is not None:
             try:
@@ -1313,14 +1429,26 @@ class DeliberationService:
                     }
                 )
             nodes.sort(key=lambda item: str(item.get("id") or ""))
+            edges: list[dict[str, Any]] = []
             graph = getattr(scheduler, "workflow_graph_snapshot", None)
             if callable(graph):
                 try:
                     snapshot = graph()
                     for edge in snapshot.get("edges") or []:
-                        pass
+                        if not isinstance(edge, Mapping):
+                            continue
+                        edges.append(
+                            {
+                                "source": edge.get("from") or edge.get("source"),
+                                "target": edge.get("to") or edge.get("target"),
+                                "channel": edge.get("channel"),
+                                "required": bool(edge.get("required", True)),
+                                "kind": edge.get("kind"),
+                                "status": edge.get("status"),
+                            }
+                        )
                 except Exception:  # noqa: BLE001
-                    pass
+                    edges = []
         try:
             detail = self.detail(wf)
         except DeliberationError:
@@ -1333,7 +1461,12 @@ class DeliberationService:
             try:
                 from agent.deliberation.runtime.views import read_safe_events
 
-                events = read_safe_events(self.store, wf, limit=500)
+                events = read_safe_events(
+                    self.store,
+                    wf,
+                    limit=500,
+                    include_workflow_node_events=True,
+                )
             except Exception:  # noqa: BLE001
                 events = []
             node_map: dict[str, dict[str, Any]] = {}
@@ -1364,6 +1497,7 @@ class DeliberationService:
             "workflow_status": workflow_status or (detail.get("workflow_status") if detail else None),
             "completeness": detail.get("completeness") if detail else None,
             "nodes": sanitize_external(nodes),
+            "edges": sanitize_external(edges),
             "participant_node_map": sanitize_external(participants_map),
             "refs": detail.get("refs") if detail else None,
             "boundary": "safe_workflow_projection_no_raw_outputs",

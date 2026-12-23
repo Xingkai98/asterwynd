@@ -45,18 +45,11 @@ class BoundLLMWrapper:
         self.released_calls = 0
         self.call_log: list[dict[str, Any]] = []
         # Restricted runs are non-streaming so call counting and reservations
-        # cover every provider invocation deterministically.
+        # cover every provider invocation deterministically.  Never mutate the
+        # potentially shared inner client: stream stays a wrapper property and
+        # per-call output cap is passed explicitly when supported.
         self.stream = False
-        try:
-            if hasattr(inner, "stream"):
-                inner.stream = False
-        except Exception:  # noqa: BLE001
-            pass
-        if per_call_output_tokens is not None and hasattr(inner, "max_tokens"):
-            try:
-                inner.max_tokens = int(per_call_output_tokens)
-            except Exception:  # noqa: BLE001
-                pass
+        self._usage_missing = False
 
     @property
     def context_window(self) -> int:
@@ -88,7 +81,24 @@ class BoundLLMWrapper:
             return False
         return "model" in signature.parameters
 
+    def _accepts_max_tokens_kwarg(self) -> bool:
+        try:
+            signature = inspect.signature(self._inner.chat)
+        except (TypeError, ValueError):
+            return False
+        params = signature.parameters
+        if "max_tokens" in params:
+            return True
+        return any(
+            item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values()
+        )
+
     async def chat(self, messages: Any, tools: Any = None, **kwargs: Any):
+        if self._usage_missing:
+            raise RuntimeError(
+                "usage_missing_blocks_followup_call: previous provider response "
+                "omitted usage; strict accounting stops further calls"
+            )
         if self.calls >= self.max_calls:
             raise BudgetExceededError(
                 "calls", used=self.calls + 1, limit=self.max_calls
@@ -119,6 +129,8 @@ class BoundLLMWrapper:
             call_kwargs: dict[str, Any] = {"messages": messages, "tools": tools}
             for key, value in kwargs.items():
                 call_kwargs[key] = value
+            if "max_tokens" not in call_kwargs and self._accepts_max_tokens_kwarg():
+                call_kwargs["max_tokens"] = output_cap
             response = await self._inner.chat(**call_kwargs)
             usage = getattr(response, "usage", None)
             call_meta["usage_present"] = usage is not None
@@ -127,6 +139,7 @@ class BoundLLMWrapper:
                 call_meta["output_tokens"] = int(getattr(usage, "output_tokens", 0) or 0)
             else:
                 call_meta["usage_missing"] = True
+                self._usage_missing = True
             return response
         finally:
             if self._release_call is not None and reservation_id is not None:

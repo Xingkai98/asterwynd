@@ -145,9 +145,18 @@ class SolutionDesignInputAdapter:
                     continue
                 ident = raw.get("id")
                 if not isinstance(ident, str) or not ident:
-                    ident = f"C{len(criteria) + 1}"
-                if ident in existing_ids:
-                    continue
+                    base = len(criteria) + len(existing_ids) + 1
+                    candidate = f"C{base}"
+                    while candidate in existing_ids:
+                        base += 1
+                        candidate = f"C{base}"
+                    ident = candidate
+                elif ident in existing_ids:
+                    raise InputAdapterError(
+                        "duplicate_criterion_id",
+                        f"duplicate criterion id {ident!r}",
+                        path=f"{key_name}[{index}]",
+                    )
                 existing_ids.add(ident)
                 priority = raw.get("priority", "hard" if key_name == "constraints" else "soft")
                 if priority not in ("hard", "soft"):
@@ -272,6 +281,8 @@ class SolutionDesignInputAdapter:
             "acceptance": redacted.get("acceptance", []),
             "interfaces": interfaces,
             "dependencies": dependencies_raw,
+            "interfaces_inventory": "provided" if "interfaces" in redacted else "missing",
+            "dependencies_inventory": "provided" if "dependencies" in redacted else "missing",
             "criteria": [criterion.to_dict() for criterion in criteria],
         }
         return build_snapshot(

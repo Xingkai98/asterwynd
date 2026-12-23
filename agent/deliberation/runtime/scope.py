@@ -147,15 +147,16 @@ def validate_web_exposure(scope: DeliberationScope) -> None:
     if not loopback:
         if not scope.web_enabled:
             raise DeliberationError("web_disabled", "deliberation web entry is disabled")
-        if scope.web_auth_required_on_non_loopback:
-            import os
+        # Non-loopback exposure always requires an auth token; the config flag
+        # cannot disable authentication on a public bind address.
+        import os
 
-            token = os.environ.get(scope.web_auth_token_env, "")
-            if not token:
-                raise DeliberationError(
-                    "web_auth_required",
-                    "non-loopback deliberation web exposure requires an auth token configured",
-                )
+        token = os.environ.get(scope.web_auth_token_env, "")
+        if not token:
+            raise DeliberationError(
+                "web_auth_required",
+                "non-loopback deliberation web exposure requires an auth token configured",
+            )
         if scope.rate_limit_per_min <= 0:
             raise DeliberationError("rate_limit_required", "non-loopback web exposure requires rate limiting")
 

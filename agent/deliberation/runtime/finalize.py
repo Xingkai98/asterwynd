@@ -1,6 +1,7 @@
 """RunIndex reconciliation, no-model finalize, accounting and manifest publishing."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -33,6 +34,13 @@ from agent.deliberation.parse import (
 )
 from agent.deliberation.replay import replay
 from agent.deliberation.render import render
+from agent.deliberation.normalize import build_corpus
+from agent.deliberation.assertions import build_check_specs
+from agent.deliberation.runtime.compiler import build_evidence_adapters
+from agent.deliberation.runtime.handlers import (
+    _denied_observation,
+    _host_sign_observation,
+)
 from agent.deliberation.runtime.errors import DeliberationError
 from agent.deliberation.runtime.handles import ReportHandle
 from agent.deliberation.runtime.report_md import render_report_markdown, report_preview
@@ -334,8 +342,25 @@ def _build_bundle(
     analyst_status = "not_run"
     analyst_reason = None
     analysis_output = None
+    packet_progress = (
+        after_data.get("packet_progress")
+        if isinstance(after_data.get("packet_progress"), Mapping)
+        else {}
+    )
+    pages_read = sorted(
+        int(item)
+        for item in (packet_progress.get("pages_read") or [])
+        if isinstance(item, int)
+    )
+    pages_total = int(
+        (packet_progress.get("total_pages") or packet_meta.get("total_pages") or 0) or 0
+    )
+    pages_complete = pages_total == 0 or len(pages_read) >= pages_total
     analyst_coverage: dict[str, Any] = {
         "packet_pages": int(packet_meta.get("total_pages", 0) or 0),
+        "packet_pages_read": pages_read,
+        "packet_pages_total": pages_total,
+        "packet_pages_complete": pages_complete,
         "omitted_claim_ids": omitted_claim_ids,
         "truncated": bool(omitted_claim_ids),
         "route_label_collision": route_collision,
@@ -392,6 +417,29 @@ def _build_bundle(
         else:
             analyst_status = _map_runtime_status(analyst_node_status)
             analyst_reason = analyst_state.get("reason")
+    has_analysis_content = False
+    if analysis_output is not None:
+        has_analysis_content = bool(
+            analysis_output.groups
+            or analysis_output.links
+            or analysis_output.conflicts
+            or analysis_output.challenges
+            or analysis_output.comparisons
+            or analysis_output.open_questions
+            or analysis_output.omitted_ids
+            or analysis_output.proposed_choice is not None
+        )
+    if (
+        analyst_planned
+        and analyst_status == "completed"
+        and pages_total > 0
+        and not pages_complete
+        and (has_analysis_content or pages_read)
+    ):
+        analyst_coverage["truncated"] = True
+        analyst_coverage["unread_pages"] = [
+            index for index in range(pages_total) if index not in set(pages_read)
+        ]
     analyst_plan = AnalystPlan(
         planned=analyst_planned,
         status=analyst_status,
@@ -452,6 +500,221 @@ def _build_bundle(
             resolved_stop = "budget_exceeded"
         elif run_index.workflow_status == "cancelled":
             resolved_stop = "cancelled"
+    corpus = None
+    try:
+        corpus = build_corpus(
+            tuple(passes), snapshot, policy, profile_spec=profile.spec
+        )
+    except Exception:  # noqa: BLE001
+        corpus = None
+    eligible_claims = (
+        [
+            claim
+            for claim in corpus.claims
+            if "duplicate_source_id_conflict" not in claim.validation_gaps
+        ]
+        if corpus is not None
+        else []
+    )
+    host_groups: list[dict[str, Any]] = []
+    grouping_policy_id = getattr(policy, "grouping_policy", None)
+    components = getattr(plan, "components", None)
+    grouping_registry = getattr(components, "grouping_policies", None) if components is not None else None
+    grouping_policy = (
+        grouping_registry.get(grouping_policy_id)
+        if isinstance(grouping_registry, Mapping) and grouping_policy_id
+        else None
+    )
+    if grouping_policy is not None and hasattr(grouping_policy, "suggest_groups"):
+        try:
+            proposed = grouping_policy.suggest_groups(eligible_claims, snapshot, policy)
+            for group in proposed:
+                host_groups.append(
+                    {
+                        "members": list(group.members),
+                        "relation": group.relation,
+                        "basis_ids": list(group.basis_ids),
+                        "rationale": group.rationale,
+                        "display_only": True,
+                    }
+                )
+        except Exception:  # noqa: BLE001 - grouping is advisory host display only
+            host_groups = []
+
+    # Re-verify analyst evidence requests against existing valid assertions using
+    # the same host-signed checker path as participant requests (P1b).
+    analyst_new_observations: list[Observation] = []
+    analyst_new_rejected: list[dict[str, Any]] = []
+    if (
+        analyst_status == "completed"
+        and analysis_output is not None
+        and corpus is not None
+        and components is not None
+    ):
+        claims_by_stable = {
+            claim.id: claim
+            for claim in eligible_claims
+        }
+        claims_by_local: dict[tuple[str, str], Claim] = {}
+        for claim in eligible_claims:
+            claims_by_local[(claim.source.participant_id, claim.identifier)] = claim
+        adapters = {}
+        try:
+            adapters = build_evidence_adapters(components, policy)
+        except Exception:  # noqa: BLE001
+            adapters = {}
+        seen_obs_ids: set[str] = set()
+        seen_specs: set[str] = set()
+        processed = 0
+        max_new = 16
+        for challenge_index, challenge in enumerate(analysis_output.challenges):
+            for req_index, raw_request in enumerate(challenge.evidence_requests):
+                if processed >= max_new:
+                    analyst_new_rejected.append(
+                        {
+                            "source": "analyst_new_reference",
+                            "challenge_index": challenge_index,
+                            "request_index": req_index,
+                            "reason": "new_reference_budget_exceeded",
+                        }
+                    )
+                    continue
+                if not isinstance(raw_request, Mapping):
+                    analyst_new_rejected.append(
+                        {
+                            "source": "analyst_new_reference",
+                            "challenge_index": challenge_index,
+                            "request_index": req_index,
+                            "reason": "assertion_binding_mismatch",
+                        }
+                    )
+                    continue
+                target_claim_id = raw_request.get(
+                    "target_claim_id", raw_request.get("claim_id")
+                )
+                target_assertion_id = raw_request.get(
+                    "target_assertion_id", raw_request.get("assertion_id")
+                )
+                claim = None
+                if isinstance(target_claim_id, str):
+                    claim = claims_by_stable.get(target_claim_id)
+                    if claim is None:
+                        # Local id lookup is scoped by any participant's local id
+                        # only when unambiguous; analyst packets use stable ids.
+                        matches = [
+                            item
+                            for (pid, local_id), item in claims_by_local.items()
+                            if local_id == target_claim_id
+                        ]
+                        if len(matches) == 1:
+                            claim = matches[0]
+                if claim is None:
+                    analyst_new_rejected.append(
+                        {
+                            "source": "analyst_new_reference",
+                            "challenge_index": challenge_index,
+                            "request_index": req_index,
+                            "reason": "unknown_claim",
+                            "target_claim_id": target_claim_id,
+                        }
+                    )
+                    continue
+                assertion = next(
+                    (
+                        item
+                        for item in claim.assertions
+                        if item.assertion_id == target_assertion_id
+                    ),
+                    None,
+                )
+                if assertion is None:
+                    analyst_new_rejected.append(
+                        {
+                            "source": "analyst_new_reference",
+                            "challenge_index": challenge_index,
+                            "request_index": req_index,
+                            "reason": "unknown_assertion",
+                            "target_claim_id": claim.id,
+                            "target_assertion_id": target_assertion_id,
+                        }
+                    )
+                    continue
+                synthetic_claim = replace(claim, evidence_requests=(raw_request,))
+                spec_result = build_check_specs(
+                    synthetic_claim, assertion, snapshot, policy
+                )
+                for rejected in spec_result.rejected:
+                    analyst_new_rejected.append(
+                        {
+                            "source": "analyst_new_reference",
+                            "challenge_index": challenge_index,
+                            **dict(rejected),
+                        }
+                    )
+                for spec in spec_result.specs:
+                    spec_key = canonical_json(spec.to_dict())
+                    if spec_key in seen_specs:
+                        continue
+                    seen_specs.add(spec_key)
+                    processed += 1
+                    adapter = adapters.get(spec.check_id)
+                    if adapter is None:
+                        raw_obs = _denied_observation(
+                            spec, snapshot, "checker_not_registered"
+                        )
+                    else:
+                        try:
+                            if callable(adapter) and not hasattr(adapter, "check"):
+                                raw_obs = adapter(spec, snapshot)
+                            elif hasattr(adapter, "check"):
+                                raw_obs = adapter.check(spec, snapshot)
+                            else:
+                                raw_obs = adapter(spec, snapshot)
+                        except Exception as exc:  # noqa: BLE001
+                            raw_obs = _denied_observation(
+                                spec, snapshot,
+                                f"checker_exception: {type(exc).__name__}",
+                            )
+                    observation = _host_sign_observation(
+                        raw_obs, spec, snapshot, policy
+                    )
+                    if observation.id in seen_obs_ids:
+                        continue
+                    # Skip if same observation already produced during initial pass.
+                    if any(existing.id == observation.id for existing in observations):
+                        continue
+                    seen_obs_ids.add(observation.id)
+                    analyst_new_observations.append(observation)
+                    observations.append(observation)
+                    try:
+                        store.write_required_json(
+                            workflow_id,
+                            f"evidence.{observation.id}",
+                            observation.to_dict(),
+                        )
+                    except PersistenceError:
+                        raise
+    diagnostics["new_references"] = after_data
+    if analyst_new_observations:
+        observations.sort(key=lambda item: item.id)
+        existing_after_ids = [
+            str(item)
+            for item in (after_data.get("observation_ids") or [])
+            if isinstance(item, str)
+        ]
+        new_ids = [obs.id for obs in analyst_new_observations]
+        after_data = {
+            **after_data,
+            "observation_ids": sorted(set(existing_after_ids) | set(new_ids)),
+            "analyst_new_references": {
+                "processed": len(analyst_new_observations),
+                "rejected": len(analyst_new_rejected),
+            },
+        }
+    if analyst_new_rejected:
+        rejected_requests = list(rejected_requests) + analyst_new_rejected
+        diagnostics["rejected_requests"] = rejected_requests
+        diagnostics["analyst_new_reference_rejections"] = analyst_new_rejected
     versions = {
         "bundle": "deliberation.bundle.v1",
         "pass": "deliberation.pass.v1",
@@ -470,6 +733,7 @@ def _build_bundle(
         "passes": [item.to_dict() for item in passes],
         "observations": [item.to_dict() for item in observations],
         "analysis": analysis_output.to_dict() if analysis_output is not None else None,
+        "host_groups": host_groups,
         "policy": policy.to_dict(),
         "stop_reason": resolved_stop,
         "omissions": omissions,
@@ -699,29 +963,37 @@ def _append_deliberation_events(
         return event
 
     passes_meta = meta.get("passes_meta") or []
-    completed = {item["participant_id"] for item in passes_meta if item.get("status") == "completed"}
+    diag = decisions.diagnostics if isinstance(decisions.diagnostics, Mapping) else {}
+    pass_errors = diag.get("pass_errors") if isinstance(diag.get("pass_errors"), Mapping) else {}
+    valid_originals = set(diag.get("valid_original_participants") or [])
     for item in passes_meta:
-        if item.get("status") == "completed":
+        pid = item.get("participant_id")
+        errors = pass_errors.get(pid) if isinstance(pass_errors.get(pid), list) else []
+        if item.get("status") == "completed" and not errors and pid in valid_originals:
             events.append(
                 make(
                     "pass_validated",
                     stage="validate",
                     node_id=item.get("node_id"),
                     run_id=None,
-                    participant_ids=[item["participant_id"]],
+                    participant_ids=[pid],
                     status="valid",
                     detail_ref=item.get("raw_ref"),
                 )
             )
         else:
+            reason = item.get("reason")
+            if errors:
+                first = errors[0] if isinstance(errors[0], Mapping) else {}
+                reason = str(first.get("error") or first.get("reason") or "pass_invalid")
             events.append(
                 make(
                     "pass_rejected",
                     stage="validate",
                     node_id=item.get("node_id"),
-                    participant_ids=[item["participant_id"]],
+                    participant_ids=[pid],
                     status=item.get("status") or "invalid",
-                    reason=item.get("reason"),
+                    reason=reason,
                 )
             )
     for group in decisions.groups:
@@ -937,7 +1209,7 @@ def finalize(
     )
     decisions = replay(
         bundle,
-        profile_spec=plan.resolved_profile.spec,
+        profile_spec=plan.resolved_profile,
     )
     report = render(decisions, effective_policy)
     accounting = compute_accounting(
@@ -1005,7 +1277,16 @@ def finalize(
         for record in run_index.records.values()
     }
 
-    # Write decisions/report/cost/attribution/trace/events through required writers.
+    # Write decisions/report/cost/attribution/trace/events through required
+    # writers and hash the exact persisted bytes for manifest artifact refs.
+    import re as _re
+
+    def _json_text(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
+
+    def _bytes_digest(text: str) -> str:
+        return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
     decisions_dict = decisions.to_dict()
     decisions_dict["runtime"] = {
         "diagnostics": diagnostics,
@@ -1013,39 +1294,26 @@ def finalize(
         "accounting_status": account_status,
     }
     report_dict = report.to_dict()
-    store.write_required_json(workflow_id, "delib.decisions", decisions_dict)
-    store.write_required_json(workflow_id, "delib.report", report_dict)
     markdown = render_report_markdown(
         report_dict,
         decisions=decisions_dict,
         accounting=account_status,
         workflow_status=str(wf_status),
     )
-    import re as _re
-
     markdown = _re.sub(r"protected://[^\s\"'`<>]+", "[protected-ref]", markdown)
-    store.write_required(workflow_id, "delib.report.md", markdown)
-    store.write_required_json(
-        workflow_id,
-        "delib.cost",
-        {
-            "schema_version": "deliberation.cost.v1",
-            "workflow_id": workflow_id,
-            "accounting_status": account_status,
-            "entries": accounting["entries"],
-        },
-    )
-    store.write_required_json(
-        workflow_id,
-        "delib.attribution",
-        {
-            "schema_version": "deliberation.attribution.v1",
-            "workflow_id": workflow_id,
-            "accounting_status": account_status,
-            "participant_node_map": participant_node_map,
-            "entries": accounting["entries"],
-        },
-    )
+    cost_payload = {
+        "schema_version": "deliberation.cost.v1",
+        "workflow_id": workflow_id,
+        "accounting_status": account_status,
+        "entries": accounting["entries"],
+    }
+    attribution_payload = {
+        "schema_version": "deliberation.attribution.v1",
+        "workflow_id": workflow_id,
+        "accounting_status": account_status,
+        "participant_node_map": participant_node_map,
+        "entries": accounting["entries"],
+    }
     events = _append_deliberation_events(
         store,
         workflow_id,
@@ -1055,23 +1323,86 @@ def finalize(
         meta=meta,
         accounting=account_status,
     )
-    store.write_required_json(
-        workflow_id,
-        "delib.trace",
-        {
-            "schema_version": "deliberation.trace.v1",
-            "workflow_id": workflow_id,
-            "events": events,
-            "summary": {
-                "analyst_status": meta.get("analyst_status"),
-                "route_reason": meta.get("route_reason"),
-                "passes": meta.get("passes_meta"),
-            },
+    trace_payload = {
+        "schema_version": "deliberation.trace.v1",
+        "workflow_id": workflow_id,
+        "events": events,
+        "summary": {
+            "analyst_status": meta.get("analyst_status"),
+            "route_reason": meta.get("route_reason"),
+            "passes": meta.get("passes_meta"),
         },
+    }
+    analysis_payload = (
+        bundle.analysis.to_dict() if bundle.analysis is not None else None
     )
+    decisions_text = _json_text(decisions_dict)
+    report_text = _json_text(report_dict)
+    cost_text = _json_text(cost_payload)
+    attribution_text = _json_text(attribution_payload)
+    trace_text = _json_text(trace_payload)
+    analysis_text = _json_text(analysis_payload) if analysis_payload is not None else None
+    written_after_data = meta.get("after_data") if isinstance(meta, Mapping) else None
+    after_text = (
+        _json_text(written_after_data)
+        if isinstance(written_after_data, Mapping)
+        else None
+    )
+    try:
+        store.write_required(workflow_id, "delib.decisions", decisions_text)
+        store.write_required(workflow_id, "delib.report", report_text)
+        store.write_required(workflow_id, "delib.report.md", markdown)
+        store.write_required(workflow_id, "delib.cost", cost_text)
+        store.write_required(workflow_id, "delib.attribution", attribution_text)
+        if analysis_text is not None:
+            store.write_required(workflow_id, "delib.analysis", analysis_text)
+        if after_text is not None:
+            store.write_required(workflow_id, "delib.index.after", after_text)
+        store.write_required(workflow_id, "delib.trace", trace_text)
+    except PersistenceError as exc:
+        try:
+            store.workflow_store(workflow_id).append_event(
+                {
+                    "type": "report_failed",
+                    "schema_version": "deliberation.event.v1",
+                    "workflow_id": workflow_id,
+                    "stage": "publish",
+                    "status": "persistence_error",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "detail_ref": report_ref,
+                    "reason": str(exc),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     if account_status.get("root_missing"):
         # Non-essential audit diagnostic; recorded, does not block publication.
         pass
+    if diagnostics.get("index_missing") and stop_reason not in (
+        "cancelled", "batch_deadline", "budget_exceeded"
+    ):
+        try:
+            store.workflow_store(workflow_id).append_event(
+                {
+                    "type": "report_failed",
+                    "schema_version": "deliberation.event.v1",
+                    "workflow_id": workflow_id,
+                    "stage": "publish",
+                    "status": "persistence_error",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "detail_ref": report_ref,
+                    "reason": "index_missing",
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        raise FinalizeError(
+            "persistence_error",
+            "required artifact delib.index is missing; manifest publication blocked",
+            detail={"missing": ["delib.index"], "report_ref": report_ref},
+            exit_code=4,
+        )
     if accounting["accounting_incomplete"]:
         # Block manifest publication; write report_failed event and surface.
         try:
@@ -1101,27 +1432,33 @@ def finalize(
 
     # Manifest last (atomic required write).
     manifest_summary_refs = {
-        "report": {
-            "ref": report_ref,
-            "digest": digest_value(report_dict),
-        },
+        "report": {"ref": report_ref, "digest": _bytes_digest(report_text)},
         "decisions": {
             "ref": f"artifact://workflow/{workflow_id}/delib.decisions",
-            "digest": digest_value(decisions_dict),
+            "digest": _bytes_digest(decisions_text),
         },
         "report_markdown": {
             "ref": f"artifact://workflow/{workflow_id}/delib.report.md",
-            "digest": digest_value(markdown),
+            "digest": _bytes_digest(markdown),
         },
         "cost": {
             "ref": f"artifact://workflow/{workflow_id}/delib.cost",
-            "digest": digest_value(accounting),
+            "digest": _bytes_digest(cost_text),
         },
         "attribution": {
             "ref": attribution_ref,
-            "digest": digest_value(accounting),
+            "digest": _bytes_digest(attribution_text),
+        },
+        "trace": {
+            "ref": trace_ref,
+            "digest": _bytes_digest(trace_text),
         },
     }
+    if analysis_text is not None:
+        manifest_summary_refs["analysis"] = {
+            "ref": f"artifact://workflow/{workflow_id}/delib.analysis",
+            "digest": _bytes_digest(analysis_text),
+        }
     manifest = {
         "schema_version": "deliberation.manifest.v1",
         "workflow_id": workflow_id,
@@ -1182,7 +1519,9 @@ def finalize(
         "oversubscription": list(plan.oversubscription),
         "versions": {
             "asterwynd_version": "0.1.0",
-            "commit_sha": _commit_sha(getattr(plan, "workspace", None)),
+            "commit_sha": _commit_sha(
+                Path(plan.workspace) if getattr(plan, "workspace", None) else None
+            ),
             "price_table_version": "table_v1",
             "tool_implementation": "deliberation.restricted_v1",
             "resolver": DELIBERATION_RESOLVER_VERSION,

@@ -137,6 +137,7 @@ class BoundPlan:
     oversubscription: tuple[dict[str, Any], ...] = ()
     components: Any = field(default=None, repr=False, compare=False)
     store_factory: Any = field(default=None, repr=False, compare=False)
+    workspace: str | None = field(default=None, repr=False, compare=False)
     manifest_hash: str = ""
     schema_version: str = PLAN_SCHEMA_VERSION
 
@@ -222,13 +223,16 @@ def compile_deliberation(
     store_factory: Any,
     handler_registry: HandlerRegistry | None = None,
     max_fan_in: int | None = None,
+    workspace: str | None = None,
 ) -> BoundPlan:
     if not workflow_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for ch in workflow_id):
         raise DeliberationError("invalid_workflow_id", f"invalid workflow_id {workflow_id!r}")
     policy = profile.policy
     if max_fan_in is None:
-        value = policy.profile_limits.get("max_fan_in", DEFAULT_MAX_FAN_IN)
-        max_fan_in = int(value) if isinstance(value, int) and value >= 2 else DEFAULT_MAX_FAN_IN
+        value = getattr(limits, "max_fan_in", DEFAULT_MAX_FAN_IN)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+            value = DEFAULT_MAX_FAN_IN
+        max_fan_in = value
     analyst_enabled = analyst_lane is not None
     snapshot_handle = f"snapshot:{snapshot.snapshot_id}"
     handler_registry = handler_registry or default_handler_registry()
@@ -665,6 +669,7 @@ def compile_deliberation(
         oversubscription=tuple(limits.oversubscription),
         components=components,
         store_factory=store_factory,
+        workspace=str(workspace) if workspace is not None else None,
     )
     manifest_hash = canonical_digest(plan.summary_dict())
     return BoundPlan(
@@ -688,6 +693,7 @@ def compile_deliberation(
         oversubscription=plan.oversubscription,
         components=plan.components,
         store_factory=plan.store_factory,
+        workspace=plan.workspace,
         manifest_hash=manifest_hash,
     )
 
@@ -713,6 +719,9 @@ def register_plan_with_manager(manager: Any, plan: BoundPlan) -> None:
         expected_nodes=plan.expected_nodes,
         gather_upstreams=plan.handler_context.gather_upstreams if plan.handler_context else {},
         config=getattr(manager, "config", None),
+        packet_progress=(
+            plan.handler_context.packet_progress if plan.handler_context else None
+        ),
     )
     manager.register_bound_context(plan.workflow_id, context)
     manager.register_bound_workflow(plan.workflow_id)
@@ -731,6 +740,10 @@ def make_bound_scheduler(manager: Any, plan: BoundPlan, *, bus: Any = None):
         collect_handlers=dict(plan.handlers),
         expected_nodes=plan.expected_nodes,
         budget_config=plan.effective_limits,
+        max_active_override=plan.effective_limits.max_active,
+        dispatch_capacity_override=(
+            plan.effective_limits.max_active + plan.effective_limits.max_queued_runs
+        ),
         limit_ceiling={
             "recursion_limit": plan.effective_limits.recursion_limit,
             "max_nodes": plan.effective_limits.max_nodes,

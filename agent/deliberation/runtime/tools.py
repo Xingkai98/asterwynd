@@ -74,6 +74,7 @@ class BoundToolContext:
     workflow_id: str
     store_factory: Any
     packet_ref: str | None = None
+    packet_progress: Any = None
 
     def evidence_record(self, evidence_id: str) -> dict[str, Any] | None:
         factory = self.store_factory
@@ -421,6 +422,13 @@ class ReadPacketTool(BaseRestrictedTool):
                 ensure_ascii=False,
             )
         page = pages[page_index]
+        progress = self.ctx.packet_progress
+        if isinstance(progress, dict):
+            read = progress.setdefault("pages_read", [])
+            if isinstance(read, list) and page_index not in read:
+                read.append(page_index)
+                read.sort()
+            progress["total_pages"] = len(pages)
         return json.dumps(page, ensure_ascii=False)
 
 
@@ -554,6 +562,7 @@ class BoundRunContext:
     expected_nodes: tuple[Any, ...]
     gather_upstreams: Mapping[str, tuple[str, ...]]
     config: Any = None
+    packet_progress: Any = None
 
 
 def build_restricted_loop(
@@ -605,6 +614,7 @@ def build_restricted_loop(
         workflow_id=context.workflow_id,
         store_factory=context.store_factory,
         packet_ref=context.packet_ref if is_analyst else None,
+        packet_progress=getattr(context, "packet_progress", None),
     )
     task_text = _task_text(run, is_analyst, context.packet_ref)
     system_text = _restricted_system_text(

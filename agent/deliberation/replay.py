@@ -343,20 +343,15 @@ def _build_matters(
                 claim_matters.setdefault(claim.id, []).append(option_matter_id)
                 attached.add(claim.id)
 
-    # Standalone claims: group by structural anchor (candidate set) so opposite
-    # stances on the same anchor share a proposition matter.
-    standalone: dict[str, list[Claim]] = {}
-    for claim in valid_claims:
+    # Standalone claims: each claim with no bindable target gets its own
+    # proposition matter (v8: independent proposition, never collapsed by a
+    # shared structural anchor).
+    for claim in sorted(valid_claims, key=lambda item: item.id):
         if claim.id in attached:
             continue
-        standalone.setdefault(claim.anchor_key or f"claim:{claim.id}", []).append(claim)
-    for group_key in sorted(standalone):
-        claims_group = sorted(standalone[group_key], key=lambda item: item.id)
-        anchor = tuple(item.id for item in claims_group)
-        builder = add_matter("proposition", anchor)
-        for claim in claims_group:
-            builder.claim_ids.add(claim.id)
-            claim_matters.setdefault(claim.id, []).append(builder.id)
+        builder = add_matter("proposition", (claim.id,))
+        builder.claim_ids.add(claim.id)
+        claim_matters.setdefault(claim.id, []).append(builder.id)
 
     # Deduplicate claim matter lists deterministically.
     for claim_id in list(claim_matters):
@@ -419,6 +414,7 @@ class _AcceptedSuggestions:
     comparisons: list[dict[str, Any]]
     open_questions: list[Any]
     referenced_ids: set[str]
+    analyst_referenced_ids: set[str]
     analyst_status_note: str | None
 
 
@@ -476,9 +472,14 @@ def _normalize_side(
     if any(cid not in claims_by_id for cid in claim_ids):
         return None
     assertion_ids = sorted(set(assertion_ids_raw))
-    if any("." not in aid and ":" not in aid for aid in assertion_ids):
-        # allow local assertion ids only when unambiguous? Require claim-scoped id.
-        pass
+    known_ids: set[str] = set()
+    for claim in claims_by_id.values():
+        for assertion in claim.assertions:
+            known_ids.add(assertion.assertion_id)
+            known_ids.add(f"{claim.id}.{assertion.assertion_id}")
+            known_ids.add(f"{claim.id}:{assertion.assertion_id}")
+    if any(aid not in known_ids for aid in assertion_ids):
+        return None
     evidence_ids = sorted(set(evidence_ids_raw))
     if any(eid not in obs_ids for eid in evidence_ids):
         return None
@@ -590,6 +591,8 @@ def _validate_suggestions(
         origin: str,
         grouping_policy: str | None,
         path: str,
+        *,
+        count_as_analyst_reference: bool = True,
     ) -> None:
         members = list(suggestion.members)
         if not members:
@@ -692,7 +695,8 @@ def _validate_suggestions(
             diagnostics.setdefault("deduplicated_groups", []).append(group_id)
             return
         accepted_groups.append(group)
-        referenced.update(members_sorted)
+        if count_as_analyst_reference:
+            referenced.update(members_sorted)
 
     analysis = bundle.analysis
 
@@ -748,6 +752,7 @@ def _validate_suggestions(
             "host",
             policy.grouping_policy or "host",
             f"/host_groups/{index}",
+            count_as_analyst_reference=False,
         )
 
     # Analyst conflicts.
@@ -1016,6 +1021,7 @@ def _validate_suggestions(
         comparisons=accepted_comparisons,
         open_questions=accepted_questions,
         referenced_ids=referenced,
+        analyst_referenced_ids=set(referenced),
         analyst_status_note=None,
     )
 
@@ -1165,6 +1171,30 @@ def replay(
     _validate_versions(bundle)
     snapshot = bundle.snapshot
     policy = bundle.policy
+    trusted_policy = getattr(profile_spec, "policy", None)
+    resolved_profile_spec = getattr(profile_spec, "spec", profile_spec)
+    if resolved_profile_spec is not None:
+        if (
+            policy.profile_id != getattr(resolved_profile_spec, "id", policy.profile_id)
+            or policy.profile_version
+            != getattr(resolved_profile_spec, "version", policy.profile_version)
+        ):
+            raise ValueError(
+                "replay bundle policy profile id/version does not match profile_spec"
+            )
+    if trusted_policy is not None:
+        trusted_data = trusted_policy.to_dict()
+        bundle_data = policy.to_dict()
+        for key in (
+            "profile_id", "profile_version", "dispositions", "checkers",
+            "decision_policy", "verified_material_sources", "profile_limits",
+            "report_template", "grouping_policy", "object_kinds",
+        ):
+            if canonical_json(bundle_data.get(key)) != canonical_json(trusted_data.get(key)):
+                raise ValueError(
+                    f"replay bundle policy field {key!r} does not match trusted profile"
+                )
+    profile_spec = resolved_profile_spec
     input_hash = snapshot.input_hash
     diagnostics: dict[str, Any] = {}
 
@@ -2146,6 +2176,7 @@ def replay(
         "status": bundle.analyst.status,
         "reason": bundle.analyst.reason,
         "legal_empty_review": legal_empty_review,
+        "coverage": canonical_copy(bundle.analyst.coverage),
     }
 
     stop_reason = (bundle.stop_reason or "").strip().lower()
@@ -2213,7 +2244,7 @@ def replay(
             unassigned_ids.add(option.id)
 
     valid_item_ids: set[str] = {claim.id for claim in valid_claims} | option_ids
-    referenced_by_analyst = suggestions.referenced_ids & valid_item_ids
+    referenced_by_analyst = suggestions.analyst_referenced_ids & valid_item_ids
     unmentioned = sorted(valid_item_ids - referenced_by_analyst)
     coverage["unmentioned_by_analyst"] = len(unmentioned)
     coverage["unassigned"] = len(unassigned_ids)
@@ -2321,6 +2352,8 @@ def replay(
         observations,
         claims_by_id,
         claim_matters,
+        snapshot=snapshot,
+        option_local_lookup=option_local_lookup,
     )
 
     # 15. Diagnostics normalization.
@@ -2477,9 +2510,24 @@ def _evaluate_required_checks(
         for obs in observations:
             if obs.check_id != check.check_id:
                 continue
+            if checker is None:
+                # A required check whose checker is not registered cannot be
+                # satisfied by self-declared observations.
+                continue
+            if obs.checker_version != checker.checker_version:
+                continue
             if check.checker_version and obs.checker_version != check.checker_version:
                 continue
             if obs.input_hash != snapshot.input_hash:
+                continue
+            if obs.source_tier == "trusted_checker":
+                if obs.issuer != check.check_id:
+                    continue
+            elif obs.source_tier == "verified_material":
+                if not obs.issuer or obs.issuer not in policy.verified_material_sources:
+                    continue
+            else:
+                # user_supplied / model_claim can never satisfy a required check.
                 continue
             if check.target_claim_id is not None:
                 if obs.target_claim_id != check.target_claim_id:
@@ -2500,7 +2548,15 @@ def _evaluate_required_checks(
                 if check.predicate is None:
                     pass
             candidates.append(obs)
-        ok_obs = [obs for obs in candidates if obs.status == "ok"]
+        rejected_ids = sorted(
+            obs.id
+            for obs in observations
+            if obs.check_id == check.check_id and obs not in candidates
+        )
+        ok_obs = [
+            obs for obs in candidates
+            if obs.status == "ok" and obs.relation in ("supports", "refutes")
+        ]
         if checker is None:
             status = "checker_not_registered"
             outcome = "failed"
@@ -2524,6 +2580,7 @@ def _evaluate_required_checks(
             "required": is_required,
             "status": status,
             "observation_ids": sorted(obs.id for obs in candidates),
+            "rejected_observation_ids": rejected_ids,
         }
         details.append(detail)
         if outcome == "satisfied":
@@ -2566,6 +2623,13 @@ def _analyst_missing_gap(bundle: ReplayBundle, legal_empty_review: bool) -> dict
         if coverage.get("truncated") is True or coverage.get("complete") is False:
             truncated = True
     if plan.status == "completed":
+        if bundle.analysis is None:
+            return {
+                "kind": "analyst",
+                "required": True,
+                "reason": "analyst_output_missing",
+                "status": plan.status,
+            }
         if truncated:
             return {
                 "kind": "analyst",
@@ -2573,17 +2637,17 @@ def _analyst_missing_gap(bundle: ReplayBundle, legal_empty_review: bool) -> dict
                 "reason": "analyst_coverage_truncated",
                 "status": plan.status,
             }
+        if bundle.analysis.omitted_ids:
+            return {
+                "kind": "analyst",
+                "required": True,
+                "reason": "analyst_omitted_ids",
+                "status": plan.status,
+                "detail": sorted(set(bundle.analysis.omitted_ids)),
+            }
         return None
     if plan.status == "skipped":
-        allowed_reason = (plan.reason or "") in (
-            "legal_empty_review",
-            "no_analyzable_items",
-            "empty_review",
-            "skip_analysis",
-        )
-        if plan.skip_allowed or (allowed_reason and legal_empty_review) or (
-            legal_empty_review and plan.skip_allowed
-        ):
+        if legal_empty_review and plan.skip_allowed:
             return None
         return {
             "kind": "analyst",
@@ -2592,9 +2656,9 @@ def _analyst_missing_gap(bundle: ReplayBundle, legal_empty_review: bool) -> dict
             "status": plan.status,
             "detail": plan.reason,
         }
-    if legal_empty_review and (plan.skip_allowed or (plan.reason or "") in (
+    if legal_empty_review and plan.skip_allowed and (plan.reason or "") in (
         "legal_empty_review", "no_analyzable_items", "empty_review"
-    )):
+    ):
         return None
     return {
         "kind": "analyst",
@@ -2617,6 +2681,9 @@ def _finalize_matters(
     observations: tuple[Observation, ...],
     claims_by_id: Mapping[str, Claim],
     claim_matters: Mapping[str, list[str]],
+    *,
+    snapshot: Snapshot | None = None,
+    option_local_lookup: Mapping[tuple[str, str], str] | None = None,
 ) -> list[Matter]:
     conclusion_by_matter: dict[str, list[Conclusion]] = {}
     for conclusion in conclusions:
@@ -2653,10 +2720,15 @@ def _finalize_matters(
                 if claim is not None:
                     if claim.target_id in builder.option_ids:
                         option_id = claim.target_id
-                    elif isinstance(claim.extension, Mapping):
-                        ext = claim.extension.get("option_id")
-                        if isinstance(ext, str) and ext in builder.option_ids:
-                            option_id = ext
+                    else:
+                        mapped = _claim_option_id(
+                            claim,
+                            set(builder.option_ids),
+                            snapshot,
+                            option_local_lookup,
+                        )
+                        if mapped in builder.option_ids:
+                            option_id = mapped
                 if option_id is None:
                     other_claim_ids.append(cid)
                 else:
