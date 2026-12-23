@@ -3,9 +3,7 @@
 ## Purpose
 
 定义 Asterwynd 的成本治理能力域：CostLedger 条目 UTC 时间戳与按日 rollup、无 node/run 归因的 `unattributed` 桶、全局 USD 日预算配置与分派前预扣，以及 AgentLoop / Web / SubAgentManager / WorkflowScheduler 的预算 preflight 与明确拒绝语义；默认 `0 = 不限` 作为回退开关，保持既有账单与 benchmark `$/resolved-task` 契约。
-
 ## Requirements
-
 ### Requirement: CostLedger 条目时间戳与按 UTC 日 rollup
 
 `CostLedger.record` SHALL 为每条记录的 `ts` 字段写入 UTC ISO-8601 时间戳（带时区），SHALL 支持可注入时钟与显式 `ts` 以支持确定性测试；`flush`/`load` SHALL 保留 JSONL 往返中 `ts` 字段。`CostLedger` SHALL 提供 `daily_cost_usd(day)`，按 UTC 日期汇总当日 entry 的 cache-aware 美元成本（使用 `cost_cached` 或 `compute_cost_cached`，未知模型按价表均值估算并保留 `estimated` 语义）。缺少 `ts` 的旧 entry SHALL 仍可加载并参与 `total()`/`bill()`，SHALL NOT 计入任何按日 rollup。
@@ -203,7 +201,6 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 - **THEN** 调用 SHALL 经预算 helper 预扣/释放
 - **AND** 实际 usage SHALL 写入 ledger 且带 `context_compaction` / `workflow_aggregation` phase 与对应 tool_name
 
-
 ### Requirement: 跨进程并发预扣为非目标（单进程内一致）
 
 `CostLedger` 的预扣凭证/预扣额状态 SHALL 为单进程内存态（非持久化、无跨进程协调）。系统 SHALL 只保证共享同一 `CostLedger` 实例的调用/任务之间预扣判断同步一致，以及已成功落盘到 `ledger.jsonl` 的成本条目在文件锁下跨进程增量汇总；跨进程持久化 reservation（原子占额、超时回收、跨进程 release 落盘）SHALL 明确列为非目标。文档（design / README / architecture）SHALL 说明当前保证与风险：CLI 与 Web 等不同进程同时并发发起新调用时可能各自看到同一剩余额度并分别预扣，超卖窗口最多为各进程在途未释放预扣额之和；需要严格跨进程全局上限时 SHALL 由部署层串行化入口或在后续版本接入外部配额服务。
@@ -220,3 +217,31 @@ CLI 与 Web 启动构造 `CostLedger` 时 SHALL 使用持久化 `ledger.jsonl` �
 - **GIVEN** 两个独立进程各自构造指向同一 `ledger.jsonl` 的 `CostLedger`，拥有同一剩余日额度
 - **WHEN** 两进程在各自未落盘成本之前并发预扣
 - **THEN** 本版本 SHALL NOT 承诺跨进程原子占额（明确非目标），风险 SHALL 在文档中如实声明；已落盘成本仍 SHALL 经文件锁增量汇总
+
+### Requirement: 审议调用前预算预留与归因明细
+
+系统 SHALL 在绑定审议的每次真实 LLM 调用前按非缓存输入估算与最大输出 token 做原子最坏预留，并在完成/取消/异常时释放差额；`CostLedger.record` SHALL 支持可选 `run_id`、`participant_id` 与 `usage_missing`，`CostLedger.entries()` SHALL 返回 cache/usage/estimated 明细供报告与 UI 实际统计。
+
+#### Scenario: 调用取消释放预留
+
+- **GIVEN** 一个受限 run 已为 LLM 调用预扣 tokens/cost
+- **WHEN** 调用被取消或抛错
+- **THEN** 未使用的预留 SHALL 被释放，预算账本不保留幽灵占用
+
+#### Scenario: 缺 usage 显式标记
+
+- **GIVEN** provider 返回响应但不返回 usage
+- **WHEN** 受限 loop 记录成本
+- **THEN** ledger SHALL 产生 `usage_missing=true` 条目，报告/manifest 标 `usage_unknown`
+- **AND** 不得把缺失用量当作真实零用量静默完成
+
+### Requirement: 零隐藏聚合与 accounting_incomplete 发布阻断
+
+绑定图 SHALL 永不构造 `LLMSummarizer`，受信 collect 节点只调用无模型 handler 一次；报告与 manifest SHALL 从 ledger 实际条目统计 `aggregation_llm_calls`、`phase == workflow_aggregation` 条数与运行窗口 `workflow_id=None` 条数。任一非零或存在未归因条目 SHALL 判 `accounting_incomplete` 并阻断 manifest 发布。
+
+#### Scenario: 隐藏汇聚调用阻断发布
+
+- **GIVEN** 运行窗口内出现 `phase=workflow_aggregation` 或 `workflow_id=None` 的账本条目
+- **WHEN** service 执行无模型 finalize
+- **THEN** 必要报告仍按不完整标注写出，但 manifest SHALL NOT 发布
+- **AND** `wait()` SHALL 返回结构化 `accounting_incomplete` 错误

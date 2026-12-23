@@ -25,18 +25,18 @@
 ## 4. 产品入口（P1c）
 
 - [x] 4.1 实现 `DeliberationService` / `DeliberationSupervisor` 与共享视图投影。
-- [x] 4.2 实现 CLI `deliberate run|show|list-profiles|replay` 与退出码。
+- [x] 4.2 实现 CLI `deliberate run|show|list-profiles|replay|revoke` 与退出码。
 - [x] 4.3 实现主会话专属 Agent 工具四件套与权限拒绝。
 - [x] 4.4 实现 Web API/WS、workspace/鉴权/限流/并发边界与 `Deliberation` 前端标签页。
 - [x] 4.5 通过 CLI、工具、Web API/WS 与前端静态/JS 测试。
 
 ## 5. 验证与审阅闭环
 
-- [x] 5.1 运行新增测试套件与修改区域回归测试。
-- [x] 5.2 运行全量 `uv run pytest -q`（在本环境使用可用 Python 解释器）。
+- [x] 5.1 运行新增测试套件与修改区域回归测试（`tests/deliberation` 107 passed；deliberation+config+subagent 1068 passed；全量 pytest 见 5.2）。
+- [x] 5.2 运行全量 `uv run pytest -q`（本环境使用可用 Python 解释器：4824 passed / 12 skipped / 7 个既有环境失败——browser 2 + MCP 5，与本次改动无关；`tests/web_tests/test_deliberation_browser.py` 因 Playwright 未安装而 skip）。
 - [x] 5.3 运行至少一个 benchmark smoke 验证普通任务单 Agent 路径（`asterwynd-readme-title` 单任务临时副本 + fake runner：1 passed；仓库自带完整任务集基线提交较旧，本环境未跑全量）。
-- [x] 5.4 运行 OpenSpec strict validate。
+- [x] 5.4 运行 OpenSpec strict validate（`validate --all --strict` 通过；归档后复跑）。
 - [x] 5.5 运行瘦项目规则 checker（`scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`；本环境离线以可用基线 `81658a5b` 运行）。
-- [ ] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`。
-- [ ] 5.7 归档 change 到 `openspec/changes/archive/2026-12-24-add-multi-agent-deliberation/`、从 backlog 移除、同步主 spec 并重建 witnessloop 形态三阶段 manifest。
+- [x] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`（Round 1 CHANGES_REQUESTED→cdbe67d1；Round 2 CHANGES_REQUESTED→84b8327f；Round 3 CHANGES_REQUESTED→5eb304d6/f8266554；Round 4 CHANGES_REQUESTED→ed059ae2；Round 5 CHANGES_REQUESTED→24bb95f5/5d1593c4，Round 5 修复验证代码/证据批次 PASS；实现前 grill/人工裁决 gate 见报告）。
+- [x] 5.7 归档 change 到 `openspec/changes/archive/2026-12-24-add-multi-agent-deliberation/`、从 backlog 移除、同步主 spec 并重建 witnessloop 形态三阶段 manifest。
 - [ ] 5.8 (post-merge) 合入实现 PR 后关闭关联 issue #357。

@@ -338,6 +338,7 @@ benchmark SHALL 用 adapter 模式抽象评测框架的验证/评分阶段，支
 - **GIVEN** 既有 `_run_swebench_harness` 逻辑迁移为 `swebench` adapter（SWE-bench Verified 验证协议）
 - **WHEN** 运行既有 SWE-bench 兼容测试
 - **THEN** 迁移前后 status/reason 映射 SHALL 一致
+
 ### Requirement: 任务集由三来源组成
 
 benchmark 任务集 SHALL 由三来源组成：A 轨历史重建任务（存量回归基线）、B 轨当前演进任务（当前 HEAD 真实缺陷/增强，面试核心）、外部开源测试集精选子集（如 SWE-bench Verified）。任务集 manifest SHALL 为每个任务标注 `track`（`A`/`B`/`verified`）。
@@ -348,6 +349,7 @@ benchmark 任务集 SHALL 由三来源组成：A 轨历史重建任务（存量�
 - **WHEN** 汇总任务集组成
 - **THEN** 任务集 SHALL 按 track 分组展示数量与占比
 - **AND** 每个 track SHALL 至少包含一个任务
+
 ### Requirement: 外部测试集精选子集接入
 
 benchmark SHALL 支持接入外部开源测试集精选子集（如 SWE-bench Verified 50 条）：从轻量/中等难度实例池逐条过滤已知坏实例（KNOWN_BAD）与重实例（如 django/sphinx），验证路径按资源可用性分级（L1 本地轻量验证、L2 Docker harness 验证、L3 金补丁自检剔除 flaky/坏实例），结果页携带子集污染与偏置披露。
@@ -391,6 +393,7 @@ benchmark SHALL 提供外部测试集（如 SWE-bench Verified）精选子集的
 - **WHEN** 运行 L3 自检
 - **THEN** 系统 SHALL 标记/剔除该实例
 - **AND** 结果页/文档 SHALL 记录自检覆盖与剔除情况
+
 ### Requirement: 反作弊泄漏披露
 
 benchmark SHALL 对存在反作弊泄漏面的任务集（如 A 轨历史重建任务在完整 git 历史中运行、agent 可见后续提交）在结果页/任务集 manifest 披露泄漏事实，并声明任务集定位（如"回归基线、非公平评测"），不得冒充公平评测。
@@ -401,6 +404,7 @@ benchmark SHALL 对存在反作弊泄漏面的任务集（如 A 轨历史重建�
 - **WHEN** 评测产出结果页
 - **THEN** 结果页 SHALL 披露该任务集的反作弊泄漏面（任务集来源、运行环境、训练 cutoff 未知性）
 - **AND** SHALL 声明该 track 定位为回归基线而非公平评测
+
 ### Requirement: 评测采样显式化
 
 benchmark-evaluation SHALL 支持显式采样：重复运行次数 `--repeat N` 取 3–5（N>=3 才有 pass^k 意义）；每次运行记录采样参数（`seed`、`temperature`、模型版本）；`seed` 使用固定集合（如 seed 0..N-1）保证可复现；`temperature` 默认 0.2（pass@1 口径）。CLI SHALL 提供 `--seeds`（显式 seed 集合，缺省推导为 0..N-1）、`--temperature`（缺省 0.2）与 `--model-version` 参数；每轮 run artifact SHALL 记录 (temperature, seed, model version)。可复现声明 SHALL 限定在（模型版本、provider、harness）内，部分 provider 不承诺 seed 语义。
@@ -418,6 +422,7 @@ benchmark-evaluation SHALL 支持显式采样：重复运行次数 `--repeat N` 
 - **WHEN** benchmark 命令执行
 - **THEN** 三轮 run SHALL 分别使用 seed 0/1/2
 - **AND** 每轮 artifact SHALL 记录对应 seed
+
 ### Requirement: 成本与延迟联合展示
 
 benchmark-evaluation SHALL 在结果页并列展示 Pass@1 与成本指标 `$/resolved-task`，并报告 token 缓存命中率（cache hit rate）。成本 SHALL 采用 cache-aware 定价（区分 fresh input / cache read / cache write / output 四档），声明定价表版本与日期，并显式定义 `$/resolved-task` 口径（层内全部 run 总成本含失败 run / resolved 数；仅 LLM token 计费，不含沙箱/CI/计算）。成本核算 SHALL 使用 cache-aware 计费函数与四档定价表，未知模型 SHALL 回退为估算并警告（不得静默返回 0），self-hosted 模型 SHALL 标注不计费或估算口径。
@@ -436,6 +441,7 @@ benchmark-evaluation SHALL 在结果页并列展示 Pass@1 与成本指标 `$/re
 - **WHEN** 核算该 run 成本
 - **THEN** 系统 SHALL 输出估算成本并标注未知模型警告
 - **AND** SHALL NOT 静默输出零成本
+
 ### Requirement: 失败归因与 fault_owner
 
 benchmark-evaluation SHALL 保留失败 `reason` 分类，并新增正交的 `fault_owner` 维度（`agent`/`task`/`environment`/`unknown`）。fault_owner 标注来源 SHALL 声明（主选人审抽样 + 双人标注 κ 报告，可选强 judge 首标 + 人审抽样校准）；未标注的失败 SHALL 归入 `unknown` 聚合。统计层 SHALL 提供 reason × fault_owner 交叉表聚合；fault_owner 绑定 (task, round) 标注，不做 reason→owner 查表推导。
@@ -448,6 +454,7 @@ benchmark-evaluation SHALL 保留失败 `reason` 分类，并新增正交的 `fa
 - **AND** SHALL 展示 reason × fault_owner 交叉表
 - **AND** 每个失败 SHALL 可回查到具体任务与运行轮次
 - **AND** 未标注 fault_owner 的失败 SHALL 归入 `unknown` 并单独展示
+
 ### Requirement: 报告元组结构化披露
 
 benchmark 报告 SHALL 以结构化元组披露运行环境：模型（`model`: name/version/provider/seed 支持）、harness（`harness`: adapter/prompt_version/tools/max_turns/timeout/patch_collection/network on-off）、`task_set_hash`（任务集版本钉住）、grader 版本、成本口径（定价表版本/日期 + cache hit rate）。run artifact SHALL 记录对应字段（task_set_hash、adapter/grader 版本、max_iterations、timeout、network、温度/seed、cache tokens）；缺失字段 SHALL 保持向后兼容（可空）。结果页 SHALL 渲染该元组供面试引用。
@@ -458,6 +465,7 @@ benchmark 报告 SHALL 以结构化元组披露运行环境：模型（`model`: 
 - **WHEN** 写入报告/run artifact
 - **THEN** 报告 SHALL 包含 model/harness/task_set_hash/grader/成本口径元组
 - **AND** 缺失字段 SHALL 保持向后兼容（可空）
+
 ### Requirement: SWE-bench 污染披露
 
 引用 SWE-bench 数字时，benchmark 报告 SHALL 携带污染与缺陷披露：OpenAI 2026-02 已弃用 SWE-bench Verified（审计 138 个高失败率实例中 59.4% 有实质缺陷），数字只能作为对照参考、不得作为无保留金标准；披露 SHALL 覆盖子集层面风险（KNOWN_BAD 过滤条数、现有 fixture 偏置、数据集版本与 swebench 包版本钉住）。run metadata SHALL 记录 swebench 数据集版本与 swebench 包版本，供披露引用。
@@ -468,6 +476,7 @@ benchmark 报告 SHALL 以结构化元组披露运行环境：模型（`model`: 
 - **WHEN** 渲染结果页
 - **THEN** 结果页 SHALL 带保留条件域的污染注记
 - **AND** SHALL 注明子集过滤与版本钉住信息
+
 ### Requirement: 配对比较统计
 
 compare 路径 SHALL 支持配对比较统计：per-task delta + 差异置信区间（paired bootstrap / McNemar）+ win-rate，用于"同任务同 harness 换 agent/模型"的对照展示，不得只给两个点估计。统计方法 SHALL 可复现（固定随机种子）。
@@ -484,6 +493,7 @@ compare 路径 SHALL 支持配对比较统计：per-task delta + 差异置信区
 - **GIVEN** 同一对 run 重复执行 paired comparison
 - **WHEN** 计算差异 CI 与 win-rate
 - **THEN** 结果 SHALL 可复现（固定 seed）
+
 ### Requirement: SWE-bench 部分成功保留
 
 SWE-bench adapter SHALL 保留 report.json 的部分成功字段（`f2p_rate`/`p2p_rate`/`reward`），失败归因与结果页建立在更细粒度信息上，不得只保留整体 resolved 布尔值。
@@ -494,6 +504,7 @@ SWE-bench adapter SHALL 保留 report.json 的部分成功字段（`f2p_rate`/`p
 - **WHEN** adapter 标准化 Verdict
 - **THEN** Verdict SHALL 保留 f2p_rate/p2p_rate/reward 字段
 - **AND** 结果页 SHALL 展示部分成功档
+
 ### Requirement: 小样本统计声明
 
 小样本（N=3–5）下 per-task bootstrap CI 统计意义弱，结果页渲染层 SHALL 添加小样本声明，或仅在 layer/aggregate 层级展示 CI 权重。统计层 SHALL 输出样本量 N 供渲染层判断。
@@ -503,6 +514,7 @@ SWE-bench adapter SHALL 保留 report.json 的部分成功字段（`f2p_rate`/`p
 - **GIVEN** 某任务重复运行次数 N 为 3–5
 - **WHEN** 结果页渲染 per-task CI
 - **THEN** 结果页 SHALL 附带小样本统计声明
+
 ### Requirement: 过程效率指标
 
 benchmark-evaluation SHALL 从 trace 记录采集过程效率指标：time-to-first-successful-edit（首次成功编辑耗时）与 exploration fraction（探索占比），作为结果页可选项展示。
@@ -512,6 +524,7 @@ benchmark-evaluation SHALL 从 trace 记录采集过程效率指标：time-to-fi
 - **GIVEN** 某任务 trace.json 记录了步骤事件
 - **WHEN** 结果页渲染过程指标
 - **THEN** 结果 SHALL 可展示 time-to-first-successful-edit 与 exploration fraction
+
 ### Requirement: 运行协议文档
 
 benchmark SHALL 提供运行协议文档（`docs/benchmark-run-protocol.md`），定义任务集口径、模型与采样参数、预算上限、对照口径、artifact 布局与自洽门禁，作为评测执行的权威约定。
@@ -718,3 +731,13 @@ workflow 字段 SHALL 渲染为**独立 section**（只统计有 workflow 的记
 - **WHEN** 计算 pass@k 与 $/resolved-task
 - **THEN** 系统 SHALL 把 replay 记录从分母显式排除
 - **AND** SHALL 只比编排指标、SHALL NOT 判 pass/fail
+
+### Requirement: 审议离线回放与普通任务单 Agent 回归
+
+系统 SHALL 支持从冻结 ReplayBundle 无模型离线回放验证两应用 fixtures，并保持未显式启用审议时普通 benchmark/任务仍走单 Agent；benchmark smoke 验证 SHALL 继续通过。
+
+#### Scenario: 普通任务不 fan-out
+
+- **GIVEN** 未显式启用 deliberation 的普通任务或 benchmark task
+- **WHEN** 执行任务
+- **THEN** 系统 SHALL 使用既有单 Agent 路径，不创建审议 workflow 或额外模型调用
