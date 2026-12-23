@@ -55,8 +55,16 @@ def _bounded_json(data: Any, *, limit: int = _MAX_TOOL_JSON_CHARS) -> str:
     )
 
 
+def _escape_boundary_markers(text: str) -> str:
+    """Neutralize untrusted text that could forge the envelope delimiters."""
+    return text.replace("<<<", "\\u003c\\u003c\\u003c").replace(
+        ">>>", "\\u003e\\u003e\\u003e"
+    )
+
+
 def _wrap_untrusted(data: Any) -> str:
-    return "\n".join([_UNTRUSTED_BEGIN, _bounded_json(data), _UNTRUSTED_END])
+    payload = _escape_boundary_markers(_bounded_json(data))
+    return "\n".join([_UNTRUSTED_BEGIN, payload, _UNTRUSTED_END])
 
 
 def _error_payload(

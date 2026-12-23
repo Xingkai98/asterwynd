@@ -119,7 +119,7 @@
 
 ### 第二十一批：通用多 Agent 审议框架（#357）
 
-- `add-multi-agent-deliberation`（issue [#357](https://github.com/Xingkai98/asterwynd/issues/357)）：**实现完成，待人工审阅与 PR 归档**。按 issue #357 v8 方案交付 P1：纯核心 `agent/deliberation/`（严格契约、断言准入、证据分层/一次方向映射、议题/冲突/少数派/待决/报告、离线无模型 `replay`/`render`）；`code_review`、`solution_design` 内置 profile 与仅配置的 `document_review` 解耦样例；复用 workflow DSL 的 `RunBinding`/`BoundCollectHandler`/受限只读 loop/逐 run 模型路由/预算预留/零隐藏聚合/受限写点与读取侧隔离/`StateStoreFactory`/无模型 `finalize`；`DeliberationService` + `DeliberationSupervisor`（lease/orphaned、批次截止、幂等 finalize、`persistence_error`/`accounting_incomplete` 阻断）；CLI `deliberate run|show|list-profiles|replay`、主会话独占 Agent 工具四件套、Web API/WS + `Deliberation` 标签页。research_tier = full。**未做**：P2（定向 debate、现场沙箱/原型执行、自动改代码/PR 审批替代）；归档/关闭 issue 待 PR 阶段按 `(post-merge)` 任务处理。
+- `add-multi-agent-deliberation`（issue [#357](https://github.com/Xingkai98/asterwynd/issues/357)）：**实现完成，待人工审阅与 PR 归档**。按 issue #357 v8 方案交付 P1：纯核心 `agent/deliberation/`（严格契约、断言准入、证据分层/一次方向映射、议题/冲突/少数派/待决/报告、离线无模型 `replay`/`render`）；`code_review`、`solution_design` 内置 profile 与仅配置的 `document_review` 解耦样例；复用 workflow DSL 的 `RunBinding`/`BoundCollectHandler`/受限只读 loop/逐 run 模型路由/预算预留/零隐藏聚合/受限写点与读取侧隔离/`StateStoreFactory`/无模型 `finalize`；`DeliberationService` + `DeliberationSupervisor`（lease/orphaned、批次截止、幂等 finalize、`persistence_error`/`accounting_incomplete` 阻断）；CLI `deliberate run|show|list-profiles|replay|revoke`、主会话独占 Agent 工具四件套、Web API/WS + `Deliberation` 标签页。research_tier = full。**未做**：P2（定向 debate、现场沙箱/原型执行、自动改代码/PR 审批替代）；归档/关闭 issue 待 PR 阶段按 `(post-merge)` 任务处理。
 
 ### 第二十批：workflow foreach 预算截断可见性（#286）
 

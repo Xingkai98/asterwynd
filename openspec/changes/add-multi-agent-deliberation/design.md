@@ -50,11 +50,30 @@ issue #357 v8 方案要求把“多模型审阅/方案设计”从一次性提�
 
 CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模块的脱敏有界投影：固定输出三个分母、actual accounting 统计、assertion_view 的 predicate/expected/scope/params/validation 与逐证据 relation/effective_relation/mapping_result。CLI 退出码 0/2/3/4/130；Agent 四工具仅主会话 depth 0 注册并在调用时重查部署/owner/上下文，普通与受限子 agent 不可见且直接调用被拒；Web 默认关闭，默认回环，非回环必须 token 鉴权与限流，所有接口按 workspace allowlist 与状态根隔离，提供并发上限与速率限制，不提供 approve/apply/merge 端点或按钮。
 
+## Contract Clarifications (closeout)
+
+以下澄清用于补齐设计评审发现的可实现契约（不改变 v8 基线的范围与排除项）：
+
+- **Dissent**：Dissent 是 Conflict 的只读投影记录，每个非拒绝冲突的每一侧按稳定顺序生成一条 `dissent`；`dissent_ids` 指向该侧在冲突中的主张/来源保留，不共享核验或处置；独立单案主张不生成 Dissent，仍通过 `unmentioned_by_analyst`/Matter 保留。
+- **DisplayGroup 撤销**：撤销是独立于 `delib.report`/`delib.decisions` 的追加式展示覆盖层（`delib.group_revocations` + `display_group_revoked` 事件），仅影响读取投影；CLI `deliberate revoke`、Web owner 路由与工具只读投影参数共用该覆盖层；跨 workspace 校验与取消/终态规则一致；`replay(bundle)` 保持原样不复原/不应用覆盖层；不提供 un-revoke 或 regroup。
+- **Completeness 与必做检查**：在线运行时必做检查由快照 criteria 中声明 `check_id` 的项派生；缺 `check_id` 的硬约束不虚构检查器，报告显式展示 `0/0` 与限制说明；analyst 仅在配置 analyst lane 时 planned，合法空审阅需所有有效参与者均合法空且无 claims/options 且显式 `skip_allowed`；缺失必做检查/分析截断/新引用拒绝或预算跳过/未读 packet 页均产生 missing gap 并降为 `partial`。
+- **并发与公平**：服务在共享 `state_root` 上通过 live lease 计数同时执行 `max_concurrent_deliberations` 与 `per_workspace_concurrency`，覆盖同进程 Web/Agent 工具与共享 state-root 的跨进程入口；不同 state_root 的部署需外部编排；共享 manager 的执行许可沿用既有 FIFO 队列，排队终止由批次截止兜底，不承诺绕过共享池的预留容量。
+- **CLI 根权限**：CLI `--workspace`/`--state-root`/`--config` 是受信操作者本地入口；工具/Web 请求不可覆盖部署根；请求内 `input.bundle` 始终受 `input_roots` 限制。
+- **Web 鉴权**：默认仅回环；非回环配置或实际绑定地址非回环、或反向代理 `Host`/`X-Forwarded-Host`/`X-Forwarded-For` 指示外部流量时强制 token 鉴权；token 来自 `auth_token_env`（常量时间比较），缺失/错误 fail-closed；WS 使用同一鉴权路径。
+- **调用输出上限**：`per_call_output_tokens` 缺省 4096，支持时按调用传给 provider 并计入最坏预留与调用日志；manifest 记录有效 caps。
+
+### Residual Human Decisions（未在实现前停轮确认）
+
+- 共享 ledger 的 `accounting_incomplete` 是否应限定为 deliberation 来源调用（当前按 v8 字面窗口统计）。
+- `max_concurrent_deliberations` 是否按共享 state_root 全局执行（当前已用 live lease 全局执行）或仅进程内。
+- 外部离线 `ReplayBundle` 是否要求可用 manifest/签名溯源，否则降级自报 `trusted_checker` 观察（当前按受信操作者输入校验 profile/policy，并标注 `offline_replay`）。
+- P1b 评估报告/外部 JSON Schema 冻结/真实模型对照实验未在本 worker 环境执行，是否需要人工 waiver。
+
 ## Pre-Implementation Review
 
 - 设计依据：issue #357 v8 终稿（含 DeepSeek/MiniMax/GPT 审阅修订），核心决策已在 v8 §5.1/§5.2/§6/§9 固定。
 - Resolved decisions: 纯核心无 IO/模型；`RunBinding` 与 `BoundCollectHandler` 为受信组合层契约；受限原件与报告分库；`out` 唯一 terminal；批次截止不依赖 `deadline_s`；三入口默认关闭且共享只读投影；profile 仅声明式且 `document_review` 为配置样例。
-- Remaining risks: 实现面大、真实模型调用仅以 fake LLM 验证路由/隔离，真实 provider 差异需后续限额实验校准；本 change 的 grill/对抗审阅证据在实现收尾阶段依据 v8 设计基线与独立零记忆审阅报告补齐（见 `reviews/grill-design.md`、`reviews/grill-adversarial.md` 与 `reviews/building-review.md`），其记录时点晚于实现开始，来源均可回溯到 v8 设计及独立审阅轮次。
+- Remaining risks: 实现面大、真实模型调用仅以 fake LLM 验证路由/隔离，真实 provider 差异需后续限额实验校准；**流程偏差**：实现前未在本 worker 会话内执行独立零记忆 grill/adversarial 与用户 Open Question 停轮，`reviews/grill-design.md`、`reviews/grill-adversarial.md` 是在实现收尾阶段依据 v8 终稿/design.md 与真实独立设计审阅整理的诚实证据（不冒充实现前记录），归档/合入前需要人工 waiver 或按仓库流程重新执行。
 
 ## Risks / Trade-offs
 

@@ -785,11 +785,14 @@ def test_core_purity_no_domain_literals_or_runtime_imports():
                 if node.level:
                     assert False, f"unexpected relative import in {path.name}"
                 module = node.module or ""
-                if module == "agent.deliberation" or module.startswith("agent.deliberation."):
+                for alias in node.names:
+                    full = f"{module}.{alias.name}" if module else alias.name
                     for forbidden in forbidden_import_roots:
-                        assert forbidden not in module, (
-                            f"core imports runtime/profile: {path.name}: {module}"
+                        assert forbidden not in full, (
+                            f"core imports runtime/profile: {path.name}: {full}"
                         )
+                if module == "agent.deliberation" or module.startswith("agent.deliberation."):
+                    pass
                 else:
                     root = module.split(".", 1)[0]
                     assert root in allowed_stdlib, (

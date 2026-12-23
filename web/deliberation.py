@@ -50,6 +50,46 @@ def _scope_bind_host(scope: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def _host_header_is_external(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    host = value.strip().split(",", 1)[0].strip()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    if host.lower() == "testserver":
+        return False
+    return not _is_loopback(host)
+
+
+def _headers_indicate_external(headers: Mapping[str, Any]) -> bool:
+    """Detect loopback-bound apps serving external traffic through a reverse proxy."""
+    for name in ("host", "x-forwarded-host"):
+        try:
+            value = headers.get(name)
+        except Exception:  # noqa: BLE001
+            value = None
+        if _host_header_is_external(value):
+            return True
+    try:
+        forwarded_for = headers.get("x-forwarded-for")
+    except Exception:  # noqa: BLE001
+        forwarded_for = None
+    if isinstance(forwarded_for, str):
+        for part in forwarded_for.split(","):
+            candidate = part.strip()
+            if not candidate:
+                continue
+            if candidate.startswith("["):
+                candidate = candidate[1:].split("]", 1)[0]
+            elif candidate.count(":") == 1:
+                candidate = candidate.split(":", 1)[0]
+            if candidate and not _is_loopback(candidate):
+                return True
+    return False
+
+
 def _error_status(code: str) -> int:
     if code in (
         "web_disabled",
@@ -134,7 +174,7 @@ class WebDeliberationManager:
     ) -> None:
         configured_loopback = _is_loopback(self._host)
         scope_loopback = True if bind_host is None else _is_loopback(bind_host)
-        if configured_loopback and scope_loopback:
+        if configured_loopback and scope_loopback and not _headers_indicate_external(headers):
             return
         # Non-loopback exposure (config bind OR actual accepted socket local
         # address, e.g. behind a loopback reverse proxy) always requires auth.

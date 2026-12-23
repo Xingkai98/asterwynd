@@ -723,7 +723,42 @@ class _CodeReviewCheckers:
                 reason="test report import requires a file/span assertion target",
             )
         target_ref = query.assertion_key.object_refs[0]
-        target_path, target_span, _side = _object_path_and_span(snapshot, target_ref)
+        canonical_target = _canonical_object_ref(snapshot, target_ref) or target_ref
+        target_path, target_span, target_side = _object_path_and_span(snapshot, target_ref)
+        target_revision = canonical_target.revision or target_ref.revision
+        base_sha = extension.get("base_sha")
+        if target_side is None:
+            if target_revision is not None and target_revision == base_sha:
+                target_side = "old"
+            elif target_revision is not None and target_revision == head_sha:
+                target_side = "new"
+        non_head_target = (
+            target_side == "old"
+            or (target_side is not None and target_side != "new")
+            or (
+                target_revision is not None
+                and bool(head_sha)
+                and target_revision != head_sha
+            )
+            or (target_side is None and not target_revision)
+        )
+        if non_head_target:
+            return _obs(
+                query,
+                snapshot,
+                status="stale",
+                relation="context",
+                strength="none",
+                source_tier="verified_material",
+                issuer="test_report_import",
+                result={
+                    "contract_case_failed": False,
+                    "reason": "target_side_or_revision_mismatch",
+                    "target_side": target_side,
+                    "target_revision": target_revision,
+                },
+                reason="head-bound test report cannot verify an old/non-head target",
+            )
         param_path = params.get("path") if isinstance(params.get("path"), str) else None
         param_file = params.get("file") if isinstance(params.get("file"), str) else None
         for supplied in (param_path, param_file):

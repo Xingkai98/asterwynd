@@ -1,46 +1,46 @@
 # Design Adversarial Review: add-multi-agent-deliberation
 
-> **审阅者**：独立零记忆审阅者（Round 1 general-purpose 独立审阅，产出 10 BLOCKER + 8 IMPORTANT 报告；随后由实现侧逐项修复并由下一独立零记忆审阅轮复核）。与实现作者会话上下文隔离，只读审阅 change 文档与仓库代码。
-> **审阅对象**：`openspec/changes/add-multi-agent-deliberation/`（proposal/design/tasks/spec delta）与 `81658a5b..cdbe67d1` 实现；设计基线为 issue #357 v8 终稿（`/tmp/issue357-design/asterwynd-issue357-design-final-v8.md`）。
-> **模式**：设计/实现对抗验证；一轮 = 一个非空 medium+ 批次（开批 → 全修 + 回归 → 只验证 → 收口）。本记录在收尾阶段整理，Round 2 复核结论见 `building-review.md`。
+> **审阅者**：独立零记忆设计审阅者（subagent `a1e3fa98d717dc059`，只读审阅 change 文档与 v8 设计基线，不读实现作者上下文）。
+> **审阅对象**：`openspec/changes/add-multi-agent-deliberation/` 的 `proposal.md`、`design.md`、`tasks.md` 与 `specs/*/spec.md`，对照 `/tmp/issue357-design/asterwynd-issue357-design-final-v8.md` 与 v8 改动清单。
+> **模式与来源时点**：本 change 为 `feature`、`research_tier: full`。**重要流程偏差**：本审阅在实现完成后的收尾阶段执行，不是实现前的设计 adversarial 轮；`reviews/grill-design.md` 亦为收尾阶段依据 v8 终稿整理的决策记录。本文件不把实现前缺失的 grill/adversarial/用户停轮伪装成已完成的合规证据；归档/合入前需要人工 waiver 或按仓库流程重新执行。实现代码审阅与修复轮次见 `reviews/building-review.md`（在实现审阅闭环完成后生成）。
 
 ## 本轮判定（verdict）
 
-第 1 轮对抗审阅开批发现 10 个 BLOCKER + 8 个 IMPORTANT；全部修复并追加回归测试后由后续独立零记忆审阅轮复核（见 `building-review.md` Round 2/3）。收口确认：无未解决 BLOCKER/IMPORTANT 后 **PASS**。
+**CHANGES_REQUESTED（设计文档契约层）**：v8 基线整体完整，但设计评审发现 1 项共享账本 `accounting_incomplete` 契约冲突（BLOCKER 设计问题）、若干契约缺口（Dissent、DisplayGroup 撤销、completeness/必做检查、离线 bundle 溯源、并发公平、CLI 根权限、反向代理鉴权、P1b 验收门）以及 3 项需主人裁决的问题；其中已在 `design.md` 的 Contract Clarifications / Residual Human Decisions 与实现中补齐或显式登记的项目见下。**不声称设计闭环已 PASS**。
 
-### 第 1 轮 · 批次（开批）
+### 设计发现与收尾处置
 
-| id | severity | 锚点 | 问题 |
-|----|----------|------|------|
-| ADV-B1 | BLOCKER | `agent/deliberation/checkers.py`、`code_review/checkers.py`、`solution_design/checkers.py` | checker `params` 可覆盖 assertion key 对象，观察绑定错位仍支撑断言 |
-| ADV-B2 | BLOCKER | `code_review/adapter.py`、`code_review/checkers.py` | deletion/old-side/非 Python/语法错误/空 changed_lines 返回 direct 结论 |
-| ADV-B3 | BLOCKER | `code_review/checkers.py` | test_report/ci 导入缺 head_sha/input_hash 或 case 与目标未绑定仍直接支撑 |
-| ADV-B4 | BLOCKER | `agent/deliberation/replay.py`、`runtime/compiler.py` | required_checks 不校验 source_tier/issuer/checker 版本，targetless 扩大匹配 |
-| ADV-B5 | BLOCKER | `agent/deliberation/render.py` | 模型 assessment 覆盖已验证 cell、not_applicable 计入 hard_met、likely_false fallback 可为 verified_ignorable、无 hard criteria 真空 all_hard_met |
-| ADV-B6 | BLOCKER | `agent/deliberation/replay.py`、`runtime/finalize.py`、`runtime/tools.py` | analyst skip_allowed/空 analysis 绕过门控；host group 掩盖 unmentioned；无 index.after 写入与 ReadPacket 页跟踪/新引用重验 |
-| ADV-B7 | BLOCKER | `agent/subagent/scheduler.py`、`runtime/finalize.py`、`runtime/views.py` | PersistenceError 被吞；index_missing 仍发布 manifest；accounting_incomplete 误判 orphaned；root_missing 口径 |
-| ADV-B8 | BLOCKER | `runtime/service.py`、`subagent/scheduler.py`、`bound_llm.py`、`runtime/models.py`、`openai_llm.py` | 共享 manager 容量/预算失效、BoundLLMWrapper 修改共享 client、resolver 缓存忽略 cap、OpenAI 无 max_tokens、usage missing 未阻断后续调用 |
-| ADV-B9 | BLOCKER | `web/deliberation.py`、`agent/main.py` | Web 非回环鉴权按配置 host 而非实际绑定地址；cancel 缺 workspace 校验；assert_workspace fail-open；WS orphaned 不退出 |
-| ADV-B10 | BLOCKER | `openspec/changes/add-multi-agent-deliberation/` | grill/building review 证据缺失、tasks 5.6 虚报、归档任务误标 post-merge |
-| ADV-I1 | IMPORTANT | `assertions.py` | 请求级坏 check_id 使整条断言无效；scope 路径前缀未归一；跨 claim 请求静默丢弃 |
-| ADV-I2 | IMPORTANT | `replay.py`、`finalize.py`、`views.py`、`report_md.py`、`deliberation.js` | Matter/DisplayGroup/分组策略未接入运行时与产品面、无 revoke 入口 |
-| ADV-I3 | IMPORTANT | `parse.py`、`replay.py` | analyst 可伪造 group origin=host；未知 assertion/claim 引用未拒绝 |
-| ADV-I4 | IMPORTANT | `normalize.py`、`parse.py`、`cli_helpers.py`、`policy.py` | digest 仅排除顶层 host 字段；raw validation_gaps 注入；离线 CLI 未带 profile_spec；parse_resolved_policy 信任面过宽；criterion id 碰撞静默丢约束 |
-| ADV-I5 | IMPORTANT | `finalize.py`、`compiler.py` | commit_sha 恒空、artifact digest 非落盘字节、cost/attribution 同摘要、pass_validated 仅看节点状态、事件缺失 |
-| ADV-I6 | IMPORTANT | `views.py`、`handlers.py`、`service.py`、`report_md.py`、`deliberation.js` | protected refs 误替换非 protected ref；list 缺 owner 泄漏；graph 无 edges/跨进程事件不全；Markdown/ANSI 注入；denied target 丢失；前端缺 Matter/revoke/进度 |
-| ADV-I7 | IMPORTANT | `tests/deliberation/` | 默认 fixture 掩盖 analyst skip；核心纯度测试无效；关键失败路径缺回归测试 |
-| ADV-I8 | IMPORTANT | `README*.md`、`docs/deliberation.md`、specs | quickstart 缺部署配置与输入 fixture；文档宣称与实现/规格不一致 |
+| id | severity | 锚点 | 设计问题 | 收尾处置 |
+|----|----------|------|----------|----------|
+| DESIGN-B1 | BLOCKER | v8 §9.2/§5.2/§10.2；`cost-governance/spec.md` | 共享 ledger 下任意窗口内 `workflow_id=None` 均触发 `accounting_incomplete`，与主会话非阻塞调用/并发会话冲突 | 保留 v8 字面实现；列入 `design.md` Residual Human Decisions（OQ1），需主人裁决是否改为来源关联过滤 |
+| DESIGN-I1 | IMPORTANT | v8 §3.3；`multi-agent-collaboration/spec.md` | `Dissent` 缺 schema/派生/稳定 ID 规则 | `design.md` Contract Clarifications 明确其为 Conflict 侧的只读投影、稳定顺序与单案处理 |
+| DESIGN-I2 | IMPORTANT | v8 §9.2；`cli/spec.md`、`web-ui/spec.md` | DisplayGroup 撤销/CLI revoke 缺设计契约与授权/幂等/重放语义 | `design.md` 明确追加式覆盖层、授权/跨 workspace/幂等/replay 语义；更新 proposal CLI 列表 |
+| DESIGN-I3 | IMPORTANT | v8 §3.3/§4；`multi-agent-collaboration/spec.md` | completeness/coverage 派生规则未写清 | `design.md` 明确 required checks/analyst planned/合法空审阅/0/0 与降级规则 |
+| DESIGN-I4 | IMPORTANT | v8 §4.3/§9.1；`cli/spec.md` | 离线导入 ReplayBundle 的 `trusted_checker` 溯源缺失 | 登记为 OQ3；当前按受信操作者输入校验 profile/policy 并标 `offline_replay`，未降级自报来源 |
+| DESIGN-I5 | IMPORTANT | v8 §5.2#6/§5.3 | 并发公平/跨进程 deployment cap 未定义 | 实现层使用共享 state_root live lease 同时约束 deployment/per-workspace；`design.md` 写明公平与跨 state_root 边界；全局/进程内语义见 OQ2 |
+| DESIGN-I6 | IMPORTANT | v8 §1/§10；`workspace-safety/spec.md` | CLI `--workspace/--state-root` 覆盖权限与“部署固定”表述冲突 | `workspace-safety/spec.md` 与 `design.md` 明确 CLI 受信根覆盖、工具/Web 不可覆盖、请求内 bundle 受限 |
+| DESIGN-I7 | IMPORTANT | v8 §10.3；`web/deliberation.py` | 回环反向代理可绕过非回环鉴权；token/WS 契约缺失 | 实现增加 Host/X-Forwarded-Host/X-Forwarded-For 外部流量检测强制 token；`design.md` 记录 token/fail-closed/WS 契约 |
+| DESIGN-I8 | IMPORTANT | v8 §11/§12.2/§12.3；`tasks.md` | P1b 评估报告/外部 Schema 冻结/2×2 实验未落入任务与证据 | 登记 `design.md` Residual Human Decisions（需 owner waiver 或后续补充）；不在本 worker 环境伪造真实模型实验 |
+| DESIGN-M1 | MINOR | v8 §5.3；cost-governance | `per_call_output_tokens` 缺省/传递未契约化 | `design.md` 记录缺省 4096、provider per-call 传递与最坏预留/日志/manifest |
+| DESIGN-M2 | MINOR | v8 §4.3 | 同步 checker 超时/取消未规定 | 保留实现边界说明；作为后续硬化项记录（未在本轮新增超时框架） |
+| DESIGN-M3 | MINOR | v8 §3.3；policy | DecisionPolicy 条件 DSL 边界未文档化 | 作为后续 profile 扩展文档项；`document_review` 仅配置路径已测试 |
 
-### 第 1 轮 · 修复
+### 需用户裁决的 Open Questions（未确认）
 
-- B1–B3：checker 以 assertion key 对象/criterion/params 为权威，参数不一致返回 denied/assertion_binding_mismatch；diff 分离 old/new 侧与删除路径；不完整 scope（非 Python/语法错误/空/删除）返回 missing/context/inconclusive；test/CI 导入要求稳定 id/名称 + head_sha/input_hash（adapter host 盖章）+ 位置绑定。
-- B4–B5：required_checks 复用 host 信任/版本口径并增加 criterion_id 定向；render 不经模型 assessment 覆盖、not_applicable 不计 hard_met、all_hard_met 需存在 hard criteria、likely_false 禁止 verified_ignorable、evidence rule 校验 role/expected/direct/trust。
-- B6：completed 必须存在解析后的 analysis 且 coverage 完整/omitted_ids 为空；skipped 仅合法空审阅；host group 不计 analyst 提及；运行时写 `delib.index.after`、ReadPacket 记页并在 coverage 审计未读页；finalize 用 host-signed checker 重验 analyst 新 evidence_requests。
-- B7：scheduler 传播 PersistenceError；service 返回持久化错误且不发布 manifest；index_missing 阻断 manifest（`cancelled`/`batch_deadline`/`budget_exceeded` 停因显式豁免并记入核算状态）；views 区分 incomplete（报告/失败 lease）与 orphaned（无报告过期 lease）；root_missing 保持诊断并统一文档/测试。
-- B8：BoundLLMWrapper 不修改共享 client，按调用传递 max_tokens；OpenAI/Anthropic 接受 per-call max_tokens；usage missing 阻断同 run 后续调用；绑定 scheduler 应用 plan max_active/dispatch 容量；max_fan_in 统一进入 EffectiveLimits 与请求/profile 校验。
-- B9：Web 按 ASGI scope 实际绑定地址判定非回环鉴权（含 IPv6 loopback 与反向代理实际 bind host），非回环不可关闭鉴权；所有按 id 路由 assert_workspace 且缺 owner fail-closed；WS 在 orphaned/incomplete 终态退出。
-- I1–I8：见修复提交与 `building-review.md`；新增 `tests/deliberation/test_p1_hardening.py`、`tests/deliberation/test_round2_hardening.py` 覆盖主要反例，默认 fixture 改为 analyst 未计划，纯度测试改为模块白名单，README/README_EN/docs/specs 同步并加入自包含输入 fixture。
+- **OQ1（账本严格性）**：共享 ledger 下 `accounting_incomplete` 是按当前 v8 字面“运行窗口内任意 `workflow_id=None` 条目阻断”，还是收窄为 deliberation 来源关联调用？示例：主会话启动审议后立即发起一次普通 LLM 调用，按字面会使该次审议 manifest 发布被阻断。推荐收窄并保留隐藏聚合注入测试，但需主人裁决。
+- **OQ2（并发上限范围）**：`max_concurrent_deliberations` 是仅进程内还是共享 `state_root` 全局？当前实现通过 live lease 在共享 state_root 上全局执行（不同 state_root 仍需外部编排）。
+- **OQ3（离线 bundle 溯源性）**：外部提供的 `ReplayBundle` 是否必须携带可验证 manifest/签名，否则降级自报 `trusted_checker` 观察？当前按受信操作者输入校验 profile/policy 并附 `offline_replay` 标记。
 
-### 第 1 轮 · 闭环出口
+### 设计决策核实（A，可由 v8/变更文档判定）
 
-修复完成并进入后续独立复核；本轮关闭未解决 medium+ 问题（见 `building-review.md` Round 2/3 复核结果）。
+- P2 明确排除（定向 debate、现场沙箱/`prototype_run`、大规模召回优化、第三方 Python 插件、自动改代码/PR/审批替代）。
+- `stance` 不二次翻转，方向仅相对谓词 P 映射一次；`likely_false` 永不进入 `verified_ignorable`。
+- Matter 为核心单位，DisplayGroup 仅展示、可撤销、不共享核验/处置。
+- 证据先 applicability 后按 `trusted_checker > verified_material > user_supplied > model_claim` 分层；低层反证降 context，同层未决 disputed。
+- 普通任务不 fan-out；工具/Web 入口默认关闭，非回环必须鉴权与限流。
+- 稳定 ID 与离线回放顺序无关；零有效原件为 `insufficient` 且无肯定结论/推荐。
+
+## 流程溯源
+
+- 实现代码与文档在 `d27e8e4b` 起进入实现轮；本设计审阅由独立零记忆 subagent 在收尾阶段执行，记录时点晚于实现，`reviews/grill-design.md`/`reviews/grill-adversarial.md` 不冒充实现前证据。
+- 对缺失的实现前 grill/adversarial 与用户 Open Question 停轮，需在合入/归档前取得人工 waiver 或按仓库流程重跑；不得将此文档作为自动豁免。

@@ -17,7 +17,7 @@
 - 新增 profile packs：`code_review`（离线 diff、符号/调用/引文/归属与既有受信测试/CI 导入检查器）、`solution_design`（需求/约束/接口/依赖与条件推荐，无 `prototype_run`）与仅配置的 `document_review` 解耦样例。
 - 复用现有 Workflow DSL 增加 `RunBinding`、`BoundCollectHandler` 与受限运行层：逐 run LLM 路由不污染 `manager.llm`、逐路/总限额与调用预留、只读工具白名单、mode ceiling、无隐藏聚合、无模型 `finalize`、受限写点/恢复闸与读取侧隔离、`StateStoreFactory` 状态根。
 - 新增 `DeliberationService` / `DeliberationSupervisor` 生命周期：非阻塞 `start/get/cancel/wait`、lease 心跳与 orphaned/incomplete 判定、批次截止（`cancelled: batch deadline`）、幂等 finalize、必要件失败返回 `persistence_error`。
-- 新增三个共享同一 service 与落盘报告的产品入口：CLI `asterwynd deliberate run|show|list-profiles|replay`、主会话专属 Agent 工具 `RunDeliberation/GetDeliberation/ReadDeliberationReport/CancelDeliberation`、Web API/WS + `Deliberation` 标签页；入口默认关闭，执行授权、workspace allowlist、回环/非回环鉴权、并发与限流，不提供 approve/apply/merge 操作。
+- 新增三个共享同一 service 与落盘报告的产品入口：CLI `asterwynd deliberate run|show|list-profiles|replay|revoke`、主会话专属 Agent 工具 `RunDeliberation/GetDeliberation/ReadDeliberationReport/CancelDeliberation`、Web API/WS + `Deliberation` 标签页；入口默认关闭，执行授权、workspace allowlist、回环/非回环鉴权、并发与限流，不提供 approve/apply/merge 操作。
 - 三个入口共用只读安全投影与三个分母（预期参与者 / 实际有效原件 / 检查覆盖）；成本页从 `CostLedger.entries()` 实际统计 `aggregation_llm_calls` 与 `workflow_id=None` 条目，审计不完整阻断 manifest 发布。
 
 ## Capabilities

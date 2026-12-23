@@ -477,6 +477,13 @@ def _build_bundle(
         pass
     if route_collision:
         omissions.append({"kind": "route_label_collision"})
+    # Budget-exhausted workflows must not start new analyst evidence checks.
+    budget_exhausted = bool(
+        stop_reason == "budget_exceeded"
+        or run_index.workflow_status == "budget_exceeded"
+    )
+    if budget_exhausted:
+        after_data = {**after_data, "skipped_due_budget": True}
     if after_data.get("skipped_due_budget"):
         omissions.append({"kind": "new_references_skipped_budget"})
 
@@ -537,6 +544,7 @@ def _build_bundle(
         and analysis_output is not None
         and corpus is not None
         and components is not None
+        and not budget_exhausted
     ):
         claims_by_stable = {
             claim.id: claim
@@ -706,8 +714,11 @@ def _build_bundle(
             "analyst_new_references": {
                 "processed": len(analyst_new_observations),
                 "rejected": len(analyst_new_rejected),
-                "truncated": bool(analyst_new_rejected),
+                "truncated": bool(
+                    analyst_new_rejected or after_data.get("skipped_due_budget")
+                ),
                 "rejected_reasons": rejected_reasons,
+                "skipped_due_budget": bool(after_data.get("skipped_due_budget")),
             },
         }
         if analyst_new_rejected or after_data.get("skipped_due_budget"):

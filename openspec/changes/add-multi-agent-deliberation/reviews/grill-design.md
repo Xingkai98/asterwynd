@@ -11,6 +11,12 @@
 - **决策**：原件与报告分库，`StateStoreFactory` 统一定位状态根并拒绝符号链接逃逸；无模型 finalize 读取受保护原件、重放 bundle、重验 analyst 新引用、发布 manifest 最后且对实际落盘字节计算摘要；写失败返回 `persistence_error` 且不发布 manifest。 理由：满足审计可复现、发布时序与失败不假完成。 来源：design.md Decision 5–6；v8 设计 §9.1。
 - **决策**：CLI、主会话专属 Agent 工具与默认关闭 Web API/WS/前端标签页共享同一 `DeliberationService` 与安全投影，展示三个分母与 DisplayGroup 撤销，不提供审批/合并/自动改代码操作。 理由：入口行为与权限边界一致，人工保留最终裁决。 来源：design.md Decision 7；v8 设计 §9.2–§10。
 
+## Process Provenance
+
+- 本 change 的实现开始于 v8 设计基线；实现前未在本 worker 会话内另行执行独立零记忆 grill 与用户 Open Question 停轮。
+- 本记录在实现收尾阶段依据 issue #357 v8 终稿与 `design.md` 整理，**不是实现前 grill 的伪装或合规声明**；流程偏差需要人工 waiver 或按仓库流程重新执行。
+- 记录中不存在未决 Open Question；每条决策的 `来源` 行可回溯到 v8 设计终稿与 `design.md`。
+
 ## Open Questions
 
 无未决 Open Question：范围/契约/安全边界均由 issue #357 v8 终稿与 `design.md` 固定；本次收尾仅按仓库流程补齐审阅证据与文档。

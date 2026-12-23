@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -79,6 +82,17 @@ from agent.deliberation_profiles.loader import (
 from agent.state_store import PersistenceError, StateStoreFactory, StateStoreError
 from agent.subagent.manager import SubAgentManager
 from agent.workspace_policy import WorkspacePolicy
+
+
+_DEPLOYMENT_START_LOCK = threading.RLock()
+
+
+def _serialized_start(func):
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with _DEPLOYMENT_START_LOCK:
+            return func(self, *args, **kwargs)
+    return wrapper
 
 
 @dataclass
@@ -699,6 +713,7 @@ class DeliberationService:
             manager.cost_ledger = ledger
         return manager
 
+    @_serialized_start
     def start(
         self,
         request: Any,
@@ -721,19 +736,33 @@ class DeliberationService:
         if dry_run:
             return self.dry_run(request, registry=registry, scope=active_scope)
         if enforce_concurrency:
+            active_map = self._active_workflows_by_workspace(store)
             limit = int(active_scope.deployment_limits.max_concurrent_deliberations)
-            active = len(
-                [
-                    wf
-                    for wf in self._active_workflow_ids()
-                ]
-            )
+            active = len(active_map)
             if limit > 0 and active >= limit:
                 raise DeliberationError(
                     "max_concurrent_deliberations_exceeded",
                     f"active deliberations {active} reached deployment limit {limit}",
                     detail={"active": active, "limit": limit},
                 )
+            ws_limit = int(getattr(active_scope, "per_workspace_concurrency", 0) or 0)
+            if ws_limit > 0:
+                ws_key = str(Path(active_scope.workspace).resolve())
+                ws_active = 0
+                for owner in active_map.values():
+                    if not owner:
+                        continue
+                    try:
+                        if str(Path(owner).resolve()) == ws_key:
+                            ws_active += 1
+                    except Exception:  # noqa: BLE001
+                        continue
+                if ws_active >= ws_limit:
+                    raise DeliberationError(
+                        "per_workspace_concurrency_exceeded",
+                        f"workspace already has {ws_active} active deliberation(s) (limit {ws_limit})",
+                        detail={"active": ws_active, "limit": ws_limit},
+                    )
         # Fail before any model call when there is no compliant write location.
         try:
             store.ensure_writable()
@@ -967,15 +996,62 @@ class DeliberationService:
         except Exception:  # noqa: BLE001
             pass
 
-    def _active_workflow_ids(self) -> set[str]:
-        active = {
-            wf
-            for wf, state in self._runs.items()
-            if state.status in ("starting", "running", "finalizing")
-        }
-        if self.supervisor is not None:
-            active.update(self.supervisor.active_workflows())
+    def _active_lease_workspaces(self, store: StateStoreFactory) -> dict[str, str]:
+        """Live leases on the shared state root (cross-service/process view)."""
+        from datetime import datetime, timezone
+
+        from agent.deliberation.runtime.views import _lease_live
+
+        now_ts = self.clock() if callable(self.clock) else time.time()
+        now_dt = datetime.fromtimestamp(float(now_ts), tz=timezone.utc)
+        active: dict[str, str] = {}
+        try:
+            workflow_ids = store.list_workflow_ids()
+        except Exception:  # noqa: BLE001
+            workflow_ids = []
+        for wid in workflow_ids:
+            lease = store.read_artifact_json(wid, "delib.lease")
+            live, _reason = _lease_live(lease, now=now_dt)
+            if not live:
+                continue
+            owner = ""
+            try:
+                plan = store.read_artifact_json(wid, "delib.plan") or {}
+                if isinstance(plan, Mapping):
+                    owner = str(plan.get("workspace_root") or "")
+                if not owner:
+                    inp = store.read_artifact_json(wid, "delib.input") or {}
+                    if isinstance(inp, Mapping):
+                        owner = str(inp.get("workspace_root") or "")
+            except Exception:  # noqa: BLE001
+                owner = ""
+            active[wid] = owner
         return active
+
+    def _active_workflows_by_workspace(
+        self, store: StateStoreFactory | None = None
+    ) -> dict[str, str]:
+        active: dict[str, str] = {}
+        for wf, state in self._runs.items():
+            if state.status in ("starting", "running", "finalizing"):
+                try:
+                    owner = str(Path(state.scope.workspace).resolve())
+                except Exception:  # noqa: BLE001
+                    owner = str(state.scope.workspace)
+                active[wf] = owner
+        if self.supervisor is not None:
+            scope = self.scope or (next(iter(self._runs.values())).scope if self._runs else None)
+            owner = str(Path(scope.workspace).resolve()) if scope is not None else ""
+            for wf in self.supervisor.active_workflows():
+                active.setdefault(wf, owner)
+        target_store = store or self._store
+        if target_store is not None:
+            for wf, owner in self._active_lease_workspaces(target_store).items():
+                active.setdefault(wf, owner)
+        return active
+
+    def _active_workflow_ids(self) -> set[str]:
+        return set(self._active_workflows_by_workspace(self._store))
 
     # -- background driver ---------------------------------------------------
 

@@ -210,7 +210,7 @@
         if (wsTerminal(state.detail)) {
           closeWs();
           await loadSubtabData();
-        } else {
+        } else if (state.subtab === 'report') {
           renderRunningProgress();
         }
       } catch (e) { /* polling fallback keeps retrying */ }
@@ -239,7 +239,7 @@
           if (wsTerminal(msg.deliberation)) {
             closeWs();
             loadSubtabData();
-          } else {
+          } else if (state.subtab === 'report') {
             renderRunningProgress();
           }
         }
@@ -1048,11 +1048,23 @@
         loadList();
       });
     }
-    document.querySelectorAll('.delib-subtab').forEach(btn => {
+    const subtabs = Array.from(document.querySelectorAll('.delib-subtab'));
+    subtabs.forEach((btn, idx) => {
       btn.addEventListener('click', () => {
         state.subtab = btn.dataset.delibSubtab || 'report';
         updateSubtabAria();
         loadSubtabData();
+      });
+      btn.addEventListener('keydown', (ev) => {
+        let next = null;
+        if (ev.key === 'ArrowRight') next = subtabs[(idx + 1) % subtabs.length];
+        else if (ev.key === 'ArrowLeft') next = subtabs[(idx - 1 + subtabs.length) % subtabs.length];
+        else if (ev.key === 'Home') next = subtabs[0];
+        else if (ev.key === 'End') next = subtabs[subtabs.length - 1];
+        if (!next) return;
+        ev.preventDefault();
+        next.focus();
+        next.click();
       });
     });
     const cancelBtn = el('delib-cancel-btn');
@@ -1116,6 +1128,10 @@
       await loadDetail();
     } else if (state.selectedId && state.detail) {
       renderDetailHeader();
+      if (!wsTerminal(state.detail)) {
+        openWs(state.selectedId);
+        if (state.subtab === 'report') renderRunningProgress();
+      }
     } else if (!state.selectedId) {
       renderEmptyDetail('选择左侧一次审议查看只读报告（不自动改动代码或合并 PR）。');
     }

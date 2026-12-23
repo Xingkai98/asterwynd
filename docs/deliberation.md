@@ -41,7 +41,7 @@
 ## 4. 配置
 
 部署/会话侧固定 `deliberation.*`（见 `configs/deliberation/deployment.example.yaml`）：`tools.enabled`（部署开关）、`tools.require_owner_enable` / `tools.owner_enable_env`（会话/主人显式启用开关，默认环境变量 `ASTERWYND_DELIBERATION_OWNER_ENABLED=1`）、`web.*`、`input_roots`、`state_root`、`profile_dir`、`models` 允许清单、`limits` 部署上限。请求配置只接受 `profile`、`input`、`participants`、`analyst`、`limits`、`debate`（Phase 1 必须 `enabled: false`），不可覆盖部署字段。`auth_required_on_non_loopback` 在非回环绑定下恒为强制开启（显式设 false 会被配置校验拒绝）。
-- `limits.max_concurrent_deliberations` 由服务/Web manager 跨 workspace 共享计数；CLI 跨进程或不同 state_root 的并发不由单进程计数覆盖，需由外部编排遵守部署上限。
+- `limits.max_concurrent_deliberations` 与 `web.per_workspace_concurrency` 由服务通过共享 state_root 的 live lease 跨服务/入口（同进程 Web/Agent 工具及共享 state_root 的跨进程）联合约束；不同 state_root 的部署仍需外部编排遵守上限。
 
 模型只能通过 `deliberation.models` 的 `key` 指定（如 `M_A`/`M_B`/`M_C`），未知 provider/模型在产生任何文件或调用前拒绝；`family` 未知写 `unknown`，同族相关性在报告披露。
 

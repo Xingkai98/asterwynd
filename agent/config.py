@@ -2402,14 +2402,29 @@ def _parse_deliberation_config(raw: Any, path: Path) -> DeliberationConfig:
     host = web_raw.get("host", "127.0.0.1")
     if not isinstance(host, str) or not host.strip():
         raise ConfigError(f"{path}: deliberation.web.host must be a non-empty string")
+    web_auth_required = _parse_bool(
+        web_raw.get("auth_required_on_non_loopback", True),
+        path,
+        "deliberation.web.auth_required_on_non_loopback",
+    )
+    normalized_host = host.strip().lower().strip("[]")
+    host_is_loopback = normalized_host == "localhost"
+    if not host_is_loopback:
+        import ipaddress
+
+        try:
+            host_is_loopback = ipaddress.ip_address(normalized_host).is_loopback
+        except ValueError:
+            host_is_loopback = False
+    if not host_is_loopback and not web_auth_required:
+        raise ConfigError(
+            f"{path}: deliberation.web.auth_required_on_non_loopback cannot be false "
+            "when deliberation.web.host is non-loopback"
+        )
     web = DeliberationWebConfig(
         enabled=_parse_bool(web_raw.get("enabled", False), path, "deliberation.web.enabled"),
         host=host.strip(),
-        auth_required_on_non_loopback=_parse_bool(
-            web_raw.get("auth_required_on_non_loopback", True),
-            path,
-            "deliberation.web.auth_required_on_non_loopback",
-        ),
+        auth_required_on_non_loopback=web_auth_required,
         per_workspace_concurrency=_parse_positive_int_field(
             web_raw.get("per_workspace_concurrency", 1),
             "deliberation.web.per_workspace_concurrency",
