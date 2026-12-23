@@ -346,12 +346,12 @@ async def test_manifest_commit_sha_is_product_not_target_workspace(tmp_path, bui
     subprocess.run([git, "-C", str(target), "commit", "-q", "-m", "target"], check=True, env=env)
     target_head = subprocess.run(
         [git, "-C", str(target), "rev-parse", "HEAD"],
-        check=True, capture_output=True, text=True, env=env,
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     ).stdout.strip()
     product = Path(__file__).resolve().parents[2]
     product_head = subprocess.run(
         [git, "-C", str(product), "rev-parse", "HEAD"],
-        check=True, capture_output=True, text=True, env=env,
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     ).stdout.strip()
     assert _commit_sha(target) == product_head
     assert _commit_sha(target) != target_head
