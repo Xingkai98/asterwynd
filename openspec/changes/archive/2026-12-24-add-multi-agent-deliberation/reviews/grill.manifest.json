@@ -1,0 +1,14 @@
+{
+  "schema": "witnessloop/review-manifest@v1",
+  "change_id": "2026-12-24-add-multi-agent-deliberation",
+  "stage": "grill",
+  "reviewer_run_id": "claude-design-reviewer-a1e3fa98d717dc059",
+  "author_run_id": "orca-worker-f2cf0871-5c56-419a-98b2-2449896c415e",
+  "base_sha": "81658a5b66bce4bdd67a38ceff9d7cc4e296ac5e",
+  "head_sha": "b9fdd44c2769c490cb7ba1528de48c5233e6ec01",
+  "tasks_hash": "0022ce896c72c731b8f95a5a649ccb0144bb383287062d7cc7f350de44c7a529",
+  "spec_hash": "8591452e9ba628ef3fb415d75bc0ba9c96376e2ff35085049124f85352bb6434",
+  "diff_hash": "e3bc1650d35509820437b43d68aabc2d3699eb76bea9b2d0a78f002ca8e98d7c",
+  "report_hash": "66c7f88f1c303a0320074da4e0c564a9738da980c84c4ff253d2f7c755040223",
+  "report_path": "reviews/grill-design.md"
+}
