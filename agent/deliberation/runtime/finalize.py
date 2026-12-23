@@ -417,24 +417,11 @@ def _build_bundle(
         else:
             analyst_status = _map_runtime_status(analyst_node_status)
             analyst_reason = analyst_state.get("reason")
-    has_analysis_content = False
-    if analysis_output is not None:
-        has_analysis_content = bool(
-            analysis_output.groups
-            or analysis_output.links
-            or analysis_output.conflicts
-            or analysis_output.challenges
-            or analysis_output.comparisons
-            or analysis_output.open_questions
-            or analysis_output.omitted_ids
-            or analysis_output.proposed_choice is not None
-        )
     if (
         analyst_planned
         and analyst_status == "completed"
         and pages_total > 0
         and not pages_complete
-        and (has_analysis_content or pages_read)
     ):
         analyst_coverage["truncated"] = True
         analyst_coverage["unread_pages"] = [
@@ -694,7 +681,6 @@ def _build_bundle(
                         )
                     except PersistenceError:
                         raise
-    diagnostics["new_references"] = after_data
     if analyst_new_observations:
         observations.sort(key=lambda item: item.id)
         existing_after_ids = [
@@ -711,6 +697,7 @@ def _build_bundle(
                 "rejected": len(analyst_new_rejected),
             },
         }
+    diagnostics["new_references"] = after_data
     if analyst_new_rejected:
         rejected_requests = list(rejected_requests) + analyst_new_rejected
         diagnostics["rejected_requests"] = rejected_requests
@@ -890,21 +877,24 @@ def compute_accounting(
 def _commit_sha(workspace: Path | None) -> str | None:
     if os.environ.get("ASTERWYND_COMMIT_SHA"):
         return os.environ["ASTERWYND_COMMIT_SHA"]
-    if workspace is None:
-        return None
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(workspace), "rev-parse", "HEAD"],
-            capture_output=True,
-            timeout=2,
-            check=False,
-        )
-    except Exception:  # noqa: BLE001
-        return None
-    if proc.returncode == 0:
-        text = proc.stdout.decode("utf-8", errors="replace").strip()
-        if text:
-            return text
+    candidates: list[Path] = []
+    if workspace is not None:
+        candidates.append(workspace)
+    candidates.append(Path(__file__).resolve().parents[3])
+    for candidate in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(candidate), "rev-parse", "HEAD"],
+                capture_output=True,
+                timeout=2,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if proc.returncode == 0:
+            text = proc.stdout.decode("utf-8", errors="replace").strip()
+            if text:
+                return text
     return None
 
 
@@ -1336,6 +1326,10 @@ def finalize(
     analysis_payload = (
         bundle.analysis.to_dict() if bundle.analysis is not None else None
     )
+    if analysis_payload is not None:
+        from agent.redaction import redact_value as _redact_analysis
+
+        analysis_payload, _ = _redact_analysis(analysis_payload)
     decisions_text = _json_text(decisions_dict)
     report_text = _json_text(report_dict)
     cost_text = _json_text(cost_payload)

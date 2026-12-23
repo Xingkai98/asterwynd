@@ -1070,6 +1070,7 @@ class RequiredCheck:
     predicate: str | None = None
     checker_version: str | None = None
     assertion_key: AssertionKey | None = None
+    criterion_id: str | None = None
     reason: str | None = None
     raw: Any = None
 
@@ -1084,6 +1085,7 @@ class RequiredCheck:
             "assertion_key": (
                 self.assertion_key.to_dict() if self.assertion_key is not None else None
             ),
+            "criterion_id": self.criterion_id,
             "reason": self.reason,
         }
 

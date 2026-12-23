@@ -86,6 +86,8 @@ decision_policy:
     pending_verification: 列出补证动作；原型/可行性未经执行不得标已验证
   fallback: pending_verification
   human_disposition: human_decision
+  likely_false_dispositions: [pending_verification, human_decision]
+  ignorable_dispositions: []
   grants: []
   evidence_rules:
     - id: solution_design.signature_matches.v1
@@ -94,25 +96,28 @@ decision_policy:
       role: finding
       expected: holds
       allowed_verifications: [verified_true, verified_false]
+      criterion_check_ids: [interface_lookup, signature_matches]
     - id: solution_design.interface_exists.cell.v1
       check_id: interface_lookup
       predicate: interface_exists
       role: finding
       expected: holds
       allowed_verifications: [verified_true]
-      criterion_check_ids: [interface_exists, interface_lookup]
+      criterion_check_ids: [interface_exists]
     - id: solution_design.dependency_present.v1
       check_id: dependency_snapshot
       predicate: dependency_present
       role: finding
       expected: holds
       allowed_verifications: [verified_true, verified_false]
+      criterion_check_ids: [dependency_snapshot]
     - id: solution_design.dependency_absent.v1
       check_id: dependency_snapshot
       predicate: dependency_absent
       role: finding
       expected: holds
       allowed_verifications: [verified_true, verified_false]
+      criterion_check_ids: [dependency_snapshot]
   recommendation_rules:
     - id: solution_design.no_feasible_solution.v1
       when: {type: all_options_hard_violated}

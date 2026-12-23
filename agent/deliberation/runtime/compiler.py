@@ -204,6 +204,7 @@ def _derive_required_checks(snapshot: Snapshot) -> tuple[RequiredCheck, ...]:
             RequiredCheck(
                 check_id=criterion.check_id,
                 required=True,
+                criterion_id=criterion.id,
                 reason=f"criterion:{criterion.id}",
             )
         )

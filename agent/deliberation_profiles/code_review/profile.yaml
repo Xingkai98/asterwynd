@@ -87,6 +87,8 @@ decision_policy:
     pending_verification: 列出缺证原因与验证下一步，不作审批
   fallback: pending_verification
   human_disposition: human_decision
+  likely_false_dispositions: [pending_verification, human_decision]
+  ignorable_dispositions: [verified_ignorable]
   grants:
     - id: code_review.must_fix.contract_failure.v1
       disposition: must_fix

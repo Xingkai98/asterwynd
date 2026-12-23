@@ -237,7 +237,7 @@ def test_cli_run_show_and_exit_codes(tmp_path, builders, monkeypatch):
     assert cost["aggregation_llm_calls"] == 0
     assert cost["phase_workflow_aggregation_count"] == 0
     assert cost["workflow_id_null_count"] == 0
-    assert len(cost["items"]) == 3
+    assert len(cost["items"]) == 4
     res_trace = runner.invoke(app, show_base + ["--view", "trace"])
     assert res_trace.exit_code == 0
     trace_types = [e["type"] for e in json.loads(res_trace.output)["items"]]
@@ -464,7 +464,7 @@ async def test_agent_tools_main_session_lifecycle_and_bounded_outputs(tmp_path, 
         )
     )
     assert cost_view["aggregation_llm_calls"] == 0
-    assert len(cost_view["items"]) == 3
+    assert len(cost_view["items"]) == 4
     trace_view = _parse_untrusted(
         await tools["ReadDeliberationReport"].execute(
             deliberation_id=wid, view="trace", limit=20000
@@ -683,7 +683,7 @@ def test_web_full_flow_report_evidence_workflow_ws_and_safety(tmp_path, builders
         )
         assert cost.status_code == 200
         assert cost.json()["aggregation_llm_calls"] == 0
-        assert len(cost.json()["items"]) == 3
+        assert len(cost.json()["items"]) == 4
         # Cancel after terminal returns structured already_terminal.
         c = client.post(
             f"/api/deliberations/{wid}/cancel",

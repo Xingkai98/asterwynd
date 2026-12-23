@@ -1,0 +1,20 @@
+# Design Grilling: add-multi-agent-deliberation
+
+> 说明：本 change 的设计基线为 issue #357 v8 终稿（`/tmp/issue357-design/asterwynd-issue357-design-final-v8.md`，已含 DeepSeek/MiniMax/GPT 独立复审记录）。实现按 v8 固定决策执行；本记录在收尾阶段整理，用于沉淀已确认决策与无未决 Open Question 的结论，来源可回溯到 v8 设计、`design.md` 与独立审阅报告。记录时点晚于实现开始，不代表实现前另行执行过独立 grill 会话。
+
+## Confirmed Decisions
+
+- **决策**：核心保持领域无关纯函数（`agent/deliberation/*.py` 不导入 runtime/profile/scheduler/web/LLM），profile 通过 YAML + 受信组件装配。 理由：保证离线回放无 IO/时钟/模型且可复用于后续应用。 来源：design.md Decision 1；v8 设计 §2.2/§4。
+- **决策**：断言只采信注册谓词与快照内对象/revision/参数/scope 绑定；观察相对谓词 P 只做一次方向映射，证据按 source_tier 分层，低层相反证据降级 context，同层冲突 disputed，`likely_false` 永不进入 `verified_ignorable`。 理由：避免模型投票/参数字段覆盖对象绑定导致错位核验。 来源：design.md Decision 2；v8 设计 §4.3。
+- **决策**：复用现有 workflow DSL/调度器，通过 `RunBinding`/`BoundCollectHandler` 显式绑定动态 N 路、层化 gather 与唯一 terminal `out`；聚合节点禁用 LLM summarizer，`aggregation_llm_calls == 0` 由实际 ledger 对账。 理由：不引入第二套运行协议，同时消除隐藏聚合与原文进入 root 的风险。 来源：design.md Decision 3；v8 设计 §5.1–§5.2。
+- **决策**：逐 run LLM 路由，不写 `manager.llm`；受限 loop 使用只读 mode ceiling 与最小工具白名单（participant 快照读、analyst 仅 `ReadPacket`），`BoundLLMWrapper` 做调用计数、最坏预留与 per-call 输出上限且不修改共享 client。 理由：隔离跨 run 模型/预算并防止越权工具与共享状态污染。 来源：design.md Decision 4；v8 设计 §5.2–§5.3。
+- **决策**：原件与报告分库，`StateStoreFactory` 统一定位状态根并拒绝符号链接逃逸；无模型 finalize 读取受保护原件、重放 bundle、重验 analyst 新引用、发布 manifest 最后且对实际落盘字节计算摘要；写失败返回 `persistence_error` 且不发布 manifest。 理由：满足审计可复现、发布时序与失败不假完成。 来源：design.md Decision 5–6；v8 设计 §9.1。
+- **决策**：CLI、主会话专属 Agent 工具与默认关闭 Web API/WS/前端标签页共享同一 `DeliberationService` 与安全投影，展示三个分母与 DisplayGroup 撤销，不提供审批/合并/自动改代码操作。 理由：入口行为与权限边界一致，人工保留最终裁决。 来源：design.md Decision 7；v8 设计 §9.2–§10。
+
+## Open Questions
+
+无未决 Open Question：范围/契约/安全边界均由 issue #357 v8 终稿与 `design.md` 固定；本次收尾仅按仓库流程补齐审阅证据与文档。
+
+## User Confirmation
+
+- 无 Open Questions 待确认；v8 设计原稿中的范围（P1 三入口、N 可配置、逐路/总限额、只读零执行、人工决定）与排除项（P2 debate/沙箱/插件/自动改代码/审批替代）保持有效。

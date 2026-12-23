@@ -455,15 +455,25 @@ def test_direction_mapping_once_and_likely_false_safety(tmp_path, builders):
 def test_source_tier_priority_and_conflict(tmp_path, builders):
     snapshot = builders.snapshot_for("code_review", builders.code_bundle(), workspace=tmp_path)
     claim = builders.claim_payload(
-        evidence_requests=[{"target_claim_id": "c1", "target_assertion_id": "a1", "check_id": "symbol_definition"}]
+        predicate="contract_case_failed",
+        params={"report_id": "tr-1", "case_id": "case-1"},
+        scope="app.py",
+        evidence_requests=[{"target_claim_id": "c1", "target_assertion_id": "a1", "check_id": "test_report_import"}],
     )
     out = builders.pass_payload([claim])
     cid = builders.stable_claim(snapshot, "p1", "c1")
     high = builders.observation(
-        obs_id="E1", claim_id=cid, assertion_id="a1", relation="refutes", source_tier="trusted_checker", check_id="symbol_definition"
+        obs_id="E1", claim_id=cid, assertion_id="a1", relation="refutes",
+        predicate="contract_case_failed",
+        params={"report_id": "tr-1", "case_id": "case-1"},
+        source_tier="trusted_checker", check_id="test_report_import",
     )
     low = builders.observation(
-        obs_id="E2", claim_id=cid, assertion_id="a1", relation="supports", source_tier="verified_material", check_id="symbol_definition", issuer="test_report_import"
+        obs_id="E2", claim_id=cid, assertion_id="a1", relation="supports",
+        predicate="contract_case_failed",
+        params={"report_id": "tr-1", "case_id": "case-1"},
+        source_tier="verified_material", check_id="test_report_import",
+        issuer="test_report_import",
     )
     _, b = _bundle_for(
         builders,
@@ -486,10 +496,16 @@ def test_source_tier_priority_and_conflict(tmp_path, builders):
 
     # Same-tier direct evidence conflict -> disputed.
     high2 = builders.observation(
-        obs_id="E3", claim_id=cid, assertion_id="a1", relation="supports", source_tier="trusted_checker", check_id="symbol_definition"
+        obs_id="E3", claim_id=cid, assertion_id="a1", relation="supports",
+        predicate="contract_case_failed",
+        params={"report_id": "tr-1", "case_id": "case-1"},
+        source_tier="trusted_checker", check_id="test_report_import",
     )
     high3 = builders.observation(
-        obs_id="E4", claim_id=cid, assertion_id="a1", relation="refutes", source_tier="trusted_checker", check_id="symbol_definition"
+        obs_id="E4", claim_id=cid, assertion_id="a1", relation="refutes",
+        predicate="contract_case_failed",
+        params={"report_id": "tr-1", "case_id": "case-1"},
+        source_tier="trusted_checker", check_id="test_report_import",
     )
     _, b2 = _bundle_for(
         builders,

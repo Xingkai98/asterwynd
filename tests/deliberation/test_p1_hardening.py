@@ -170,7 +170,14 @@ def test_required_checks_trust_and_analyst_gating_and_host_group_unmentioned(tmp
             observations=[obs],
             analyst=analyst,
             host_groups=host_groups,
-            required_checks=required or [{"check_id": "symbol_definition", "required": True}],
+            required_checks=required or [
+                {
+                    "check_id": "symbol_definition",
+                    "required": True,
+                    "target_claim_id": cid,
+                    "target_assertion_id": "a1",
+                }
+            ],
         )
         parsed = parse_replay_bundle(b)
         dec = replay(parsed, profile_spec=builders.profile("code_review"))
@@ -487,13 +494,11 @@ async def test_analyst_new_reference_is_revalidated_and_cli_replay_validates_pro
 
     service.start(_code_request(bundle_name), resolve_model=Resolver(factory), workflow_id="wf_analyst_ref")
     rh = await service.wait("wf_analyst_ref")
-    # Unread packet pages are audited as truncated coverage; the revalidated
-    # observation must still be present in the frozen decisions.
-    assert rh.completeness in ("partial", "complete")
+    assert rh.completeness == "complete"
     report = service.store.read_artifact_json("wf_analyst_ref", "delib.report")
     analyst_cov = report["coverage"]["analyst"]["coverage"]
-    assert analyst_cov["packet_pages_complete"] is False
-    assert analyst_cov.get("unread_pages")
+    assert analyst_cov["packet_pages_complete"] is True
+    assert analyst_cov.get("unread_pages") is None
     decisions = service.store.read_artifact_json("wf_analyst_ref", "delib.decisions")
     assert any(
         obs.get("check_id") == "symbol_definition"

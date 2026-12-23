@@ -216,20 +216,41 @@ _HOST_CLAIM_FIELDS = {
     "source", "admitted_check_id", "admitted_checker_version",
     "raw_ref", "raw_pointer", "local_id", "validation_gaps",
 }
+_HOST_ASSERTION_FIELDS = {
+    "validation", "gap_reasons", "admitted_check_id",
+    "admitted_checker_version",
+}
 
 
-def _strip_host_metadata(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: _strip_host_metadata(item)
-            for key, item in value.items()
-            if key not in _HOST_CLAIM_FIELDS
-        }
-    if isinstance(value, list):
-        return [_strip_host_metadata(item) for item in value]
-    if isinstance(value, tuple):
-        return [_strip_host_metadata(item) for item in value]
-    return value
+def _strip_host_metadata(raw: Any) -> Any:
+    """Strip host-owned metadata only at claim/assertion top levels.
+
+    Participant content nested inside mechanism/effect/extension may legally
+    contain keys like ``source``; those must remain part of the content
+    digest so duplicate-local-id conflicts are still detected.
+    """
+    if not isinstance(raw, Mapping):
+        return raw
+    out = {
+        key: item
+        for key, item in raw.items()
+        if key not in _HOST_CLAIM_FIELDS
+    }
+    assertions = out.get("assertions")
+    if isinstance(assertions, list):
+        out["assertions"] = [
+            (
+                {
+                    key: item
+                    for key, item in assertion.items()
+                    if key not in _HOST_ASSERTION_FIELDS
+                }
+                if isinstance(assertion, Mapping)
+                else assertion
+            )
+            for assertion in assertions
+        ]
+    return out
 
 
 def _claim_content_digest(raw_item: Any, claim: Claim) -> str:

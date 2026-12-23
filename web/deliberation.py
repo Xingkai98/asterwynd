@@ -130,11 +130,12 @@ class WebDeliberationManager:
     def check_auth(
         self, headers: Mapping[str, Any], *, bind_host: str | None = None
     ) -> None:
-        effective_host = bind_host or self._host
-        if _is_loopback(effective_host):
+        configured_loopback = _is_loopback(self._host)
+        scope_loopback = True if bind_host is None else _is_loopback(bind_host)
+        if configured_loopback and scope_loopback:
             return
-        # Non-loopback exposure always requires a configured token; the
-        # auth_required_on_non_loopback flag cannot silently disable auth.
+        # Non-loopback exposure (config bind OR actual accepted socket local
+        # address, e.g. behind a loopback reverse proxy) always requires auth.
         token = os.environ.get(self.settings.auth_token_env, "")
         if not token:
             raise DeliberationError(

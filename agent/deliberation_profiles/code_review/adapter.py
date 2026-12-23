@@ -70,14 +70,44 @@ def _changed_ranges(line_numbers: list[int]) -> list[tuple[int, int]]:
 
 
 def _parse_unified_diff(diff: str) -> dict[str, dict[str, Any]]:
-    """Extract per-file added(new-side)/removed(old-side) line numbers."""
+    """Extract per-file added(new-side)/removed(old-side) line numbers.
+
+    Hunk bodies are consumed by their declared old/new line counts so added or
+    removed content lines that look like ``---``/``+++`` headers are treated as
+    content, never mistaken for a new file header.
+    """
     files: dict[str, dict[str, Any]] = {}
     current: str | None = None
     pending_old: str | None = None
     old_line = 0
     new_line = 0
-    deleted_paths: list[str] = []
+    in_hunk = False
+    old_remaining = 0
+    new_remaining = 0
     for line in diff.splitlines():
+        if in_hunk:
+            if line.startswith("+"):
+                files[current]["added"].append(new_line)
+                new_line += 1
+                new_remaining = max(0, new_remaining - 1)
+            elif line.startswith("-"):
+                files[current]["removed_old"].append(old_line)
+                old_line += 1
+                old_remaining = max(0, old_remaining - 1)
+            elif line.startswith(" "):
+                old_line += 1
+                new_line += 1
+                old_remaining = max(0, old_remaining - 1)
+                new_remaining = max(0, new_remaining - 1)
+            elif line.startswith("\\"):
+                pass
+            else:
+                # Malformed/truncated hunk: fall through to header parsing.
+                in_hunk = False
+            if in_hunk:
+                if old_remaining <= 0 and new_remaining <= 0:
+                    in_hunk = False
+                continue
         if line.startswith("--- a/"):
             pending_old = line[len("--- a/"):].strip()
             continue
@@ -96,24 +126,19 @@ def _parse_unified_diff(diff: str) -> dict[str, dict[str, Any]]:
                     {"hunks": [], "added": [], "removed": [], "removed_old": [], "deleted": True},
                 )
                 files[current]["deleted"] = True
-                deleted_paths.append(current)
             continue
-        match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
         if match and current:
             old_line = int(match.group(1))
-            new_line = int(match.group(2))
+            new_line = int(match.group(3))
+            old_remaining = int(match.group(2)) if match.group(2) is not None else 1
+            new_remaining = int(match.group(4)) if match.group(4) is not None else 1
+            in_hunk = True
             continue
-        if not current:
+        if line.startswith("diff --git "):
+            current = None
+            pending_old = None
             continue
-        if line.startswith("+"):
-            files[current]["added"].append(new_line)
-            new_line += 1
-        elif line.startswith("-"):
-            files[current]["removed_old"].append(old_line)
-            old_line += 1
-        elif line.startswith(" "):
-            old_line += 1
-            new_line += 1
     for path, info in files.items():
         info["changed_lines"] = sorted(set(info["added"]))
     return files
@@ -479,28 +504,7 @@ def _build_snapshot_from_bundle(
         extension=extension,
         created_at=created_at or redacted_bundle.get("created_at"),
     )
-    # Host-stamp imported records with the frozen snapshot binding hash so
-    # checkers can reject unbound/stale material from raw snapshots.
-    def _stamp(records: Any) -> Any:
-        if not isinstance(records, list):
-            return records
-        stamped = []
-        for record in records:
-            if isinstance(record, Mapping):
-                item = dict(record)
-                if not item.get("input_hash"):
-                    item["input_hash"] = snapshot.input_hash
-                stamped.append(item)
-            else:
-                stamped.append(record)
-        return stamped
-
-    stamped_extension = dict(snapshot.extension or {})
-    stamped_extension["test_reports"] = _stamp(stamped_extension.get("test_reports", []))
-    stamped_extension["ci_records"] = _stamp(stamped_extension.get("ci_records", []))
-    from dataclasses import replace as _replace
-
-    return _replace(snapshot, extension=stamped_extension)
+    return snapshot
 
 
 def _run_git(workspace: Path, args: list[str], *, max_output: int = 8 * 1024 * 1024) -> str:

@@ -2945,6 +2945,17 @@ class WorkflowScheduler:
         while True:
             run = manager.find_run(subagent_id, run_id)
             if run is not None and run.status in TERMINAL_RUN_STATUSES:
+                consumer = getattr(manager, "consume_restricted_persistence_error", None)
+                if callable(consumer):
+                    persisted_error = consumer(run_id)
+                    if persisted_error:
+                        from agent.state_store import PersistenceError
+
+                        raise PersistenceError(
+                            str(persisted_error.get("message") or "restricted artifact write failed"),
+                            key=persisted_error.get("key"),
+                            path=persisted_error.get("path"),
+                        )
                 self._refresh_peak()
                 # 内部消费：envelope 的 summary 会喂 state.summary → 下游聚合。
                 # 必须取全量——聚合器用 len(merged) 判断要不要调 summarizer 压缩，

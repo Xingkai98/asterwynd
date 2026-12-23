@@ -1183,17 +1183,49 @@ def replay(
                 "replay bundle policy profile id/version does not match profile_spec"
             )
     if trusted_policy is not None:
-        trusted_data = trusted_policy.to_dict()
         bundle_data = policy.to_dict()
-        for key in (
-            "profile_id", "profile_version", "dispositions", "checkers",
-            "decision_policy", "verified_material_sources", "profile_limits",
-            "report_template", "grouping_policy", "object_kinds",
-        ):
-            if canonical_json(bundle_data.get(key)) != canonical_json(trusted_data.get(key)):
+        trusted_data = trusted_policy.to_dict()
+        if canonical_json(bundle_data) != canonical_json(trusted_data):
+            differing = sorted(
+                key
+                for key in set(bundle_data) | set(trusted_data)
+                if canonical_json(bundle_data.get(key)) != canonical_json(trusted_data.get(key))
+            )
+            raise ValueError(
+                "replay bundle policy does not match trusted profile; differing field(s): "
+                + ", ".join(differing)
+            )
+    elif resolved_profile_spec is not None:
+        # ProfileSpec-only callers (offline fixtures) still get strict checks for
+        # every declarative field carried by the spec itself.
+        spec_checks = {
+            "profile_id": getattr(resolved_profile_spec, "id", None),
+            "profile_version": getattr(resolved_profile_spec, "version", None),
+            "object_ref_schema": getattr(resolved_profile_spec, "object_ref_schema", None),
+            "object_text_reader": getattr(resolved_profile_spec, "object_text_reader", None),
+            "search_scope": getattr(resolved_profile_spec, "search_scope", None),
+            "object_kinds": list(getattr(resolved_profile_spec, "object_kinds", ()) or ()),
+            "categories": list(getattr(resolved_profile_spec, "categories", ()) or ()),
+            "impact_scale": list(getattr(resolved_profile_spec, "impact_scale", ()) or ()),
+            "dispositions": list(getattr(resolved_profile_spec, "dispositions", ()) or ()),
+            "report_template": getattr(resolved_profile_spec, "report_template", None),
+            "grouping_policy": getattr(resolved_profile_spec, "grouping_policy", None),
+            "verified_material_sources": list(
+                getattr(resolved_profile_spec, "verified_material_sources", ()) or ()
+            ),
+            "profile_limits": dict(getattr(resolved_profile_spec, "limits", {}) or {}),
+        }
+        bundle_data = policy.to_dict()
+        for field, expected in spec_checks.items():
+            if expected is None or expected == [] or expected == {}:
+                continue
+            if canonical_json(bundle_data.get(field)) != canonical_json(expected):
                 raise ValueError(
-                    f"replay bundle policy field {key!r} does not match trusted profile"
+                    f"replay bundle policy field {field!r} does not match profile spec"
                 )
+        aliases = getattr(resolved_profile_spec, "object_aliases", None)
+        if aliases is not None and canonical_json(policy.object_aliases) != canonical_json(dict(aliases)):
+            raise ValueError("replay bundle policy field 'object_aliases' does not match profile spec")
     profile_spec = resolved_profile_spec
     input_hash = snapshot.input_hash
     diagnostics: dict[str, Any] = {}
@@ -2112,7 +2144,11 @@ def replay(
         pending_records,
     )
     required_check_results = _evaluate_required_checks(
-        bundle, observations, snapshot, policy
+        bundle,
+        observations,
+        snapshot,
+        policy,
+        {claim.id: claim for claim in corpus.claims},
     )
     coverage["required_checks"] = {
         "total": len(bundle.required_checks),
@@ -2493,6 +2529,7 @@ def _evaluate_required_checks(
     observations: tuple[Observation, ...],
     snapshot: Snapshot,
     policy: ResolvedPolicy,
+    claims_by_id: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     details: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
@@ -2506,6 +2543,19 @@ def _evaluate_required_checks(
         if is_required:
             required_total += 1
         checker = policy.checker(check.check_id, check.checker_version)
+        criterion_id = check.criterion_id
+        if (
+            criterion_id is None
+            and isinstance(check.reason, str)
+            and check.reason.startswith("criterion:")
+        ):
+            criterion_id = check.reason.split(":", 1)[1].strip() or None
+        targetless = (
+            check.target_claim_id is None
+            and check.target_assertion_id is None
+            and check.assertion_key is None
+            and criterion_id is None
+        )
         candidates: list[Observation] = []
         for obs in observations:
             if obs.check_id != check.check_id:
@@ -2524,11 +2574,34 @@ def _evaluate_required_checks(
                 if obs.issuer != check.check_id:
                     continue
             elif obs.source_tier == "verified_material":
-                if not obs.issuer or obs.issuer not in policy.verified_material_sources:
+                if (
+                    not obs.issuer
+                    or obs.issuer != check.check_id
+                    or obs.issuer not in policy.verified_material_sources
+                ):
                     continue
             else:
                 # user_supplied / model_claim can never satisfy a required check.
                 continue
+            if targetless:
+                # Required checks must name a criterion/claim/assertion target;
+                # targetless checks are never satisfied implicitly.
+                continue
+            if criterion_id is not None:
+                key_criterion = (
+                    obs.assertion_key.criterion_id
+                    if obs.assertion_key is not None
+                    else None
+                )
+                claim = (
+                    claims_by_id.get(obs.target_claim_id)
+                    if claims_by_id is not None and obs.target_claim_id
+                    else None
+                )
+                if key_criterion != criterion_id and not (
+                    claim is not None and criterion_id in claim.criterion_ids
+                ):
+                    continue
             if check.target_claim_id is not None:
                 if obs.target_claim_id != check.target_claim_id:
                     continue
@@ -2559,6 +2632,9 @@ def _evaluate_required_checks(
         ]
         if checker is None:
             status = "checker_not_registered"
+            outcome = "failed"
+        elif targetless:
+            status = "missing_target"
             outcome = "failed"
         elif ok_obs:
             status = "satisfied"

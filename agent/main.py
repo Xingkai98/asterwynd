@@ -1577,14 +1577,31 @@ def deliberate_show(
         )
         if format == "markdown" and view == "report":
             state = service.detail(deliberation_id)
-            text = service.store.read_artifact(deliberation_id, "delib.report.md")
-            if text is None:
+            report_stored = service.store.read_artifact_json(deliberation_id, "delib.report")
+            if not isinstance(report_stored, dict):
                 raise DeliberationError(
                     "report_not_available",
                     f"delib.report.md is not available for {deliberation_id!r}",
                     exit_code=4,
                 )
-            typer.echo(sanitize_external(text))
+            from agent.deliberation.runtime.report_md import render_report_markdown
+            from agent.deliberation.runtime.views import apply_report_revocations
+
+            revocations = service.store.read_artifact_json(
+                deliberation_id, "delib.group_revocations"
+            )
+            report_stored, _decisions = apply_report_revocations(
+                report_stored,
+                service.store.read_artifact_json(deliberation_id, "delib.decisions"),
+                revocations,
+            )
+            text = render_report_markdown(
+                sanitize_external(report_stored),
+                decisions=None,
+                accounting=report_stored.get("accounting_status"),
+                workflow_status=state.get("workflow_status"),
+            )
+            typer.echo(text)
             completeness = state.get("completeness")
             raise typer.Exit(code=exit_code_for_completeness(completeness))
         if view == "report" and conclusion:

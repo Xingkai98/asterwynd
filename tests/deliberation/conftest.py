@@ -23,7 +23,7 @@ from agent.deliberation_profiles.loader import (
     load_builtin_registry,
     load_document_review_sample,
 )
-from agent.llm import LLMResponse, Usage
+from agent.llm import LLMResponse, ToolCallDelta, Usage
 
 WORKSPACE_READ_RE = None
 
@@ -498,6 +498,40 @@ class FakeLLM:
         self.calls = 0
         self.prompts: list[str] = []
         self.tools_seen: list[Any] = []
+        self._packet_read_pages: dict[str, set[int]] = {}
+        self._packet_totals: dict[str, int] = {}
+
+    @staticmethod
+    def _maybe_read_packet(
+        messages: Any, tools: Any
+    ) -> tuple[str, dict[str, Any], int] | None:
+        """Return (packet_ref, pending_tool_call, next_page) when analyst tool available."""
+        names: set[str] = set()
+        for tool in tools or []:
+            if isinstance(tool, Mapping):
+                fn = tool.get("function")
+                if isinstance(fn, Mapping) and isinstance(fn.get("name"), str):
+                    names.add(fn["name"])
+            elif isinstance(tool, Mapping) and isinstance(tool.get("name"), str):
+                names.add(tool["name"])
+            elif hasattr(tool, "name"):
+                names.add(str(getattr(tool, "name")))
+        if "ReadPacket" not in names:
+            return None
+        import re as _re
+
+        ref = None
+        for msg in messages:
+            content = getattr(msg, "content", "")
+            if not isinstance(content, str):
+                continue
+            match = _re.search(r"(artifact://workflow/[A-Za-z0-9_.-]+/delib\.packet)", content)
+            if match:
+                ref = match.group(1)
+                break
+        if not ref:
+            return None
+        return ref, {"names": sorted(names)}, 0
 
     async def chat(self, messages, tools=None, model="gpt-4"):
         self.calls += 1
@@ -508,6 +542,51 @@ class FakeLLM:
         self.tools_seen.append(tools)
         if self.fail:
             raise RuntimeError("fake llm failure")
+        packet = self._maybe_read_packet(messages, tools)
+        if packet is not None:
+            ref, _meta, _ = packet
+            # Parse tool results already returned for ReadPacket pages.
+            import re as _re
+
+            read_pages = self._packet_read_pages.setdefault(ref, set())
+            total = self._packet_totals.get(ref, 0)
+            for msg in messages:
+                if getattr(msg, "role", "") != "tool":
+                    continue
+                content = getattr(msg, "content", "")
+                if not isinstance(content, str):
+                    continue
+                try:
+                    data = json.loads(content)
+                except Exception:
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("page"), int):
+                    read_pages.add(int(data["page"]))
+                if isinstance(data, dict) and isinstance(data.get("total_pages"), int):
+                    total = int(data["total_pages"])
+            if total:
+                self._packet_totals[ref] = total
+            if total and len(read_pages) >= total:
+                pass
+            else:
+                next_page = 0
+                while next_page in read_pages:
+                    next_page += 1
+                return LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallDelta(
+                            id=f"fake-read-packet-{next_page}",
+                            name="ReadPacket",
+                            arguments=json.dumps(
+                                {"packet_ref": ref, "page": next_page},
+                                ensure_ascii=False,
+                            ),
+                        )
+                    ],
+                    stop_reason="tool_calls",
+                    usage=self.usage,
+                )
         payload = self.payloads.pop(0) if self.payloads else self.payload
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         return LLMResponse(

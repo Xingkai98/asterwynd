@@ -140,10 +140,22 @@ def build_scope_from_config(
     )
 
 
+def _host_is_loopback(host: str) -> bool:
+    normalized = (host or "").strip().lower().strip("[]")
+    if normalized in ("localhost", "::1", "0:0:0:0:0:0:0:1"):
+        return True
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 def validate_web_exposure(scope: DeliberationScope) -> None:
     """Non-loopback Web exposure requires auth and rate limiting configured."""
     host = (scope.web_host or "").strip().lower()
-    loopback = host in ("127.0.0.1", "localhost", "::1")
+    loopback = _host_is_loopback(host)
     if not loopback:
         if not scope.web_enabled:
             raise DeliberationError("web_disabled", "deliberation web entry is disabled")

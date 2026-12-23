@@ -166,9 +166,12 @@ def _inventory_state(snapshot: Snapshot, kind: str, flag_key: str) -> bool:
     return True
 
 
-def _ref_matches_name(query: CheckSpec, kind: str, name: str) -> bool:
+def _ref_matches_name(
+    query: CheckSpec, snapshot: Snapshot, kind: str, name: str
+) -> bool:
     """Reject object refs that target a different object of the same kind.
 
+    Opaque refs must be checked against snapshot object metadata as well.
     Requirement/criterion refs legitimately support an absence/presence claim
     about an inventory item that has no object of its own.
     """
@@ -187,6 +190,23 @@ def _ref_matches_name(query: CheckSpec, kind: str, name: str) -> bool:
         locator = ref.locator
         if isinstance(locator, str) and locator.startswith(f"{kind}:"):
             if locator != f"{kind}:{name}":
+                return False
+        candidates = [
+            obj
+            for obj in snapshot.objects
+            if obj.object_id == ref.object_id
+            and (not ref.revision or obj.revision == ref.revision)
+        ]
+        if not candidates:
+            return False
+        for obj in candidates:
+            if obj.kind != kind:
+                return False
+            if isinstance(obj.extension, Mapping):
+                obj_name = obj.extension.get("name")
+                if obj_name is not None and obj_name != name:
+                    return False
+            if obj.locator is not None and obj.locator != name:
                 return False
     return True
 
@@ -224,7 +244,7 @@ class _SolutionDesignCheckers:
                 return _obs(query, snapshot, status="denied", relation="context",
                             strength="none", result={"error": "missing_name_param"},
                             reason="missing_name_param")
-            if not _ref_matches_name(query, "interface", name):
+            if not _ref_matches_name(query, snapshot, "interface", name):
                 return _obs(query, snapshot, status="denied", relation="context",
                             strength="none",
                             result={"error": "assertion_binding_mismatch"},
@@ -268,7 +288,7 @@ class _SolutionDesignCheckers:
                 return _obs(query, snapshot, status="denied", relation="context",
                             strength="none", result={"error": "missing_signature_param"},
                             reason="missing_signature_param")
-            if not _ref_matches_name(query, "interface", name):
+            if not _ref_matches_name(query, snapshot, "interface", name):
                 return _obs(query, snapshot, status="denied", relation="context",
                             strength="none",
                             result={"error": "assertion_binding_mismatch"},
@@ -325,7 +345,7 @@ class _SolutionDesignCheckers:
         if not isinstance(name, str) or not name:
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "missing_name_param"}, reason="missing_name_param")
-        if not _ref_matches_name(query, "dependency", name):
+        if not _ref_matches_name(query, snapshot, "dependency", name):
             return _obs(query, snapshot, status="denied", relation="context", strength="none",
                         result={"error": "assertion_binding_mismatch"},
                         reason="assertion_binding_mismatch")

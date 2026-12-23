@@ -86,7 +86,7 @@ debate: {enabled: false}
 - `StateStoreFactory(state_root)` 统一管理 workflow 结果/事件、checkpoint、tool artifact、ledger、trace 与 protected store；写前拒绝符号链接穿越。
 - 目录状态：`delib.manifest` 已发布为终态；无 manifest 但已有报告/decisions 或失败 lease 为 `incomplete`（含 `accounting_incomplete`/`persistence_error`）；无报告的过期 lease 或属主 pid 不存在为 `orphaned`；WS 在 `terminal`/`published`/`orphaned`/`incomplete` 终态退出。
 - `start()` 非阻塞返回 `DeliberationHandle`；`wait()` 等终态返回 `ReportHandle`；批次截止到期将未完成臂标为 `cancelled: batch deadline`，结果按覆盖判 `partial`/`insufficient`。
-- 必要件（`delib.report` / `delib.manifest` / `delib.decisions` / `delib.index` / 成本归因等）写失败或缺失返回 `persistence_error`，不发布 manifest、不静默显示完成；root 属非必要审计件，写失败记 `root_missing` 诊断。
+- 必要件（`delib.report` / `delib.manifest` / `delib.decisions` / `delib.index` / 成本归因等）写失败或缺失返回 `persistence_error`，不发布 manifest、不静默显示完成；`delib.index` 缺失在 `cancelled` / `batch_deadline` / `budget_exceeded` 停因下豁免 manifest 阻断并在核算状态标注 `index_missing`；root 属非必要审计件，写失败记 `root_missing` 诊断。
 
 ## 7. 测试
 

@@ -54,7 +54,7 @@ CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模�
 
 - 设计依据：issue #357 v8 终稿（含 DeepSeek/MiniMax/GPT 审阅修订），核心决策已在 v8 §5.1/§5.2/§6/§9 固定。
 - Resolved decisions: 纯核心无 IO/模型；`RunBinding` 与 `BoundCollectHandler` 为受信组合层契约；受限原件与报告分库；`out` 唯一 terminal；批次截止不依赖 `deadline_s`；三入口默认关闭且共享只读投影；profile 仅声明式且 `document_review` 为配置样例。
-- Remaining risks: 实现面大、真实模型调用仅以 fake LLM 验证路由/隔离，真实 provider 差异需后续限额实验校准；grill 独立证据未在本次 worker 任务内生成，PR 归档前需按仓库流程补齐。
+- Remaining risks: 实现面大、真实模型调用仅以 fake LLM 验证路由/隔离，真实 provider 差异需后续限额实验校准；本 change 的 grill/对抗审阅证据在实现收尾阶段依据 v8 设计基线与独立零记忆审阅报告补齐（见 `reviews/grill-design.md`、`reviews/grill-adversarial.md` 与 `reviews/building-review.md`），其记录时点晚于实现开始，来源均可回溯到 v8 设计及独立审阅轮次。
 
 ## Risks / Trade-offs
 

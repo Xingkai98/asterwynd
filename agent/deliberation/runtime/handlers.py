@@ -682,7 +682,11 @@ def _host_sign_observation(raw: Any, spec, snapshot, policy) -> Observation:
         status, relation, strength = "denied", "context", "none"
         reason = "checker_not_registered"
     elif source_tier == "verified_material":
-        if not issuer or issuer not in policy.verified_material_sources:
+        if (
+            not issuer
+            or issuer != spec.check_id
+            or issuer not in policy.verified_material_sources
+        ):
             status, relation, strength = "denied", "context", "none"
             reason = "untrusted_material_source"
     elif source_tier not in ("trusted_checker", "user_supplied", "model_claim"):

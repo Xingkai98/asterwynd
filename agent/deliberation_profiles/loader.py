@@ -169,6 +169,8 @@ def build_trusted_components() -> TrustedComponents:
         grants=(),
         fallback="pending_verification",
         human_disposition="human_decision",
+        likely_false_dispositions=("pending_verification", "human_decision"),
+        ignorable_dispositions=("verified_ignorable",),
         actions={
             "must_fix": "列出证据与未决项，由人决定",
             "suggest_fix": "列出补证动作与影响",

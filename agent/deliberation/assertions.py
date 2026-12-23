@@ -770,7 +770,11 @@ def _observation_trusted(
             return False, "untrusted_checker_issuer", checker
         return True, None, checker
     if observation.source_tier == "verified_material":
-        if not observation.issuer or observation.issuer not in policy.verified_material_sources:
+        if (
+            not observation.issuer
+            or observation.issuer != observation.check_id
+            or observation.issuer not in policy.verified_material_sources
+        ):
             return False, "untrusted_material_source", checker
         return True, None, checker
     return False, "untrusted_tier", checker

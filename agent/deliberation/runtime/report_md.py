@@ -9,7 +9,7 @@ from agent.deliberation.canonical import canonical_json
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_MD_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#<>|])")
+_MD_ESCAPE_RE = re.compile(r"([\\*_{}\[\]()#<>|])")
 
 
 def _safe_text(value: Any) -> str:
@@ -20,7 +20,10 @@ def _safe_text(value: Any) -> str:
         for ch in text
     )
     text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+    # Escape markdown metacharacters, then neutralize backticks as an HTML
+    # entity so they cannot close inline code spans or inject fenced blocks.
+    text = _MD_ESCAPE_RE.sub(r"\\\1", text)
+    return text.replace("`", "&#96;")
 
 
 def _bounded(value: Any, limit: int = 1200) -> str:
@@ -30,8 +33,10 @@ def _bounded(value: Any, limit: int = 1200) -> str:
         try:
             text = json.dumps(value, ensure_ascii=False, sort_keys=True)
         except Exception:
-            text = _safe_text(value)
+            text = str(value)
         text = _ANSI_RE.sub("", text).replace("\r", " ").replace("\n", " ")
+        text = _MD_ESCAPE_RE.sub(r"\\\1", text)
+        text = text.replace("`", "&#96;")
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"

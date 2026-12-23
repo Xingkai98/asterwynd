@@ -162,8 +162,8 @@ def test_code_review_checkers_snapshot_quote_ast_and_imports(tmp_path, builders)
                 "id": "tr-1",
                 "head_sha": "head222",
                 "cases": [
-                    {"id": "case-1", "name": "test_contract", "status": "failed"},
-                    {"id": "case-2", "name": "test_other", "status": "passed"},
+                    {"id": "case-1", "name": "test_contract", "status": "failed", "file": "app.py", "line": 2},
+                    {"id": "case-2", "name": "test_other", "status": "passed", "file": "app.py", "line": 2},
                 ],
             }
         ],
@@ -178,7 +178,11 @@ def test_code_review_checkers_snapshot_quote_ast_and_imports(tmp_path, builders)
             }
         ],
     )
+    initial_snapshot = builders.snapshot_for("code_review", bundle, workspace=tmp_path)
+    bundle["test_reports"][0]["input_hash"] = initial_snapshot.input_hash
+    bundle["ci_records"][0]["input_hash"] = initial_snapshot.input_hash
     snapshot = builders.snapshot_for("code_review", bundle, workspace=tmp_path)
+    assert snapshot.input_hash == initial_snapshot.input_hash
     ad = make_code_review_adapter
 
     # symbol_definition: missing symbol refuted; existing symbol supported.

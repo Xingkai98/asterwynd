@@ -195,6 +195,36 @@ class DeliberationService:
     def store(self) -> StateStoreFactory:
         return self._ensure_store()
 
+    def _assert_workspace_owner(self, workflow_id: str) -> None:
+        """Central workspace ownership check for all by-id service methods."""
+        if self.scope is None:
+            return
+        plan = self.store.read_artifact_json(workflow_id, "delib.plan") or {}
+        input_doc = self.store.read_artifact_json(workflow_id, "delib.input") or {}
+        owner = None
+        if isinstance(plan, Mapping):
+            owner = plan.get("workspace_root")
+        if not owner and isinstance(input_doc, Mapping):
+            owner = input_doc.get("workspace_root")
+        if not owner:
+            raise DeliberationError(
+                "not_found",
+                f"deliberation {workflow_id!r} was not found in this workspace",
+                detail={"workflow_id": workflow_id},
+                exit_code=4,
+            )
+        try:
+            mismatch = Path(owner).resolve() != Path(self.scope.workspace).resolve()
+        except Exception:  # noqa: BLE001
+            mismatch = True
+        if mismatch:
+            raise DeliberationError(
+                "not_found",
+                f"deliberation {workflow_id!r} was not found in this workspace",
+                detail={"workflow_id": workflow_id},
+                exit_code=4,
+            )
+
     def list_profiles(
         self,
         *,
@@ -231,6 +261,7 @@ class DeliberationService:
         now: Any = None,
         process_alive: Any = None,
     ) -> dict[str, Any]:
+        self._assert_workspace_owner(deliberation_id)
         return get_deliberation_detail(
             self.store,
             deliberation_id,
@@ -251,6 +282,7 @@ class DeliberationService:
         now: Any = None,
         process_alive: Any = None,
     ) -> dict[str, Any]:
+        self._assert_workspace_owner(deliberation_id)
         return read_report_view(
             self.store,
             deliberation_id,
@@ -272,6 +304,7 @@ class DeliberationService:
         now: Any = None,
         process_alive: Any = None,
     ) -> dict[str, Any]:
+        self._assert_workspace_owner(deliberation_id)
         return get_evidence(
             self.store,
             deliberation_id,
@@ -289,6 +322,7 @@ class DeliberationService:
     ) -> dict[str, Any]:
         """Revoke a revocable DisplayGroup at the read/display layer only."""
         wf = self._validate_workflow_id(deliberation_id)
+        self._assert_workspace_owner(wf)
         state = read_deliberation_state(self.store, wf)
         if state.get("status") == "running":
             raise DeliberationError(
@@ -787,6 +821,15 @@ class DeliberationService:
                     node_id: getattr(handler, "handler_id", None)
                     for node_id, handler in plan.handlers.items()
                 },
+                "graph_edges": [edge.to_dict() for edge in plan.spec.edges],
+                "graph_nodes": [
+                    {
+                        "id": node.id,
+                        "kind": node.kind,
+                        "mode": getattr(node, "mode", None),
+                    }
+                    for node in plan.spec.nodes
+                ],
                 "workspace_root": str(active_scope.workspace),
             }
         )
@@ -1235,6 +1278,7 @@ class DeliberationService:
                 return managed.result
             if local.status in ("starting", "running", "finalizing"):
                 return self._running_handle(local)
+        self._assert_workspace_owner(wf)
         state = read_deliberation_state(
             self.store, wf, now=now, process_alive=process_alive
         )
@@ -1297,6 +1341,7 @@ class DeliberationService:
                     except Exception:  # noqa: BLE001
                         pass
             return self._running_handle(local)
+        self._assert_workspace_owner(wf)
         state = read_deliberation_state(
             self.store, wf, now=now, process_alive=process_alive
         )
@@ -1404,6 +1449,7 @@ class DeliberationService:
     def safe_workflow_graph(self, deliberation_id: str) -> dict[str, Any]:
         """Safe workflow graph/node status projection for Web (no raw summary/refs)."""
         wf = deliberation_id
+        self._assert_workspace_owner(wf)
         local = self._runs.get(wf)
         scheduler = local.scheduler if local is not None else None
         participants_map: dict[str, str] = {}
@@ -1480,6 +1526,27 @@ class DeliberationService:
                         "reason": _safe_reason(event.get("reason")),
                     }
             runs = (detail.get("workflow") or {}).get("nodes") or {}
+            plan_doc = self.store.read_artifact_json(wf, "delib.plan") or {}
+            if isinstance(plan_doc, Mapping):
+                for gnode in plan_doc.get("graph_nodes") or []:
+                    if not isinstance(gnode, Mapping) or not gnode.get("id"):
+                        continue
+                    nid = str(gnode["id"])
+                    entry = node_map.setdefault(nid, {"id": nid, "kind": gnode.get("kind")})
+                    entry["kind"] = entry.get("kind") or gnode.get("kind")
+                for edge in plan_doc.get("graph_edges") or []:
+                    if not isinstance(edge, Mapping):
+                        continue
+                    edges.append(
+                        {
+                            "source": edge.get("source") or edge.get("from"),
+                            "target": edge.get("target") or edge.get("to"),
+                            "channel": edge.get("channel"),
+                            "required": bool(edge.get("required", True)),
+                            "kind": edge.get("kind"),
+                            "status": edge.get("status"),
+                        }
+                    )
             if isinstance(runs, Mapping):
                 for nid, info in runs.items():
                     if not isinstance(info, Mapping):

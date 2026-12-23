@@ -509,6 +509,7 @@ class SubAgentManager:
         self.state_store_factory = state_store_factory
         self._bound_loop_builder = bound_loop_builder
         self._bindings: dict[str, RunBinding] = {}
+        self._restricted_persistence_errors: dict[str, dict[str, Any]] = {}
         self._bound_workflows: set[str] = set()
         self._bound_contexts: dict[str, object] = {}
         self.config = config
@@ -2425,6 +2426,14 @@ class SubAgentManager:
                 run.status = "failed"
                 run.reason = f"persistence_error: {type(exc).__name__}: {exc}"
                 run.summary = self._safe_restricted_summary(run)
+                self._restricted_persistence_errors[run.run_id] = {
+                    "run_id": run.run_id,
+                    "workflow_id": run.workflow_id,
+                    "node_id": run.node_id,
+                    "message": str(exc),
+                    "key": getattr(exc, "key", None),
+                    "path": getattr(exc, "path", None),
+                }
                 session.messages = []
                 session.active_run_id = None
                 session.status = "idle"
@@ -2447,6 +2456,12 @@ class SubAgentManager:
             self._write_result_artifacts(session, run)
         self._notify_run_terminal(session, run)
         self._promote_inbox_after_run(session, run)
+
+    def consume_restricted_persistence_error(
+        self, run_id: str
+    ) -> dict[str, Any] | None:
+        """Pop a fatal protected-write failure recorded for a restricted run."""
+        return self._restricted_persistence_errors.pop(run_id, None)
 
     def _write_result_artifacts(
         self,

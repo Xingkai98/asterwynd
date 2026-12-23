@@ -586,8 +586,10 @@ def handle_from_state(state: Mapping[str, Any], *, now: datetime | None = None) 
         status = str(state.get("completeness") or "partial")
     elif state.get("status") == "running":
         status = "running"
-    else:
+    elif state.get("orphaned"):
         status = "orphaned"
+    else:
+        status = "incomplete"
     started_at = (
         lease.get("started_at")
         if isinstance(lease, Mapping) and lease.get("started_at")
@@ -1155,6 +1157,51 @@ def read_safe_events(
     return sanitized[-max(1, int(limit)):]
 
 
+def apply_report_revocations(
+    report: Mapping[str, Any],
+    decisions: Mapping[str, Any] | None,
+    revocation_record: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Filter revoked display groups from a report/decisions projection."""
+    report_copy = dict(report) if isinstance(report, Mapping) else {}
+    decisions_copy = dict(decisions) if isinstance(decisions, Mapping) else {}
+    revoked_groups: set[str] = set()
+    if isinstance(revocation_record, Mapping):
+        revoked_groups = {
+            str(item)
+            for item in (revocation_record.get("revoked_group_ids") or [])
+            if isinstance(item, str)
+        }
+    if not revoked_groups:
+        return report_copy, decisions_copy
+
+    def _strip(items: Any) -> list[Any]:
+        out: list[Any] = []
+        for item in items or []:
+            if not isinstance(item, Mapping):
+                continue
+            item_id = item.get("id")
+            if item.get("record_type") == "group" or (
+                item_id in revoked_groups and "members" in item
+            ):
+                continue
+            copied = dict(item)
+            if isinstance(copied.get("grouping_ids"), (list, tuple)):
+                copied["grouping_ids"] = [
+                    gid for gid in copied["grouping_ids"] if gid not in revoked_groups
+                ]
+            out.append(copied)
+        return out
+
+    report_copy["groups"] = _strip(report_copy.get("groups"))
+    report_copy["conclusions"] = _strip(report_copy.get("conclusions"))
+    report_copy["matters"] = _strip(report_copy.get("matters"))
+    for key in ("groups", "conclusions", "matters"):
+        if isinstance(decisions_copy.get(key), (list, tuple)):
+            decisions_copy[key] = _strip(decisions_copy.get(key))
+    return report_copy, decisions_copy
+
+
 def read_report_view(
     store: StateStoreFactory,
     workflow_id: str,
@@ -1190,44 +1237,10 @@ def read_report_view(
         )
     report = state.get("report") if isinstance(state.get("report"), Mapping) else {}
     decisions = state.get("decisions") if isinstance(state.get("decisions"), Mapping) else {}
-    revocation_record = state.get("group_revocations")
-    revoked_groups: set[str] = set()
-    if isinstance(revocation_record, Mapping):
-        revoked_groups = {
-            str(item)
-            for item in (revocation_record.get("revoked_group_ids") or [])
-            if isinstance(item, str)
-        }
-    if revoked_groups:
-        def _strip_groups(items: Any) -> list[Any]:
-            out: list[Any] = []
-            for item in items or []:
-                if not isinstance(item, Mapping):
-                    continue
-                item_id = item.get("id")
-                if item.get("record_type") == "group" or (
-                    item_id in revoked_groups and "members" in item
-                ):
-                    continue
-                copied = dict(item)
-                if isinstance(copied.get("grouping_ids"), (list, tuple)):
-                    copied["grouping_ids"] = [
-                        gid for gid in copied["grouping_ids"] if gid not in revoked_groups
-                    ]
-                out.append(copied)
-            return out
-        report = dict(report)
-        report["groups"] = _strip_groups(report.get("groups"))
-        report["conclusions"] = _strip_groups(report.get("conclusions"))
-        report["matters"] = _strip_groups(report.get("matters"))
-        decisions = dict(decisions)
-        if isinstance(decisions.get("groups"), (list, tuple)):
-            decisions["groups"] = _strip_groups(decisions.get("groups"))
-        if isinstance(decisions.get("conclusions"), (list, tuple)):
-            decisions["conclusions"] = _strip_groups(decisions.get("conclusions"))
-        if isinstance(decisions.get("matters"), (list, tuple)):
-            decisions["matters"] = _strip_groups(decisions.get("matters"))
-        state = {**state, "report": report, "decisions": decisions}
+    report, decisions = apply_report_revocations(
+        report, decisions, state.get("group_revocations")
+    )
+    state = {**state, "report": report, "decisions": decisions}
     header = {
         "workflow_id": workflow_id,
         "deliberation_id": workflow_id,

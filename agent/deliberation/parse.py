@@ -829,7 +829,7 @@ def parse_required_check(raw: Any, path: str = "required_check") -> RequiredChec
         allowed={
             "check_id", "required", "target_claim_id", "target_assertion_id",
             "claim_id", "assertion_id", "predicate", "checker_version",
-            "assertion_key", "reason", "condition",
+            "assertion_key", "criterion_id", "reason", "condition",
         },
         required={"check_id"},
     )
@@ -852,6 +852,9 @@ def parse_required_check(raw: Any, path: str = "required_check") -> RequiredChec
             data.get("checker_version"), f"{path}.checker_version"
         ),
         assertion_key=key,
+        criterion_id=expect_optional_str(
+            data.get("criterion_id"), f"{path}.criterion_id"
+        ),
         reason=expect_optional_str(reason, f"{path}.reason"),
         raw=expect_json(data, path),
     )

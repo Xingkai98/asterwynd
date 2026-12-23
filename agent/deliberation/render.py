@@ -377,13 +377,22 @@ def _project_conclusion_disposition(
             else:
                 rule_ids.append("no_permitted_disposition")
 
-        # Core safety invariant: likely_false stays in the pending bucket and is
-        # never projected as a refuted/ignorable fact.  A profile can only opt
-        # into fallback/human handling; verified_ignorable is always forbidden.
+        # Core safety invariants are declarative (profile policy supplies the
+        # disposition names; core carries no domain disposition literals).
+        declarative_likely = set(dp.likely_false_dispositions)
+        declarative_ignorable = set(dp.ignorable_dispositions)
         if conclusion.verification == "likely_false":
             allowed_likely = {
-                item for item in (fallback, human) if item not in (None, "verified_ignorable")
+                item
+                for item in (fallback, human)
+                if item is not None and item not in declarative_ignorable
             }
+            if declarative_likely:
+                allowed_likely &= declarative_likely
+                if not allowed_likely:
+                    allowed_likely = set(declarative_likely) & {
+                        item for item in (fallback, human) if item is not None
+                    }
             if chosen not in allowed_likely:
                 if chosen is not None:
                     rule_ids.append(f"rejected_disposition:{chosen}")
@@ -393,9 +402,30 @@ def _project_conclusion_disposition(
                 elif human in allowed_likely:
                     chosen = human
                     rule_ids.append(f"human:{chosen}")
+                elif allowed_likely:
+                    chosen = sorted(allowed_likely)[0]
+                    rule_ids.append(f"safety_disposition:{chosen}")
                 else:
                     chosen = None
                     rule_ids.append("no_permitted_disposition")
+        # Ignorable dispositions are only valid for an assertion directly
+        # verified false; unsubstantiated/likely/true marks or non-assertion
+        # conclusions must never be projected as ignorable.
+        ignorable_allowed = (
+            conclusion.kind == "assertion"
+            and conclusion.verification == "verified_false"
+        )
+        if chosen in declarative_ignorable and not ignorable_allowed:
+            rule_ids.append(f"rejected_disposition:{chosen}")
+            safe_fallbacks = [
+                item for item in (fallback, human)
+                if item is not None and item not in declarative_ignorable
+            ]
+            chosen = safe_fallbacks[0] if safe_fallbacks else None
+            if chosen is not None:
+                rule_ids.append(f"fallback:{chosen}")
+            else:
+                rule_ids.append("no_permitted_disposition")
 
     if chosen is not None and dispositions and chosen not in dispositions:
         rule_ids.append(f"rejected_disposition:{chosen}")

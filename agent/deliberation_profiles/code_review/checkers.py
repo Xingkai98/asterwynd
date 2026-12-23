@@ -710,20 +710,23 @@ class _CodeReviewCheckers:
                     continue
                 if test_name is not None and case.get("name") != test_name and case.get("test_name") != test_name:
                     continue
-                # If the report carries file/line location, it must match the
-                # assertion target object/span.
+                # A case must bind to the assertion target path/span when the
+                # target is a file/hunk; a case with no location cannot verify it.
                 case_file = case.get("file")
-                if target_path and isinstance(case_file, str) and case_file != target_path:
-                    continue
+                if target_path:
+                    if not isinstance(case_file, str) or case_file != target_path:
+                        continue
+                    case_line = case.get("line")
+                    if (
+                        target_span
+                        and isinstance(target_span.get("start"), int)
+                        and isinstance(target_span.get("end"), int)
+                    ):
+                        if not isinstance(case_line, int) or not (
+                            target_span["start"] <= case_line <= target_span["end"]
+                        ):
+                            continue
                 case_line = case.get("line")
-                if (
-                    target_span
-                    and isinstance(case_line, int)
-                    and isinstance(target_span.get("start"), int)
-                    and isinstance(target_span.get("end"), int)
-                    and not (target_span["start"] <= case_line <= target_span["end"])
-                ):
-                    continue
                 entry = {
                     "report_id": report.get("id"),
                     "case_id": case.get("id", case.get("case_id")),

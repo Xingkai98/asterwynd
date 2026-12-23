@@ -244,9 +244,9 @@ class StateStoreFactory:
 
     def workflow_store(self, workflow_id: str, *, create: bool = True) -> WorkflowStore:
         wid = validate_segment(workflow_id, "workflow_id")
+        root = self.state_root / "workflows" / wid
         store = self._workflow_stores.get(wid)
         if store is None:
-            root = self.state_root / "workflows" / wid
             if create:
                 self._ensure_dir(root)
             else:
@@ -254,6 +254,8 @@ class StateStoreFactory:
                 _check_no_symlink_components(root, stop=self.state_root)
             store = WorkflowStore(root)
             self._workflow_stores[wid] = store
+        elif create:
+            self._ensure_dir(root)
         return store
 
     def workflow_dir(self, workflow_id: str) -> Path:

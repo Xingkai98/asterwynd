@@ -137,8 +137,15 @@ def replay_to_report(
     bundle: Any, *, profile_spec: Any = None, profile_dir: str | Path | None = None
 ) -> dict[str, Any]:
     resolved = profile_spec or resolve_replay_profile(bundle, profile_dir=profile_dir)
-    decisions = replay(bundle, profile_spec=resolved)
-    report = render(decisions, bundle.policy)
+    try:
+        decisions = replay(bundle, profile_spec=resolved)
+        report = render(decisions, bundle.policy)
+    except DeliberationError:
+        raise
+    except ValueError as exc:
+        raise DeliberationError(
+            "invalid_bundle", f"replay validation failed: {exc}", exit_code=2
+        ) from exc
     data = report.to_dict()
     data["offline_replay"] = {
         "mode": "offline_replay",

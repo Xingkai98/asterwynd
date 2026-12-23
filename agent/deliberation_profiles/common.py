@@ -91,6 +91,29 @@ def compute_input_hash(
         (canonical_copy(item.to_dict()) for item in criteria),
         key=lambda item: item["id"],
     )
+    def _hashable_extension(value: Any) -> Any:
+        """Imported reports' binding hash is metadata, not snapshot identity.
+
+        Excluding it makes ``report.input_hash == snapshot.input_hash`` a
+        consistent fixed point without circular hashing.
+        """
+        if not isinstance(value, Mapping):
+            return canonical_copy(value)
+        copied = {key: canonical_copy(item) for key, item in value.items()}
+        for key in ("test_reports", "ci_records"):
+            records = copied.get(key)
+            if isinstance(records, list):
+                cleaned: list[Any] = []
+                for record in records:
+                    if isinstance(record, Mapping):
+                        item = dict(record)
+                        item.pop("input_hash", None)
+                        cleaned.append(item)
+                    else:
+                        cleaned.append(record)
+                copied[key] = cleaned
+        return copied
+
     payload = {
         "subject_id": subject_id,
         "revision": revision,
@@ -103,7 +126,7 @@ def compute_input_hash(
         "omitted": [canonical_copy(item) for item in omitted],
         "evidence_scope": evidence_scope,
         "questions": [canonical_copy(item) for item in questions],
-        "extension": canonical_copy(extension) if extension is not None else None,
+        "extension": _hashable_extension(extension) if extension is not None else None,
     }
     return digest_value(payload)
 

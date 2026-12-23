@@ -883,32 +883,51 @@
     content.appendChild(table);
   }
 
+  function mdSafe(value, maxLen) {
+    if (value == null) return '';
+    let text = String(value)
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/`/g, '&#96;')
+      .replace(/([\\*_{}\[\]()#<>|])/g, '\\$1');
+    const limit = maxLen || 600;
+    if (text.length > limit) text = text.slice(0, limit - 1) + '…';
+    return text;
+  }
+
   async function buildMarkdown() {
     if (!state.selectedId || !state.workspace) return '';
     const [reportResp, conclusionsResp] = await Promise.all([
       api(withWorkspace(`/api/deliberations/${encodeURIComponent(state.selectedId)}/report`, { view: 'report' })),
       api(withWorkspace(`/api/deliberations/${encodeURIComponent(state.selectedId)}/report`, { view: 'conclusions', limit: 20000 })),
     ]);
-    const lines = [`# Deliberation Report · ${state.selectedId}`];
+    const lines = [`# Deliberation Report · ${mdSafe(state.selectedId, 200)}`];
     if (reportResp.ok) {
       const r = reportResp.body;
-      lines.push(`- completeness: ${r.completeness}`);
-      lines.push(`- workflow_status: ${r.workflow_status}`);
-      lines.push(`- evidence_scope: ${r.evidence_scope}`);
+      lines.push(`- completeness: ${mdSafe(r.completeness, 80)}`);
+      lines.push(`- workflow_status: ${mdSafe(r.workflow_status, 80)}`);
+      lines.push(`- evidence_scope: ${mdSafe(r.evidence_scope, 120)}`);
       const den = r.denominators || {};
-      lines.push(`- denominators: expected=${den.expected_participants} valid_originals=${den.valid_originals} checks_covered=${den.checks_covered}`);
-      if (r.recommendation) lines.push(`- recommendation: ${r.recommendation.verdict || ''} ${r.recommendation.text || ''}`);
+      lines.push(`- denominators: expected=${mdSafe(den.expected_participants, 20)} valid_originals=${mdSafe(den.valid_originals, 20)} checks_covered=${mdSafe(den.checks_covered, 40)}`);
+      if (r.recommendation) lines.push(`- recommendation: ${mdSafe(r.recommendation.verdict, 80)} ${mdSafe(r.recommendation.text, 600)}`);
+      (r.matters || []).forEach(m => {
+        lines.push(`- matter ${mdSafe(m.id, 120)} kind=${mdSafe(m.kind, 80)} statement=${mdSafe(m.statement || '', 400)} ref=${mdSafe(m.ref || '', 200)}`);
+      });
+      (r.groups || []).forEach(g => {
+        lines.push(`- display_group ${mdSafe(g.id, 120)} origin=${mdSafe(g.origin, 60)} relation=${mdSafe(g.relation, 60)} members=${mdSafe((g.members || []).join(', '), 400)}`);
+      });
     }
     if (conclusionsResp.ok) {
       (conclusionsResp.body.items || []).forEach(c => {
         lines.push('');
-        lines.push(`## ${c.id} · ${c.kind} · ${c.disposition || ''}`);
-        lines.push(c.proposition || '');
-        if (c.verification) lines.push(`- verification: ${c.verification}`);
+        lines.push(`## ${mdSafe(c.id, 120)} · ${mdSafe(c.kind, 80)} · ${mdSafe(c.disposition || '', 80)}`);
+        lines.push(mdSafe(c.proposition || '', 1200));
+        if (c.verification) lines.push(`- verification: ${mdSafe(c.verification, 80)}`);
         if (c.assertion_view) {
           const v = c.assertion_view;
-          lines.push(`- assertion ${v.assertion_id}: ${v.predicate} expected=${v.expected} validation=${v.validation}`);
-          (v.evidence || []).forEach(e => lines.push(`  - ${e.evidence_id} tier=${e.source_tier} relation=${e.relation} effective=${e.effective_relation} mapping=${e.mapping_result}`));
+          lines.push(`- assertion ${mdSafe(v.assertion_id, 120)}: ${mdSafe(v.predicate, 80)} expected=${mdSafe(v.expected, 60)} validation=${mdSafe(v.validation, 60)}`);
+          (v.evidence || []).forEach(e => lines.push(`  - ${mdSafe(e.evidence_id, 120)} tier=${mdSafe(e.source_tier, 60)} relation=${mdSafe(e.relation, 60)} effective=${mdSafe(e.effective_relation, 60)} mapping=${mdSafe(e.mapping_result, 60)}`));
         }
       });
     }

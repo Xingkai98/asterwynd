@@ -324,6 +324,51 @@ def run_generic_check(
         )
 
 
+def _bound_criterion_id(
+    query: CheckSpec, snapshot: Snapshot
+) -> tuple[str | None, str | None]:
+    """Resolve the target criterion solely from assertion-key binding.
+
+    Params may echo the key criterion id but can never contradict the key's
+    criterion_id field or criterion object refs.  Returns (criterion_id, error).
+    """
+    key = query.assertion_key
+    params = query.params if isinstance(query.params, Mapping) else {}
+    key_params = key.params if isinstance(key.params, Mapping) else {}
+    key_param_cid = key_params.get("criterion_id")
+    query_param_cid = params.get("criterion_id")
+    if (
+        isinstance(key_param_cid, str)
+        and isinstance(query_param_cid, str)
+        and key_param_cid != query_param_cid
+    ):
+        return None, "assertion_binding_mismatch"
+    ref_criteria = [
+        ref.object_id.split(":", 1)[1]
+        for ref in key.object_refs
+        if isinstance(ref.object_id, str) and ref.object_id.startswith("criterion:")
+    ]
+    if len(set(ref_criteria)) > 1:
+        return None, "assertion_binding_mismatch"
+    ref_cid = ref_criteria[0] if ref_criteria else None
+    if key.criterion_id is not None and ref_cid is not None and key.criterion_id != ref_cid:
+        return None, "assertion_binding_mismatch"
+    bound = key.criterion_id or ref_cid or (
+        key_param_cid if isinstance(key_param_cid, str) and key_param_cid else None
+    )
+    for candidate in (query_param_cid,):
+        if (
+            isinstance(candidate, str)
+            and candidate
+            and bound is not None
+            and candidate != bound
+        ):
+            return None, "assertion_binding_mismatch"
+    if bound is None and isinstance(query_param_cid, str) and query_param_cid:
+        bound = query_param_cid
+    return bound, None
+
+
 def _run_generic_check(
     capability_id: str,
     query: CheckSpec,
@@ -426,60 +471,43 @@ def _run_generic_check(
         literal = params.get("literal")
         if not isinstance(literal, str) or not literal:
             return _denied(query, snapshot, "missing_literal_param")
-        param_criterion_id = params.get("criterion_id")
-        key_criterion_id = key.criterion_id
-        if param_criterion_id is not None and key_criterion_id is not None and param_criterion_id != key_criterion_id:
-            return _denied(query, snapshot, "assertion_binding_mismatch")
-        criterion_id = key_criterion_id or param_criterion_id
-        if not isinstance(criterion_id, str) or not criterion_id:
+        criterion_id, bind_err = _bound_criterion_id(query, snapshot)
+        if bind_err is not None:
+            return _denied(query, snapshot, bind_err)
+        if not criterion_id:
             return _denied(query, snapshot, "missing_criterion_id")
-        texts: list[str] = []
-        for criterion in snapshot.criteria:
-            if criterion.id == criterion_id:
-                texts.append(criterion.text)
-        for constraint in snapshot.constraints:
-            if isinstance(constraint, str):
-                texts.append(constraint)
-            elif isinstance(constraint, Mapping):
-                for key_name in ("text", "statement", "description"):
-                    value = constraint.get(key_name)
-                    if isinstance(value, str):
-                        texts.append(value)
-        present = any(literal in text for text in texts)
+        criterion = snapshot.criterion_by_id(criterion_id)
+        if criterion is None:
+            return _observation(
+                query, snapshot, status="missing", relation="context",
+                strength="none",
+                result={"literal_requirement_present": None, "reason": "criterion_missing"},
+                reason="criterion_missing",
+            )
+        present = literal in criterion.text
         return _observation(
-            query,
-            snapshot,
-            status="ok",
-            relation="supports" if present else "refutes",
+            query, snapshot,
+            status="ok", relation="supports" if present else "refutes",
             strength="direct",
-            result={"literal_requirement_present": present, "searched_texts": len(texts)},
-            reason="declared criteria/constraint literal comparison",
+            result={
+                "literal_requirement_present": present,
+                "criterion_id": criterion_id,
+                "searched_texts": 1,
+            },
+            reason="selected criterion literal comparison",
         )
 
     if capability_id == "criteria_read":
-        key_criterion_id = key.criterion_id
-        param_criterion_id = params.get("criterion_id")
-        if (
-            param_criterion_id is not None
-            and key_criterion_id is not None
-            and param_criterion_id != key_criterion_id
-        ):
-            return _denied(query, snapshot, "assertion_binding_mismatch")
-        criterion_id = key_criterion_id or param_criterion_id
-        if criterion_id is None:
-            for ref in key.object_refs:
-                if ref.object_id.startswith("criterion:"):
-                    criterion_id = ref.object_id.split(":", 1)[1]
-                    break
+        criterion_id, bind_err = _bound_criterion_id(query, snapshot)
+        if bind_err is not None:
+            return _denied(query, snapshot, bind_err)
         if predicate == "criterion_declared":
             if not isinstance(criterion_id, str) or not criterion_id:
                 return _denied(query, snapshot, "missing_criterion_id")
             exists = snapshot.criterion_by_id(criterion_id) is not None
             return _observation(
-                query,
-                snapshot,
-                status="ok",
-                relation="supports" if exists else "refutes",
+                query, snapshot,
+                status="ok", relation="supports" if exists else "refutes",
                 strength="direct",
                 result={"criterion_declared": exists, "criterion_id": criterion_id},
                 reason="criterion declaration lookup",
@@ -490,10 +518,7 @@ def _run_generic_check(
             criterion = snapshot.criterion_by_id(criterion_id)
             if criterion is None:
                 return _observation(
-                    query,
-                    snapshot,
-                    status="missing",
-                    relation="context",
+                    query, snapshot, status="missing", relation="context",
                     strength="none",
                     result={"criterion_text_matches": False, "reason": "criterion_missing"},
                     reason="criterion_missing",
@@ -507,10 +532,8 @@ def _run_generic_check(
             else:
                 return _denied(query, snapshot, "missing_comparison_text")
             return _observation(
-                query,
-                snapshot,
-                status="ok",
-                relation="supports" if matched else "refutes",
+                query, snapshot,
+                status="ok", relation="supports" if matched else "refutes",
                 strength="direct",
                 result={
                     "criterion_text_matches": matched,

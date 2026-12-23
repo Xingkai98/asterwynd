@@ -34,8 +34,9 @@
 
 - [x] 5.1 运行新增测试套件与修改区域回归测试。
 - [x] 5.2 运行全量 `uv run pytest -q`（在本环境使用可用 Python 解释器）。
-- [x] 5.3 运行至少一个 benchmark smoke 验证普通任务单 Agent 路径。
+- [x] 5.3 运行至少一个 benchmark smoke 验证普通任务单 Agent 路径（`asterwynd-readme-title` 单任务临时副本 + fake runner：1 passed；仓库自带完整任务集基线提交较旧，本环境未跑全量）。
 - [x] 5.4 运行 OpenSpec strict validate。
-- [x] 5.5 运行瘦项目规则 checker（`scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`）。
-- [x] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`。
-- [ ] (post-merge) 1. 合入实现 PR 后归档 change 到 `openspec/changes/archive/YYYY-MM-DD-add-multi-agent-deliberation/`，从 backlog 移除并关闭关联 issue #357。
+- [x] 5.5 运行瘦项目规则 checker（`scripts/check_openspec_artifacts.py --base-ref origin/master --require-base`；本环境离线以可用基线 `81658a5b` 运行）。
+- [ ] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`。
+- [ ] 5.7 归档 change 到 `openspec/changes/archive/2026-12-24-add-multi-agent-deliberation/`、从 backlog 移除、同步主 spec 并重建 witnessloop 形态三阶段 manifest。
+- [ ] 5.8 (post-merge) 合入实现 PR 后关闭关联 issue #357。

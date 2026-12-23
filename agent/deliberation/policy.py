@@ -207,6 +207,8 @@ class DecisionPolicy:
     actions: Mapping[str, str] = field(default_factory=dict)
     recommendation_rules: tuple[RecommendationRule, ...] = ()
     evidence_rules: tuple[EvidenceRule, ...] = ()
+    likely_false_dispositions: tuple[str, ...] = ()
+    ignorable_dispositions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -218,6 +220,8 @@ class DecisionPolicy:
             "actions": dict(self.actions),
             "recommendation_rules": [item.to_dict() for item in self.recommendation_rules],
             "evidence_rules": [item.to_dict() for item in self.evidence_rules],
+            "likely_false_dispositions": list(self.likely_false_dispositions),
+            "ignorable_dispositions": list(self.ignorable_dispositions),
         }
 
 
@@ -754,6 +758,7 @@ def parse_decision_policy(raw: Any, *, path: str = "decision_policy") -> Decisio
         allowed={
             "id", "version", "grants", "fallback", "human_disposition", "actions",
             "recommendation_rules", "evidence_rules",
+            "likely_false_dispositions", "ignorable_dispositions",
         },
         required={"id", "version"},
     )
@@ -794,6 +799,18 @@ def parse_decision_policy(raw: Any, *, path: str = "decision_policy") -> Decisio
         actions=actions,
         recommendation_rules=rules,
         evidence_rules=evidence_rules,
+        likely_false_dispositions=tuple(
+            expect_str_list(
+                data.get("likely_false_dispositions"),
+                f"{path}.likely_false_dispositions",
+            )
+        ),
+        ignorable_dispositions=tuple(
+            expect_str_list(
+                data.get("ignorable_dispositions"),
+                f"{path}.ignorable_dispositions",
+            )
+        ),
     )
 
 
@@ -1091,6 +1108,21 @@ def _resolve_profile(spec: ProfileSpec, components: TrustedComponents) -> Resolv
         grouping_policy=spec.grouping_policy,
         profile_limits=dict(spec.limits),
     )
+    ignorable_set = set(policy.decision_policy.ignorable_dispositions)
+    if ignorable_set:
+        if (
+            policy.decision_policy.fallback in ignorable_set
+            or policy.decision_policy.human_disposition in ignorable_set
+        ):
+            raise SchemaError(
+                "profile.decision_policy",
+                "fallback/human_disposition cannot be an ignorable disposition",
+            )
+        if ignorable_set & set(policy.decision_policy.likely_false_dispositions):
+            raise SchemaError(
+                "profile.decision_policy.likely_false_dispositions",
+                "likely_false dispositions cannot be ignorable",
+            )
     return ResolvedProfile(spec=spec, policy=policy)
 
 
@@ -1169,6 +1201,25 @@ def parse_resolved_policy(raw: Any, *, path: str = "policy") -> ResolvedPolicy:
                     f"{path}.decision_policy",
                     f"disposition {name!r} is not in policy dispositions",
                 )
+        for field_name in ("likely_false_dispositions", "ignorable_dispositions"):
+            for item in getattr(decision_policy, field_name):
+                if item not in dispositions:
+                    raise SchemaError(
+                        f"{path}.decision_policy.{field_name}",
+                        f"disposition {item!r} is not in policy dispositions",
+                    )
+    ignorable_set = set(decision_policy.ignorable_dispositions)
+    if ignorable_set:
+        if fallback in ignorable_set or human_disp in ignorable_set:
+            raise SchemaError(
+                f"{path}.decision_policy",
+                "fallback/human_disposition cannot be an ignorable disposition",
+            )
+        if ignorable_set & set(decision_policy.likely_false_dispositions):
+            raise SchemaError(
+                f"{path}.decision_policy.likely_false_dispositions",
+                "likely_false dispositions cannot be ignorable",
+            )
     for grant in decision_policy.grants:
         if dispositions and grant.disposition not in dispositions:
             raise SchemaError(

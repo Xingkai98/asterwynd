@@ -182,7 +182,7 @@ async def test_start_success_manifest_costs_and_three_denominators(tmp_path, bui
     assert runs["p2"]["resolved_model"] == "claude-haiku-test"
     assert runs["analyst"]["model_key"] == "M_C"
     entries = service.report_view("wf_ok", view="cost")["items"]
-    assert len(entries) == 3
+    assert len(entries) == 4
     assert {e["participant_id"] for e in entries} == {"p1", "p2", "a1"}
     assert {e["node_id"] for e in entries} == {"p1", "p2", "analyst"}
     assert all(e["run_id"] for e in entries)
@@ -389,7 +389,8 @@ async def test_tools_receive_restricted_whitelist_and_no_cross_participant_marke
     handle = service.start(_code_request(bundle_name), resolve_model=resolver, workflow_id="wf_iso")
     rh = await service.wait("wf_iso")
     assert rh.completeness == "complete"
-    assert len(seen_tools) == 3
+    assert len(seen_tools) == 4
+    assert {entry[0] for entry in seen_tools} == {"M_A", "M_B", "M_C"}
     for model_key, tool_names, prompt_text in seen_tools:
         if model_key == "M_C":
             assert tool_names == ["ReadPacket"]
@@ -575,7 +576,9 @@ async def test_usage_missing_is_explicit_and_not_estimated_as_zero(tmp_path, bui
     service = DeliberationService.from_config(builders.config(tmp_path), workspace=tmp_path)
     resolver, llms = _resolver(usage=False)
     service.start(
-        _code_request(bundle_name), resolve_model=resolver, workflow_id="wf_nousage"
+        _code_request(bundle_name, analyst={"enabled": False}),
+        resolve_model=resolver,
+        workflow_id="wf_nousage",
     )
     rh = await service.wait("wf_nousage")
     assert rh.completeness == "complete"
@@ -821,7 +824,9 @@ async def test_cancel_lifecycle_owner_and_already_terminal_and_orphan(tmp_path, 
     store = service.store
     wf = "wf_orphan"
     store.ensure_writable()
-    store.write_required_json(wf, "delib.plan", {"workflow_id": wf})
+    store.write_required_json(
+        wf, "delib.plan", {"workflow_id": wf, "workspace_root": str(tmp_path)}
+    )
     store.write_required_json(
         wf,
         "delib.lease",
