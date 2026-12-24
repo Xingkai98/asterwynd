@@ -101,6 +101,21 @@ def render_report_markdown(
     lines.append(f"- {_accounting_line(accounting or report.get('accounting_status'))}")
     lines.append(f"- report_ref: `artifact://workflow/{report.get('workflow_id', '?')}/delib.report`")
     lines.append(f"- manifest_ref: `{_bounded(report.get('manifest_ref'), 300)}`")
+    offline = report.get("offline_replay")
+    if isinstance(offline, Mapping):
+        downgraded = offline.get("trusted_observations_downgraded", 0)
+        lines.append(
+            "- offline_replay: `"
+            + _bounded(offline.get("mode", "offline_replay"), 80)
+            + "` · observation_provenance: `"
+            + _bounded(offline.get("observation_provenance", "unverified"), 80)
+            + f"` · trusted_observations_downgraded={_bounded(str(downgraded), 20)}"
+        )
+        lines.append(
+            "- provenance notice: 外部 bundle 来源未核验；自报 trusted_checker/"
+            "verified_material 观察已降级为仅线索层级（user_supplied），"
+            "不能产生 confirmed 核验或 must_fix/suggest_fix 处置。"
+        )
     missing = report.get("missing") or []
     if missing:
         lines.append("")

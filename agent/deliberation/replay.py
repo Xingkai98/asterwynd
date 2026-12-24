@@ -75,6 +75,22 @@ _ALLOWED_CORE_VERSION_KEYS = {
 
 _VERIFICATION_OK = {"verified_true", "verified_false"}
 
+#: Observation provenance modes accepted by :func:`replay`.
+#: ``unverified`` is the safe default for offline/external bundles: without a
+#: verifiable signature/manifest chain, self-reported ``trusted_checker`` /
+#: ``verified_material`` observations are downgraded to the clue tier
+#: (``user_supplied``) so they cannot produce ``confirmed`` verification,
+#: satisfy required checks, or trigger positive dispositions.
+#: ``host_internal`` is reserved for the runtime finalize path, which builds
+#: its bundle from host-controlled workflow state and host-signed observations.
+OBSERVATION_PROVENANCE_UNVERIFIED = "unverified"
+OBSERVATION_PROVENANCE_HOST_INTERNAL = "host_internal"
+_OBSERVATION_PROVENANCE_MODES = frozenset(
+    {OBSERVATION_PROVENANCE_UNVERIFIED, OBSERVATION_PROVENANCE_HOST_INTERNAL}
+)
+_TRUSTED_OBSERVATION_TIERS = ("trusted_checker", "verified_material")
+_DOWNGRADED_OBSERVATION_TIER = "user_supplied"
+
 
 # ---------------------------------------------------------------------------
 # Small structural helpers
@@ -213,6 +229,69 @@ def _dedupe_observations(
             }
         )
     return tuple(sorted(usable, key=lambda item: item.id)), ambiguous
+
+
+# ---------------------------------------------------------------------------
+# Observation provenance
+# ---------------------------------------------------------------------------
+
+
+def _apply_observation_provenance(
+    observations: tuple[Observation, ...],
+    observation_provenance: str,
+    diagnostics: dict[str, Any],
+) -> tuple[tuple[Observation, ...], int]:
+    """Apply the bundle provenance policy to observations.
+
+    Offline/external bundles cannot prove who issued self-reported trusted
+    observations, so under the safe default they are downgraded to the clue
+    tier (``user_supplied``) with issuer cleared.  Host-internal runtime
+    bundles may opt in explicitly.
+    """
+    if observation_provenance == OBSERVATION_PROVENANCE_HOST_INTERNAL:
+        diagnostics["observation_provenance"] = {
+            "mode": observation_provenance,
+            "trusted_observations": sum(
+                1
+                for obs in observations
+                if obs.source_tier in _TRUSTED_OBSERVATION_TIERS
+            ),
+            "downgraded_count": 0,
+            "downgrades": [],
+        }
+        return observations, 0
+
+    downgraded: list[dict[str, Any]] = []
+    effective: list[Observation] = []
+    for obs in observations:
+        if obs.source_tier in _TRUSTED_OBSERVATION_TIERS:
+            downgraded.append(
+                {
+                    "observation_id": obs.id,
+                    "claimed_source_tier": obs.source_tier,
+                    "claimed_issuer": obs.issuer,
+                    "effective_source_tier": _DOWNGRADED_OBSERVATION_TIER,
+                    "reason": "offline_bundle_missing_verifiable_provenance",
+                }
+            )
+            effective.append(
+                replace(
+                    obs,
+                    source_tier=_DOWNGRADED_OBSERVATION_TIER,
+                    issuer=None,
+                )
+            )
+        else:
+            effective.append(obs)
+    effective.sort(key=lambda item: item.id)
+    downgraded.sort(key=lambda item: item["observation_id"])
+    diagnostics["observation_provenance"] = {
+        "mode": observation_provenance,
+        "trusted_observations": len(downgraded),
+        "downgraded_count": len(downgraded),
+        "downgrades": downgraded,
+    }
+    return tuple(effective), len(downgraded)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,9 +1242,15 @@ def replay(
     *,
     revoked_group_ids: tuple[str, ...] | set[str] = (),
     profile_spec: Any = None,
+    observation_provenance: str = OBSERVATION_PROVENANCE_UNVERIFIED,
 ) -> DecisionSet:
     from agent.deliberation.parse import parse_replay_bundle
 
+    if observation_provenance not in _OBSERVATION_PROVENANCE_MODES:
+        raise ValueError(
+            f"unsupported observation_provenance {observation_provenance!r}; "
+            f"expected one of {sorted(_OBSERVATION_PROVENANCE_MODES)}"
+        )
     if not isinstance(bundle, ReplayBundle):
         bundle = parse_replay_bundle(bundle)
     _validate_versions(bundle)
@@ -1237,10 +1322,15 @@ def replay(
     diagnostics.update(corpus.diagnostics)
     diagnostics["omitted"] = list(corpus.omitted)
 
-    # 2. Dedupe observations by identity.
+    # 2. Dedupe observations by identity, then enforce provenance policy:
+    # offline/external bundles cannot prove self-reported trusted tiers.
     observations, ambiguous_obs = _dedupe_observations(
         bundle.observations, snapshot, policy, diagnostics
     )
+    observations, provenance_downgraded = _apply_observation_provenance(
+        observations, observation_provenance, diagnostics
+    )
+    diagnostics["provenance_downgraded_observations"] = provenance_downgraded
 
     # 3. Build active options list and matters.
     options_active = [
@@ -2917,4 +3007,9 @@ def apply_group_revocations(
     return replace(decisions, groups=groups, conclusions=conclusions, matters=matters)
 
 
-__all__ = ["replay", "apply_group_revocations"]
+__all__ = [
+    "OBSERVATION_PROVENANCE_HOST_INTERNAL",
+    "OBSERVATION_PROVENANCE_UNVERIFIED",
+    "apply_group_revocations",
+    "replay",
+]

@@ -37,7 +37,7 @@ from agent.subagent.workflow_store import WorkflowStore
 from agent.subagent.workflow_budget import WorkflowBudgetExceeded
 from agent.subagent.binding import RunBinding, parse_run_binding
 from agent.cost_tracker import DailyBudgetExceeded, estimate_call_reserve_usd
-from agent.redaction import redact_text, redact_value
+from agent.redaction import redact_text, redact_text_or_json, redact_value
 
 if TYPE_CHECKING:
     from agent.config import AsterwyndConfig
@@ -2265,7 +2265,9 @@ class SubAgentManager:
     ) -> None:
         workflow_id = run.workflow_id
         binding = self._bindings.get(run.binding_id) if run.binding_id else None
-        redacted_output, redactions = redact_text(result.content or "")
+        redacted_output, redaction_mode, redactions = redact_text_or_json(
+            result.content or ""
+        )
         record = {
             "schema_version": "deliberation.pass.record.v1",
             "workflow_id": workflow_id,
@@ -2279,6 +2281,7 @@ class SubAgentManager:
             "output_hash": "sha256:" + __import__("hashlib").sha256(
                 redacted_output.encode("utf-8")
             ).hexdigest(),
+            "redaction_mode": redaction_mode,
             "redactions": redactions,
             "provider": binding.llm.provider if binding and binding.llm else None,
             "model": run.resolved_model or (binding.llm.model if binding and binding.llm else None),
@@ -2297,10 +2300,15 @@ class SubAgentManager:
         if workflow_id:
             store = self._protected_store(workflow_id)
             transcript = [message.to_dict() for message in session.messages]
-            redacted_transcript, _ = redact_value(transcript)
+            redacted_transcript, transcript_redactions = redact_value(transcript)
             transcript_ref = store.write_json(
                 f"runs/{run.run_id}.transcript.json",
-                {"schema_version": "deliberation.transcript.v1", "restricted": True, "messages": redacted_transcript},
+                {
+                    "schema_version": "deliberation.transcript.v1",
+                    "restricted": True,
+                    "messages": redacted_transcript,
+                    "redactions": transcript_redactions,
+                },
             )
             safe_trace = self._sanitize_trace_db(run.trace or {})
             trace_ref = store.write_json(f"runs/{run.run_id}.trace.json", safe_trace)
@@ -2729,6 +2737,7 @@ class SubAgentManager:
                 "status": run.status,
                 "reason": redact_text(str(reason))[0],
                 "messages": redacted_transcript,
+                "redactions": redactions,
             },
         )
         safe_trace = self._sanitize_trace_db(run.trace or {})

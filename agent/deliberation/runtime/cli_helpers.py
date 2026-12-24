@@ -9,7 +9,10 @@ from typing import Any, Mapping
 from agent.deliberation.canonical import canonical_json, strict_json_loads
 from agent.deliberation.parse import parse_replay_bundle
 from agent.deliberation.render import render
-from agent.deliberation.replay import replay
+from agent.deliberation.replay import (
+    OBSERVATION_PROVENANCE_UNVERIFIED,
+    replay,
+)
 from agent.deliberation.runtime.errors import DeliberationError, error_exit_code
 from agent.deliberation.runtime.report_md import render_report_markdown
 from agent.deliberation.runtime.service import DeliberationService
@@ -138,7 +141,14 @@ def replay_to_report(
 ) -> dict[str, Any]:
     resolved = profile_spec or resolve_replay_profile(bundle, profile_dir=profile_dir)
     try:
-        decisions = replay(bundle, profile_spec=resolved)
+        decisions = replay(
+            bundle,
+            profile_spec=resolved,
+            # Offline bundles are external input: never trust self-reported
+            # trusted_checker/verified_material tiers without verifiable
+            # provenance (none is currently verifiable, so fail closed).
+            observation_provenance=OBSERVATION_PROVENANCE_UNVERIFIED,
+        )
         report = render(decisions, bundle.policy)
     except DeliberationError:
         raise
@@ -146,12 +156,34 @@ def replay_to_report(
         raise DeliberationError(
             "invalid_bundle", f"replay validation failed: {exc}", exit_code=2
         ) from exc
+    provenance = decisions.diagnostics.get("observation_provenance") or {}
+    downgrades = provenance.get("downgrades") or []
     data = report.to_dict()
     data["offline_replay"] = {
         "mode": "offline_replay",
         "bundle_schema_version": bundle.schema_version,
         "published_as_workflow": False,
         "model_calls_made": 0,
+        "observation_provenance": OBSERVATION_PROVENANCE_UNVERIFIED,
+        "trusted_observations_downgraded": int(
+            provenance.get("downgraded_count", 0) or 0
+        ),
+        "downgraded_observations": [
+            {
+                "observation_id": item.get("observation_id"),
+                "claimed_source_tier": item.get("claimed_source_tier"),
+                "effective_source_tier": item.get("effective_source_tier"),
+                "reason": item.get("reason"),
+            }
+            for item in downgrades
+        ],
+        "limitations": [
+            "offline bundle provenance is not verifiable; self-reported "
+            "trusted_checker/verified_material observations are downgraded to "
+            "user_supplied clue tier",
+            "unverified offline observations cannot satisfy required checks or "
+            "produce confirmed verification or must_fix/suggest_fix dispositions",
+        ],
     }
     return data
 

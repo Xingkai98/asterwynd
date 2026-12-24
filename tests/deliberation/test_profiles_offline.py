@@ -35,6 +35,15 @@ from agent.deliberation.runtime.scope import DeliberationScope
 from agent.config import DeliberationLimitsConfig
 
 
+def _host_replay(bundle, *, profile_spec=None):
+    """Replay fixtures whose observations model host-signed runtime results."""
+    return replay(
+        bundle,
+        profile_spec=profile_spec,
+        observation_provenance="host_internal",
+    )
+
+
 def _query(
     snapshot,
     *,
@@ -523,7 +532,7 @@ def _run_design_bundle(builders, tmp_path, pass_outputs):
         analyst={"planned": False, "status": "not_run", "skip_allowed": True},
     )
     parsed = parse_replay_bundle(bundle)
-    dec = replay(parsed, profile_spec=builders.profile("solution_design").spec)
+    dec = _host_replay(parsed, profile_spec=builders.profile("solution_design").spec)
     rep = render(dec, parsed.policy)
     return dec, rep
 
@@ -597,7 +606,7 @@ def test_unknown_hard_constraint_is_conditionally_recommended(tmp_path, builders
     )
     parsed = parse_replay_bundle(bundle)
     rep = render(
-        replay(parsed, profile_spec=builders.profile("solution_design").spec),
+        _host_replay(parsed, profile_spec=builders.profile("solution_design").spec),
         parsed.policy,
     )
     assert rep.recommendation is not None
@@ -715,7 +724,7 @@ def test_document_review_third_profile_loads_config_only_and_runs_offline(tmp_pa
         policy=profile.policy.to_dict(),
     )
     parsed = parse_replay_bundle(replay_bundle)
-    dec = replay(parsed, profile_spec=profile.spec)
+    dec = _host_replay(parsed, profile_spec=profile.spec)
     rep = render(dec, parsed.policy)
     assert rep.completeness in ("partial", "complete")
     assert rep.profile["id"] == "document_review"

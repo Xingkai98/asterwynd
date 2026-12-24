@@ -36,6 +36,15 @@ from tests.deliberation.test_runtime import (
 )
 
 
+def _host_replay(bundle, *, profile_spec=None):
+    """Replay fixtures whose observations model host-signed runtime results."""
+    return replay(
+        bundle,
+        profile_spec=profile_spec,
+        observation_provenance="host_internal",
+    )
+
+
 def _bundle_for(builders, tmp_path, *, pass_outputs, observations=None, analyst=None, analysis=None, host_groups=None, required_checks=None, policy=None, profile_id="code_review"):
     snapshot = builders.snapshot_for(profile_id, builders.code_bundle(), workspace=tmp_path)
     passes = [builders.raw_opinion(pid, out) for pid, out in pass_outputs.items()]
@@ -211,7 +220,7 @@ def test_required_check_trust_issuer_target_and_criterion(tmp_path, builders):
             required_checks=required,
         )
         parsed = parse_replay_bundle(b)
-        dec = replay(parsed, profile_spec=builders.profile("code_review"))
+        dec = _host_replay(parsed, profile_spec=builders.profile("code_review"))
         return render(dec, parsed.policy)
 
     targeted = [{"check_id": "symbol_definition", "required": True, "target_claim_id": cid, "target_assertion_id": "a1"}]
@@ -311,7 +320,7 @@ def test_weak_solution_predicates_do_not_fill_signature_hard_criterion(tmp_path,
             analyst={"planned": False, "status": "not_run", "skip_allowed": False},
         )
     )
-    dec = replay(parsed, profile_spec=builders.profile("solution_design"))
+    dec = _host_replay(parsed, profile_spec=builders.profile("solution_design"))
     rep = render(dec, parsed.policy)
     cells = rep.recommendation["option_assessments"]
     assert cells
@@ -340,7 +349,7 @@ def test_disposition_safety_unsubstantiated_and_likely_false_real(tmp_path, buil
 
     from dataclasses import replace as _replace
 
-    base_decisions = replay(
+    base_decisions = _host_replay(
         parse_replay_bundle(
             _bundle_for(builders, tmp_path, pass_outputs={"p1": out}, observations=[])[1]
         ),
@@ -382,7 +391,7 @@ def test_disposition_safety_unsubstantiated_and_likely_false_real(tmp_path, buil
         builders, tmp_path, pass_outputs={"p1": out}, observations=[obs_indirect], policy=policy2
     )
     parsed2 = parse_replay_bundle(b2)
-    rep2 = render(replay(parsed2, profile_spec=builders.profile("code_review").spec), parsed2.policy)
+    rep2 = render(_host_replay(parsed2, profile_spec=builders.profile("code_review").spec), parsed2.policy)
     c2 = rep2.conclusions[0]
     assert c2.verification == "likely_false"
     assert c2.disposition not in ("must_fix", "verified_ignorable")
@@ -530,12 +539,12 @@ def test_policy_tamper_nested_digest_and_projection_safety(tmp_path, builders):
     tampered["policy"]["max_links"] = 1000
     parsed = parse_replay_bundle(tampered)
     with pytest.raises(ValueError):
-        replay(parsed, profile_spec=builders.profile("code_review"))
+        _host_replay(parsed, profile_spec=builders.profile("code_review"))
     tampered2 = copy.deepcopy(b)
     tampered2["policy"]["verified_material_sources"] = ["attacker_source"]
     parsed2 = parse_replay_bundle(tampered2)
     with pytest.raises(ValueError):
-        replay(parsed2, profile_spec=builders.profile("code_review").spec)
+        _host_replay(parsed2, profile_spec=builders.profile("code_review").spec)
 
     # Nested participant keys named like host metadata stay in the content digest.
     claim_a = builders.claim_payload(cid="c1", statement="same")
@@ -554,7 +563,7 @@ def test_policy_tamper_nested_digest_and_projection_safety(tmp_path, builders):
         ],
         analyst={"planned": False, "status": "not_run"},
     )
-    dec_dup = replay(parse_replay_bundle(bundle_dup), profile_spec=builders.profile("code_review"))
+    dec_dup = _host_replay(parse_replay_bundle(bundle_dup), profile_spec=builders.profile("code_review"))
     assert dec_dup.diagnostics.get("duplicate_source_id_conflicts")
     assert len(dec_dup.claims) == 2
 

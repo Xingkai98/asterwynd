@@ -347,7 +347,12 @@ def test_cli_replay_offline_no_publish(tmp_path, builders):
     report = json.loads(res.output)
     assert report["offline_replay"]["mode"] == "offline_replay"
     assert report["offline_replay"]["published_as_workflow"] is False
+    assert report["offline_replay"]["observation_provenance"] == "unverified"
+    assert report["offline_replay"]["trusted_observations_downgraded"] == 1
+    assert report["offline_replay"]["limitations"]
     assert report["completeness"] == "complete"
+    assert all(c.get("verification") != "verified_true" for c in report["conclusions"])
+    assert all(c.get("display_status") != "confirmed" for c in report["conclusions"])
     out_path = tmp_path / "out" / "report.json"
     res2 = runner.invoke(
         app,

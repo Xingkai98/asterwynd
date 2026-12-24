@@ -39,6 +39,15 @@ from tests.deliberation.test_runtime import (
 from agent.deliberation.runtime.service import DeliberationService
 
 
+def _host_replay(bundle, *, profile_spec=None):
+    """Replay fixtures whose observations model host-signed runtime results."""
+    return replay(
+        bundle,
+        profile_spec=profile_spec,
+        observation_provenance="host_internal",
+    )
+
+
 def _bundle_for(builders, tmp_path, *, pass_outputs, observations=None, analyst=None, analysis=None, host_groups=None, required_checks=None, profile_id="code_review"):
     snapshot = builders.snapshot_for(profile_id, builders.code_bundle(), workspace=tmp_path)
     passes = [builders.raw_opinion(pid, out) for pid, out in pass_outputs.items()]
@@ -180,7 +189,7 @@ def test_required_checks_trust_and_analyst_gating_and_host_group_unmentioned(tmp
             ],
         )
         parsed = parse_replay_bundle(b)
-        dec = replay(parsed, profile_spec=builders.profile("code_review"))
+        dec = _host_replay(parsed, profile_spec=builders.profile("code_review"))
         return dec, render(dec, parsed.policy)
 
     # model_claim observation cannot satisfy a required check.
@@ -214,7 +223,7 @@ def test_required_checks_trust_and_analyst_gating_and_host_group_unmentioned(tmp
         analyst={"planned": True, "status": "skipped", "reason": "not_needed", "skip_allowed": True},
     )
     parsed = parse_replay_bundle(b_skip)
-    rep_skip = render(replay(parsed, profile_spec=builders.profile("code_review")), parsed.policy)
+    rep_skip = render(_host_replay(parsed, profile_spec=builders.profile("code_review")), parsed.policy)
     assert rep_skip.completeness == "partial"
 
     # Completed analyst without parsed analysis output is partial.
@@ -227,7 +236,7 @@ def test_required_checks_trust_and_analyst_gating_and_host_group_unmentioned(tmp
         analysis=None,
     )
     parsed = parse_replay_bundle(b_none)
-    rep_none = render(replay(parsed, profile_spec=builders.profile("code_review")), parsed.policy)
+    rep_none = render(_host_replay(parsed, profile_spec=builders.profile("code_review")), parsed.policy)
     assert rep_none.completeness == "partial"
 
     # Host group must not hide unmentioned-by-analyst items.
@@ -239,7 +248,7 @@ def test_required_checks_trust_and_analyst_gating_and_host_group_unmentioned(tmp
         host_groups=[{"members": [cid], "relation": "related", "rationale": "host"}],
     )
     parsed = parse_replay_bundle(b_host)
-    dec_host = replay(parsed, profile_spec=builders.profile("code_review"))
+    dec_host = _host_replay(parsed, profile_spec=builders.profile("code_review"))
     assert cid in dec_host.unmentioned_by_analyst
 
     # Analysis output cannot claim host origin.
@@ -285,7 +294,7 @@ def test_assertion_request_scope_and_admission_decoupling(tmp_path, builders):
     )
     _, b = _bundle_for(builders, tmp_path, pass_outputs={"p1": builders.pass_payload([bad_claim])})
     parsed2 = parse_replay_bundle(b)
-    dec = replay(parsed2, profile_spec=builders.profile("code_review"))
+    dec = _host_replay(parsed2, profile_spec=builders.profile("code_review"))
     assert any(
         c.verification in (None, "unsubstantiated", "disputed") for c in dec.conclusions
     )
@@ -341,7 +350,7 @@ def test_render_safety_model_assessment_not_applicable_likely_false(tmp_path, bu
             analyst={"planned": False, "status": "not_run"},
         )
     )
-    dec2 = replay(parsed, profile_spec=builders.profile("solution_design"))
+    dec2 = _host_replay(parsed, profile_spec=builders.profile("solution_design"))
     info = _derive_option_statuses(dec2, parsed.policy)
     assert info["all_hard_met"] is False
 
@@ -371,7 +380,7 @@ def test_render_safety_model_assessment_not_applicable_likely_false(tmp_path, bu
         required_checks=[],
     )
     parsed3 = parse_replay_bundle(b)
-    dec3 = replay(parsed3, profile_spec=builders.profile("code_review"))
+    dec3 = _host_replay(parsed3, profile_spec=builders.profile("code_review"))
     # no likely false without policy allowance, still must not be verified_ignorable
     rep3 = render(dec3, policy2)
     assert all(c.disposition != "verified_ignorable" for c in rep3.conclusions if c.verification == "likely_false")
@@ -522,7 +531,7 @@ async def test_analyst_new_reference_is_revalidated_and_cli_replay_validates_pro
     bad_parsed = parse_replay_bundle(bad)
     from agent.deliberation.runtime.cli_helpers import resolve_replay_profile
 
-    dec_bad = replay(
+    dec_bad = _host_replay(
         parse_replay_bundle(bad),
         profile_spec=resolve_replay_profile(parse_replay_bundle(bad)),
     )

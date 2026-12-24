@@ -15,7 +15,7 @@
    - `asterwynd deliberate run --config review.yaml --dry-run`（零模型调用/零产物预览）
    - `asterwynd deliberate run --config review.yaml --workspace . --state-root /var/tmp/asterwynd-state`
    - `asterwynd deliberate show <wf_id> --view report|conclusions|conflicts|evidence|cost|trace|assertion [--format markdown]`
-   - `asterwynd deliberate replay --bundle bundle.json [--profile-dir DIR] [--out derived-report.json]`（离线回放，不发布为原运行；先用受信 profile 校验 extension schema 与 policy）
+   - `asterwynd deliberate replay --bundle bundle.json [--profile-dir DIR] [--out derived-report.json]`（离线回放，不发布为原运行；先用受信 profile 校验 extension schema 与 policy；外部 bundle 自报的 `trusted_checker`/`verified_material` 观察按未核验来源 fail-closed 降级为 `user_supplied` 仅线索层级，不产生 `confirmed`/`must_fix`/`suggest_fix`，报告头部与 `offline_replay` 元数据标注来源未核验与降级数量）
    - `asterwynd deliberate revoke <wf_id> <group_id> [--reason ...]`（撤销可撤销展示分组，仅展示层；不改核验/结论/原件）
 2. **Agent 工具（仅主会话 depth 0，默认关闭）**
    - `RunDeliberation`（inline/path 配置，支持 `dry_run`，非阻塞返回 `DeliberationHandle`）
@@ -82,7 +82,8 @@ debate: {enabled: false}
 - **analyst 复核与覆盖**：analyst 输出中的 `evidence_requests` 经宿主用同一断言绑定/检查器路径重验并重签观察；`ReadPacket` 记录已读页并写入 `delib.index.after`，未读页/`omitted_ids`/裁剪对象计入 analyst coverage 并在截断时降级完整性；host groups 不掩盖未提及项。
 - **manifest 审计**：`artifacts` 摘要按实际落盘字节计算，`cost`/`attribution` 各自摘要，`delib.analysis`/`delib.trace` 在可用时纳入；`commit_sha` 取 Asterwynd 源仓的 git HEAD（或 `ASTERWYND_COMMIT_SHA`，不取目标 workspace HEAD）；事件覆盖 frozen、pass_validated/rejected（基于解析/校验后的有效原件）、display_group_proposed/revoked、debate_skipped、report_ready/failed。
 - **成本**：`aggregation_llm_calls`、`phase == workflow_aggregation` 条数、`workflow_id == None` 条数从 `CostLedger.entries()` 实际统计；`accounting_incomplete` / `usage_unknown` / `estimated` 显式标注；隐藏聚合及归属本次审议的未归因条目（`session_id` 以 `workflow:<wf>` 开头或窗口内 `phase == workflow_aggregation`）会阻断 manifest 发布，共享 ledger 中其他主会话/会话调用不误伤。
-- **原件与报告分库**：participant 原始输出、完整 transcript/trace 只落 `state_root/protected/deliberation/<workflow_id>/`；通用 artifact/子 agent/工作流读取通道对绑定对象拒绝或只返回安全投影。
+- **原件与报告分库**：participant 原始输出、完整 transcript/trace 只落 `state_root/protected/deliberation/<workflow_id>/`；通用 artifact/子 agent/工作流读取通道对绑定对象拒绝或只返回安全投影。受保护原件脱敏对 JSON 输出先解析结构再逐值脱敏（保留结构/引号，记录 `redaction_mode` 与 path+reason `redactions`），非 JSON 才回退文本脱敏；`output_hash` 对应实际落盘的脱敏后内容。
+- **离线回放来源边界**：离线 `replay` 没有可验证的签名/manifest 溯源链，不实现自证式“假校验”；外部 bundle 自报的 `trusted_checker`/`verified_material` 观察默认降级为 `user_supplied` 线索层级并清空 `issuer`，不能通过必需检查，也不能产生 `verified_true`/`confirmed` 或 `must_fix`/`suggest_fix`。只有在线运行时 `finalize` 由宿主受控状态构造并重签观察的 bundle 才显式使用 host-internal provenance 保留受信层级。外部自称受信不获得线上核验资格。
 
 ## 6. 状态与生命周期
 

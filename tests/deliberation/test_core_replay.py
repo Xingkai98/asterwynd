@@ -15,7 +15,11 @@ from agent.deliberation.replay import apply_group_revocations, replay
 def _run(builders, bundle_dict, tmp_path, *, profile_id="code_review"):
     snapshot = builders.snapshot_for(profile_id, builders.code_bundle(), workspace=tmp_path)
     bundle = parse_replay_bundle(bundle_dict)
-    decisions = replay(bundle, profile_spec=builders.profile(profile_id).spec)
+    decisions = replay(
+        bundle,
+        profile_spec=builders.profile(profile_id).spec,
+        observation_provenance="host_internal",
+    )
     report = render(decisions, bundle.policy)
     return decisions, report
 
@@ -757,7 +761,11 @@ def test_minority_correct_with_direct_evidence_is_preserved(tmp_path, builders):
         analyst={"planned": False, "status": "not_run", "skip_allowed": True},
     )
     parsed = parse_replay_bundle(bundle)
-    dec = replay(parsed, profile_spec=builders.profile("code_review").spec)
+    dec = replay(
+        parsed,
+        profile_spec=builders.profile("code_review").spec,
+        observation_provenance="host_internal",
+    )
     rep = render(dec, parsed.policy)
     # Formal conflict preserves both sides and is not rejected/lost.
     conflicts = [c for c in rep.conflicts if c.kind == "fact" and c.validation == "formal"]

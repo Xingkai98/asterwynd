@@ -6,6 +6,7 @@ can share one policy.
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Mapping
 
@@ -36,8 +37,10 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1 [REDACTED_TOKEN]",
     ),
     (
+        # Do not consume a trailing quote: in JSON-looking text the closing
+        # quote is structural, and swallowing it corrupts the document.
         re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|secret|password|passwd|token)\s*([:=])\s*['\"]?([^\s'\"]{6,})['\"]?"
+            r"(?i)\b(api[_-]?key|access[_-]?token|secret|password|passwd|token)\s*([:=])\s*['\"]?([^\s'\"]{6,})"
         ),
         r"\1\2[REDACTED_SECRET]",
     ),
@@ -77,4 +80,48 @@ def redact_value(value: Any, path: str = "$") -> tuple[Any, list[dict[str, Any]]
     return cleaned, redactions
 
 
-__all__ = ["redact_text", "redact_value"]
+def redact_text_or_json(
+    text: str,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Redact a JSON document structurally, falling back to text patterns.
+
+    Returns ``(redacted_text, redaction_mode, redactions)``:
+
+    * ``"json"`` — the input parsed as a JSON document and was redacted value
+      by value via :func:`redact_value`; JSON structure and quotes are preserved
+      and each redaction records its path + reason.
+    * ``"text"`` — the input is not JSON, so :func:`redact_text` was applied and
+      redaction is recorded at the document root.
+
+    When the input is valid JSON with no sensitive values, the original text is
+    returned unchanged so existing hashes/formatting remain stable.
+    """
+    if not isinstance(text, str) or not text:
+        return text, "text", []
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        parsed = None
+        is_json = False
+    else:
+        is_json = True
+    if is_json:
+        cleaned, redactions = redact_value(parsed)
+        if not redactions:
+            return text, "json", []
+        try:
+            redacted_text = json.dumps(cleaned, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            pass
+        else:
+            return redacted_text, "json", redactions
+        # If structured serialization ever fails, fall through to text mode
+        # rather than returning a corrupt/partial document.
+    redacted_text, changed = redact_text(text)
+    redactions = (
+        [{"path": "$", "reason": "credential_pattern"}] if changed else []
+    )
+    return redacted_text, "text", redactions
+
+
+__all__ = ["redact_text", "redact_text_or_json", "redact_value"]

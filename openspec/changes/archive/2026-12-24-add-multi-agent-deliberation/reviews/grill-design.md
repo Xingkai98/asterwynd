@@ -20,8 +20,9 @@
 ## Open Questions
 
 - 实现前设计追问无记录（未执行独立 grill 停轮）。
-- 收尾独立设计审阅在 `reviews/grill-adversarial.md` 提出 OQ1/OQ2/OQ3（共享账本 `accounting_incomplete` 范围、并发上限作用域、离线 Bundle 溯源性）及 `design.md` Residual Human Decisions；这些是尚待主人确认的人工裁决项，不是已确认结论。每条的具体场景/选项见 `reviews/grill-adversarial.md`。
+- 收尾独立设计审阅在 `reviews/grill-adversarial.md` 提出 OQ1/OQ2/OQ3（共享账本 `accounting_incomplete` 范围、并发上限作用域、离线 Bundle 溯源性）及 `design.md` Residual Human Decisions；其中 OQ3（离线 Bundle 溯源性）已由主人于 2026-12-24 裁决按 I2 从严（fail-closed 降级，见 `## User Confirmation`）；OQ1/OQ2 与 `design.md` 其余 Residual Human Decisions 尚待主人确认，不是已确认结论。每条的具体场景/选项见 `reviews/grill-adversarial.md`。
 
 ## User Confirmation
 
-- 无实现前停轮确认记录；收尾设计审阅的 OQ1–OQ3 与 `design.md` Residual Human Decisions 尚未获得主人答复/确认（无确认时间）。归档/合入前需主人按具体场景裁决或给出明确 waiver。
+- 无实现前停轮确认记录；收尾设计审阅的 OQ1/OQ2 与 `design.md` 其余 Residual Human Decisions 尚未获得主人答复/确认（无确认时间）。归档/合入前需主人按具体场景裁决或给出明确 waiver。
+- **Q3**: 用户答复：2026-12-24 主人选择 I2 从严——离线回放外部 bundle 自报 `trusted_checker`/`verified_material` 观察不得默认获得核验/正向处置资格，采用 fail-closed 降级为 `user_supplied` 仅线索层级并在报告标注未核验来源/`offline_replay` 限制；确认时间: 2026-12-24

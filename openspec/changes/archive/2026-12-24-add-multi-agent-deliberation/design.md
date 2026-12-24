@@ -61,12 +61,13 @@ CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模�
 - **CLI 根权限**：CLI `--workspace`/`--state-root`/`--config` 是受信操作者本地入口；工具/Web 请求不可覆盖部署根；请求内 `input.bundle` 始终受 `input_roots` 限制。
 - **Web 鉴权**：默认仅回环；非回环配置或实际绑定地址非回环、或反向代理 `Host`/`X-Forwarded-Host`/`X-Forwarded-For` 指示外部流量时强制 token 鉴权；token 来自 `auth_token_env`（常量时间比较），缺失/错误 fail-closed；WS 使用同一鉴权路径。
 - **调用输出上限**：`per_call_output_tokens` 缺省 4096，支持时按调用传给 provider 并计入最坏预留与调用日志；manifest 记录有效 caps。
+- **离线回放来源与信任边界（OQ3 / I2 从严）**：离线 `replay(bundle)` 默认按 `unverified` provenance 处理，不采信外部 bundle 自报的 `trusted_checker` / `verified_material` 观察；缺少可验证签名或 manifest 摘要链时（当前不实现自证式“假校验”），这些观察降级为 `user_supplied` 仅线索层级并清空 `issuer`，不得满足必需检查、不得产生 `verified_true`/`confirmed` 或 `must_fix`/`suggest_fix`；`offline_replay` 报告元数据与 Markdown 头部标注未核验来源、降级数量与限制。仅在线运行时 `finalize` 由宿主受控状态构造并重签观察的 bundle 可显式传 `observation_provenance=host_internal` 保留受信层级。未来若引入签名 manifest，需另立可验证格式与失败降级规则。
 
 ### Residual Human Decisions（未在实现前停轮确认）
 
 - 共享 ledger 的 `accounting_incomplete` 范围：收尾按推荐默认收窄为 deliberation 可归因条目（`session_id` 以 `workflow:<wf>` 开头，或窗口内 `phase == workflow_aggregation`），仍然阻断隐藏聚合/未归因调用；该默认是否维持仍需主人确认（v8 字面为窗口内任意 `workflow_id=None`）。
 - `max_concurrent_deliberations` 是否按共享 state_root 全局执行（当前已用 live lease 全局执行）或仅进程内。
-- 外部离线 `ReplayBundle` 是否要求可用 manifest/签名溯源，否则降级自报 `trusted_checker` 观察（当前按受信操作者输入校验 profile/policy，并标注 `offline_replay`）。
+- 外部离线 `ReplayBundle` 溯源性：**已由主人于 2026-12-24 裁决 I2 从严并实现**。当前离线回放没有可验证签名/manifest 链，默认 fail-closed 将外部 bundle 自报的 `trusted_checker`/`verified_material` 观察降级为 `user_supplied` 仅线索层级（清空 issuer），不满足必需检查、不产生 `confirmed` 或 `must_fix`/`suggest_fix`，报告头部与 `offline_replay` 元数据标注未核验来源/`offline_replay` 限制；仅在线运行时宿主内部构造的 bundle 显式保留受信层级。不实现自证式摘要“假校验”。
 - P1b 评估报告/外部 JSON Schema 冻结/真实模型对照实验未在本 worker 环境执行，是否需要人工 waiver。
 
 ## Pre-Implementation Review

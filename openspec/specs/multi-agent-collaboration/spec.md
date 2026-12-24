@@ -1547,7 +1547,7 @@ foreach 节点的 `source` SHALL 支持跨层递归解析（沿数据边向上�
 
 ### Requirement: 断言准入、方向映射与证据分层
 
-系统 SHALL 只采信注册谓词与合法断言；断言对象不在主张对象集合、revision 不符、参数/范围不合法或检查请求改写断言时 SHALL 标 `assertion_invalid` / `assertion_binding_mismatch` 并隔离该断言，保留合法兄弟项。宿主 SHALL 按证据分层结算，将低层相反证据降级为 context、同层直接冲突标 disputed，并相对谓词 P 做一次方向映射；`stance` 不翻转方向，`likely_false` 不得标为已证伪或进入 `verified_ignorable`。
+系统 SHALL 只采信注册谓词与合法断言；断言对象不在主张对象集合、revision 不符、参数/范围不合法或检查请求改写断言时 SHALL 标 `assertion_invalid` / `assertion_binding_mismatch` 并隔离该断言，保留合法兄弟项。宿主 SHALL 按证据分层结算，将低层相反证据降级为 context、同层直接冲突标 disputed，并相对谓词 P 做一次方向映射；`stance` 不翻转方向，`likely_false` 不得标为已证伪或进入 `verified_ignorable`。离线回放（无 provenance）中外部 bundle 自报的 `trusted_checker`/`verified_material` 观察 SHALL 降级为 `user_supplied` 仅线索层级，不获得直接核验或强处置资格；仅宿主运行时构造并签发的 bundle 可保留受信层级。
 
 #### Scenario: 断言绑定错配不采信旧观察
 
@@ -1562,6 +1562,14 @@ foreach 节点的 `source` SHALL 支持跨层递归解析（沿数据边向上�
 - **WHEN** 宿主结算证据
 - **THEN** 有效关系 SHALL 取高层证据，低层观察的原始 relation 保留但 effective_relation 为 `context`
 - **AND** 不自动变成 disputed
+
+#### Scenario: 离线回放自报受信观察按未核验来源降级
+
+- **GIVEN** 一个外部离线 ReplayBundle 含自报 `source_tier: trusted_checker` 或 `verified_material` 且 `issuer == check_id` 的观察，但没有任何可验证的 provenance/签名
+- **WHEN** 执行离线 `replay` 与 `render`（以及 CLI `deliberate replay`）
+- **THEN** 这些观察 SHALL 降级为 `user_supplied` 仅线索层级并清空 `issuer`，不得满足必需检查，不得产生 `verified_true`/`confirmed` 或 `must_fix`/`suggest_fix`
+- **AND** 报告头部与 `offline_replay` 元数据 SHALL 标注来源未核验/`offline_replay` 限制及降级观察
+- **AND** 带宿主内部 provenance 的在线运行时 bundle SHALL 按原证据分层结算（外部自称受信不获得线上核验资格）
 
 ### Requirement: 两个首批 profile 与配置样例
 

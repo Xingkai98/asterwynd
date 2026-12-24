@@ -32,7 +32,10 @@ from agent.deliberation.parse import (
     parse_observation,
     parse_replay_bundle,
 )
-from agent.deliberation.replay import replay
+from agent.deliberation.replay import (
+    OBSERVATION_PROVENANCE_HOST_INTERNAL,
+    replay,
+)
 from agent.deliberation.render import render
 from agent.deliberation.normalize import build_corpus
 from agent.deliberation.assertions import build_check_specs
@@ -1252,6 +1255,9 @@ def finalize(
     decisions = replay(
         bundle,
         profile_spec=plan.resolved_profile,
+        # The runtime bundle is assembled from host-controlled protected state
+        # and host-signed observations; trusted tiers are derived by the host.
+        observation_provenance=OBSERVATION_PROVENANCE_HOST_INTERNAL,
     )
     report = render(decisions, effective_policy)
     accounting = compute_accounting(
