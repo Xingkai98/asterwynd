@@ -506,7 +506,14 @@ class SubAgentManager:
     ):
         self.llm = llm
         self.resolve_model = resolve_model
+        # Explicit store factory configured for a dedicated manager (e.g. an
+        # isolated deliberation manager).  Shared main-session managers leave
+        # this None; bound deliberation workflows use the separate
+        # ``_bound_state_store_factory`` below so normal workflows keep their
+        # workspace-scoped stores (I1).
         self.state_store_factory = state_store_factory
+        self._bound_state_store_factory: object | None = None
+        self._bound_workflow_factories: dict[str, object] = {}
         self._bound_loop_builder = bound_loop_builder
         self._bindings: dict[str, RunBinding] = {}
         self._restricted_persistence_errors: dict[str, dict[str, Any]] = {}
@@ -642,7 +649,11 @@ class SubAgentManager:
         if resolve_model is not None:
             self.resolve_model = resolve_model
         if state_store_factory is not None:
-            self.state_store_factory = state_store_factory
+            # Do NOT overwrite ``self.state_store_factory`` on a shared
+            # main-session manager: that would redirect ordinary workflows and
+            # snapshots into the deliberation state root.  Bound workflows are
+            # selected per workflow_id by ``_workflow_store``.
+            self._bound_state_store_factory = state_store_factory
         if bound_loop_builder is not None:
             self._bound_loop_builder = bound_loop_builder
         if bindings is not None:
@@ -661,9 +672,6 @@ class SubAgentManager:
     def get_binding(self, binding_id: str) -> RunBinding | None:
         return self._bindings.get(binding_id)
 
-    def register_bound_workflow(self, workflow_id: str) -> None:
-        self._bound_workflows.add(workflow_id)
-
     def register_bound_context(self, workflow_id: str, context: object) -> None:
         self._bound_contexts[workflow_id] = context
         self._bound_workflows.add(workflow_id)
@@ -675,6 +683,43 @@ class SubAgentManager:
 
     def remove_bound_context(self, workflow_id: str) -> None:
         self._bound_contexts.pop(workflow_id, None)
+
+    def register_bound_workflow(self, workflow_id: str, *, store_factory: object | None = None) -> None:
+        self._bound_workflows.add(workflow_id)
+        if store_factory is not None:
+            # Keep per-workflow ownership so multiple bound scopes sharing one
+            # manager never redirect each other's workflow/protected stores.
+            self._bound_workflow_factories[workflow_id] = store_factory
+            self._bound_state_store_factory = store_factory
+
+    def release_bound_workflow(
+        self,
+        workflow_id: str,
+        *,
+        binding_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        """Release per-workflow bound context, bindings and cached stores (I2).
+
+        The persisted state remains in the bound StateStoreFactory; the
+        manager only drops in-memory references so long-lived Web/main-session
+        processes do not accumulate snapshots and plans per deliberation.
+        """
+        self._bound_contexts.pop(workflow_id, None)
+        self._bound_workflows.discard(workflow_id)
+        self._bound_workflow_factories.pop(workflow_id, None)
+        ids: set[str] = set(binding_ids or ())
+        prefix = f"b_{workflow_id}_"
+        for binding_id in list(self._bindings):
+            if binding_id in ids or binding_id.startswith(prefix):
+                self._bindings.pop(binding_id, None)
+        self._workflow_stores.pop(workflow_id, None)
+        scheduler = self._workflows.get(workflow_id)
+        release = getattr(scheduler, "release_bound_resources", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:  # noqa: BLE001 - cleanup is best effort
+                pass
 
     def reserve_bound_llm_call(self, *, workflow_id: str, tokens: int, cost_usd: float):
         scheduler = self._workflows.get(workflow_id)
@@ -690,18 +735,29 @@ class SubAgentManager:
             release(reservation_id)
 
     def is_bound_workflow(self, workflow_id: str) -> bool:
-        if workflow_id in self._bound_workflows:
+        if workflow_id in self._bound_workflows or workflow_id in self._bound_workflow_factories:
             return True
-        factory = self.state_store_factory
-        if factory is not None and hasattr(factory, "is_bound_workflow"):
+        for factory in (self._bound_state_store_factory, self.state_store_factory):
+            if factory is None or not hasattr(factory, "is_bound_workflow"):
+                continue
             try:
-                return bool(factory.is_bound_workflow(workflow_id))
+                if bool(factory.is_bound_workflow(workflow_id)):
+                    return True
             except Exception:  # noqa: BLE001
                 return True
         if workflow_id in self._workflows:
             scheduler = self._workflows.get(workflow_id)
             return bool(getattr(scheduler, "_bound", False))
         return False
+
+    def _store_factory_for_workflow(self, workflow_id: str):
+        """Pick the store factory by workflow ownership, never globally (I1)."""
+        owner_factory = self._bound_workflow_factories.get(workflow_id)
+        if owner_factory is not None:
+            return owner_factory
+        if self.is_bound_workflow(workflow_id):
+            return self._bound_state_store_factory or self.state_store_factory
+        return self.state_store_factory
 
     def create_subagent(
         self,
@@ -2138,7 +2194,7 @@ class SubAgentManager:
         )
 
     def _protected_store(self, workflow_id: str):
-        factory = self.state_store_factory
+        factory = self._store_factory_for_workflow(workflow_id)
         if factory is None or not hasattr(factory, "protected_store"):
             raise RuntimeError("protected store factory is not configured")
         return factory.protected_store(workflow_id)
@@ -2510,13 +2566,18 @@ class SubAgentManager:
                 exc_info=True,
             )
 
-    def _workflow_store(self, workflow_id: str) -> WorkflowStore:
+    def _workflow_store(self, workflow_id: str, *, create: bool = True) -> WorkflowStore:
         """本 workflow run 的结果 store（独立 subtree，grill 决策 1）。"""
         store = self._workflow_stores.get(workflow_id)
         if store is None:
-            factory = self.state_store_factory
+            factory = self._store_factory_for_workflow(workflow_id)
             if factory is not None and hasattr(factory, "workflow_store"):
-                store = factory.workflow_store(workflow_id)
+                try:
+                    store = factory.workflow_store(workflow_id, create=create)
+                except TypeError:
+                    # Compatibility for injected factories without ``create``;
+                    # StateStoreFactory supports the read-only flag.
+                    store = factory.workflow_store(workflow_id)
             else:
                 store = WorkflowStore.for_workspace(
                     self.workspace_policy.workspace_root, workflow_id
@@ -2524,9 +2585,13 @@ class SubAgentManager:
             self._workflow_stores[workflow_id] = store
         return store
 
-    def workflow_store(self, workflow_id: str) -> WorkflowStore:
-        """公开只读入口：``ReadWorkflowResult`` 工具与 scheduler 事件日志共用。"""
-        return self._workflow_store(workflow_id)
+    def workflow_store(self, workflow_id: str, *, create: bool = True) -> WorkflowStore:
+        """公开入口：``ReadWorkflowResult`` 工具与 scheduler 事件日志共用。
+
+        Read-only callers pass ``create=False`` so resolving an unknown ref
+        never creates workflow directories in the state root.
+        """
+        return self._workflow_store(workflow_id, create=create)
 
     def _mark_failed(
         self,
@@ -2600,13 +2665,6 @@ class SubAgentManager:
         raw_reason = reason or f"budget exceeded ({dimension})"
         run.reason = redact_text(str(raw_reason))[0] if restricted else raw_reason
         run.finished_at = time.time()
-        if restricted:
-            run.restricted = True
-            run.summary = self._safe_restricted_summary(run)
-            run.trace = self._sanitize_trace(trace) if trace is not None else None
-            session.messages = []
-        else:
-            run.trace = trace.to_dict() if trace is not None else None
         # Backfill cost summary (review M1): the run consumed real tokens even
         # though it never reached a normal completion, so the failure/cost
         # summary must reflect them for benchmark cost attribution.
@@ -2628,11 +2686,77 @@ class SubAgentManager:
                 input_tokens=resolved_input,
                 output_tokens=resolved_output,
             )
+        if restricted:
+            run.restricted = True
+            run.summary = self._safe_restricted_summary(run)
+            run.trace = self._sanitize_trace(trace) if trace is not None else None
+            # Preserve protected audit/transcript for restricted budget failures
+            # before dropping raw messages from public/in-memory state.
+            try:
+                self._persist_restricted_failure(
+                    session, run, str(run.reason or raw_reason), trace
+                )
+            except Exception:  # noqa: BLE001 - protected persistence is best effort
+                pass
+            session.messages = []
+        else:
+            run.trace = trace.to_dict() if trace is not None else None
         session.active_run_id = None
         session.status = "idle"
         self._release_run_budget(run.run_id)
         self._notify_run_terminal(session, run)
         self._promote_inbox_after_run(session, run)
+
+    def _persist_restricted_failure(
+        self,
+        session: SubagentSessionRecord,
+        run: SubagentRunRecord,
+        reason: str,
+        trace: TraceRecorder | None,
+    ) -> None:
+        """Write protected transcript + audit for a restricted failure path."""
+        workflow_id = run.workflow_id
+        if not workflow_id:
+            return
+        store = self._protected_store(workflow_id)
+        transcript = [message.to_dict() for message in session.messages]
+        redacted_transcript, redactions = redact_value(transcript)
+        transcript_ref = store.write_json(
+            f"runs/{run.run_id}.transcript.json",
+            {
+                "schema_version": "deliberation.transcript.v1",
+                "restricted": True,
+                "status": run.status,
+                "reason": redact_text(str(reason))[0],
+                "messages": redacted_transcript,
+            },
+        )
+        safe_trace = self._sanitize_trace_db(run.trace or {})
+        trace_ref = store.write_json(f"runs/{run.run_id}.trace.json", safe_trace)
+        usage = run.usage
+        store.write_json(
+            f"runs/{run.run_id}.audit.json",
+            {
+                "schema_version": "deliberation.failure_audit.v1",
+                "run_id": run.run_id,
+                "workflow_id": workflow_id,
+                "node_id": run.node_id,
+                "participant_id": run.participant_id,
+                "binding_id": run.binding_id,
+                "status": run.status,
+                "reason": redact_text(str(reason))[0],
+                "restricted": True,
+                "resumable": False,
+                "transcript_protected_ref": transcript_ref,
+                "trace_protected_ref": trace_ref,
+                "redactions": redactions,
+                "usage": {
+                    "total_tokens": getattr(usage, "total_tokens", 0) if usage is not None else 0,
+                    "input_tokens": getattr(usage, "input_tokens", 0) if usage is not None else 0,
+                    "output_tokens": getattr(usage, "output_tokens", 0) if usage is not None else 0,
+                },
+            },
+        )
 
     def _protected_audit_failure(self, run: SubagentRunRecord, reason: str) -> None:
         if not run.workflow_id:

@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,7 @@ from agent.workspace_policy import WorkspacePolicy
 
 
 _DEPLOYMENT_START_LOCK = threading.RLock()
+_TERMINAL_OUTCOME_LIMIT = 64
 
 
 def _serialized_start(func):
@@ -202,6 +204,9 @@ class DeliberationService:
         self._builtin: BuiltinProfiles | None = None
         self._loaded_profile_dirs: set[tuple[int, str]] = set()
         self._runs: dict[str, RunState] = {}
+        # Bounded terminal metadata: enough for a late get()/wait()/cancel()
+        # in the owner process; full persisted state lives in StateStoreFactory.
+        self._terminal_outcomes: OrderedDict[str, tuple[str, Any]] = OrderedDict()
 
     @classmethod
     def from_config(
@@ -942,7 +947,7 @@ class DeliberationService:
                 }
             )
         except PersistenceError as exc:
-            self._cleanup_registration(manager_obj, wf)
+            self._cleanup_registration(manager_obj, wf, plan=plan)
             raise DeliberationError(
                 "persistence_error",
                 str(exc),
@@ -950,7 +955,7 @@ class DeliberationService:
                 exit_code=4,
             ) from exc
         except Exception as exc:  # noqa: BLE001
-            self._cleanup_registration(manager_obj, wf)
+            self._cleanup_registration(manager_obj, wf, plan=plan)
             raise DeliberationError(
                 "persistence_error",
                 f"failed to persist initial deliberation artifacts: {exc}",
@@ -966,7 +971,7 @@ class DeliberationService:
                 participant_count=len(plan.lanes),
             )
         except PersistenceError as exc:
-            self._cleanup_registration(manager_obj, wf)
+            self._cleanup_registration(manager_obj, wf, plan=plan)
             raise DeliberationError(
                 "persistence_error",
                 str(exc),
@@ -1002,7 +1007,8 @@ class DeliberationService:
                 manager_obj.remove_run_listener(run_index.observe)
             except Exception:  # noqa: BLE001
                 pass
-            self._cleanup_registration(manager_obj, wf)
+            self._cleanup_registration(manager_obj, wf, plan=plan)
+            self._runs.pop(wf, None)
             state.status = "failed"
             state.error = DeliberationError(
                 "start_failed", f"{type(exc).__name__}: {exc}", exit_code=4
@@ -1016,10 +1022,32 @@ class DeliberationService:
                 )
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                supervisor.release_workflow(wf)
+            except Exception:  # noqa: BLE001
+                pass
             raise state.error from exc
         return initial_handle
 
-    def _cleanup_registration(self, manager: Any, workflow_id: str) -> None:
+    def _cleanup_registration(self, manager: Any, workflow_id: str, *, plan: Any = None) -> None:
+        binding_ids = (
+            [binding.binding_id for binding in plan.bindings.values()]
+            if plan is not None and hasattr(plan, "bindings")
+            else None
+        )
+        release = getattr(manager, "release_bound_workflow", None)
+        if callable(release):
+            try:
+                release(workflow_id, binding_ids=binding_ids)
+                return
+            except TypeError:
+                try:
+                    release(workflow_id)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
         try:
             manager.remove_bound_context(workflow_id)
         except Exception:  # noqa: BLE001
@@ -1102,6 +1130,56 @@ class DeliberationService:
             return []
 
     async def _drive(self, state: RunState) -> ReportHandle:
+        try:
+            return await self._drive_inner(state)
+        finally:
+            self._release_run_resources(state)
+
+    def _release_run_resources(self, state: RunState) -> None:
+        """Release per-run memory after terminal settlement (I2).
+
+        Persisted report/manifest/lease remain in the StateStoreFactory; the
+        process keeps only a bounded terminal outcome entry for late wait/get.
+        """
+        wf = state.workflow_id
+        if state.report_handle is not None:
+            outcome: tuple[str, Any] = ("ok", state.report_handle)
+        else:
+            error = state.error
+            if error is None:
+                error = DeliberationError(
+                    "internal_error",
+                    "deliberation ended without a report handle or error",
+                    exit_code=4,
+                )
+            outcome = ("error", error)
+        self._terminal_outcomes[wf] = outcome
+        self._terminal_outcomes.move_to_end(wf)
+        while len(self._terminal_outcomes) > _TERMINAL_OUTCOME_LIMIT:
+            self._terminal_outcomes.popitem(last=False)
+        if self._runs.get(wf) is state:
+            self._runs.pop(wf, None)
+        manager = state.manager
+        if manager is not None:
+            try:
+                listener = state.listener
+                if listener is not None:
+                    manager.remove_run_listener(listener.observe)
+            except Exception:  # noqa: BLE001
+                pass
+            self._cleanup_registration(manager, wf, plan=state.plan)
+        supervisor = state.supervisor
+        release = getattr(supervisor, "release_workflow", None)
+        if callable(release):
+            try:
+                release(wf)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _terminal_outcome(self, workflow_id: str) -> tuple[str, Any] | None:
+        return self._terminal_outcomes.get(workflow_id)
+
+    async def _drive_inner(self, state: RunState) -> ReportHandle:
         wf = state.workflow_id
         plan = state.plan
         store = state.store
@@ -1403,6 +1481,12 @@ class DeliberationService:
                 return managed.result
             if local.status in ("starting", "running", "finalizing"):
                 return self._running_handle(local)
+        outcome = self._terminal_outcome(wf)
+        if outcome is not None:
+            status, value = outcome
+            if status == "ok":
+                return value
+            raise value
         self._assert_workspace_owner(wf)
         state = read_deliberation_state(
             self.store, wf, now=now, process_alive=process_alive
@@ -1466,6 +1550,20 @@ class DeliberationService:
                     except Exception:  # noqa: BLE001
                         pass
             return self._running_handle(local)
+        outcome = self._terminal_outcome(wf)
+        if outcome is not None:
+            status, value = outcome
+            detail: dict[str, Any] = {"workflow_id": wf}
+            if status == "ok" and isinstance(value, ReportHandle):
+                detail["completeness"] = value.completeness
+            else:
+                detail["status"] = "failed"
+            raise DeliberationError(
+                "already_terminal",
+                f"deliberation {wf!r} is already terminal",
+                detail=detail,
+                exit_code=4,
+            )
         self._assert_workspace_owner(wf)
         state = read_deliberation_state(
             self.store, wf, now=now, process_alive=process_alive
@@ -1522,7 +1620,20 @@ class DeliberationService:
                 raise local.error
             try:
                 result = await local.supervisor.wait(wf)
-            except DeliberationError:
+            except DeliberationError as exc:
+                # The run may have settled and released its supervisor entry
+                # between the local lookup and supervisor.wait (I2 cleanup).
+                outcome = self._terminal_outcome(wf)
+                if outcome is not None:
+                    status, value = outcome
+                    if status == "ok":
+                        local.report_handle = value
+                        return value
+                    raise value from exc
+                if local.report_handle is not None:
+                    return local.report_handle
+                if local.error is not None:
+                    raise local.error from exc
                 raise
             except Exception as exc:  # noqa: BLE001
                 if local.error is not None:
@@ -1540,6 +1651,12 @@ class DeliberationService:
             raise DeliberationError(
                 "finalize_invalid", "background task returned no ReportHandle", exit_code=4
             )
+        outcome = self._terminal_outcome(wf)
+        if outcome is not None:
+            status, value = outcome
+            if status == "ok":
+                return value
+            raise value
         # Cross-process / persisted wait.
         while True:
             state = read_deliberation_state(

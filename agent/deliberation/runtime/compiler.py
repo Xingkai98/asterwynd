@@ -725,7 +725,12 @@ def register_plan_with_manager(manager: Any, plan: BoundPlan) -> None:
         ),
     )
     manager.register_bound_context(plan.workflow_id, context)
-    manager.register_bound_workflow(plan.workflow_id)
+    register_bound = getattr(manager, "register_bound_workflow", None)
+    if callable(register_bound):
+        try:
+            register_bound(plan.workflow_id, store_factory=plan.store_factory)
+        except TypeError:
+            register_bound(plan.workflow_id)
 
 
 def make_bound_scheduler(manager: Any, plan: BoundPlan, *, bus: Any = None):
@@ -791,7 +796,7 @@ def build_dry_run_info(
         )
         max_calls = lane.binding_limits.max_calls
         repeated_input = per_call_input * max_calls
-        per_call_out = lane.binding_limits.per_call_output_tokens or 4096
+        per_call_out = lane.binding_limits.per_call_output_tokens or 32768
         output_upper = min(lane.binding_limits.max_tokens, per_call_out * max_calls)
         estimate = compute_cost_cached(
             lane.model, repeated_input, 0, 0, output_upper

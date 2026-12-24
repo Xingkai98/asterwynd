@@ -828,6 +828,18 @@ class WorkflowScheduler:
             self._store = self.manager.workflow_store(self.workflow_id)
         return self._store
 
+    def release_bound_resources(self) -> None:
+        """Drop heavy bound-only references after a bound workflow is terminal.
+
+        Collect handlers close over the frozen snapshot/policy/components.  The
+        service releases them when the run settles (I2) while keeping the small
+        scheduler state available for safe status/GetWorkflow projections.
+        """
+        if not self._bound:
+            return
+        self._collect_handlers.clear()
+        self._bindings.clear()
+
     # -- 事件（D4：权威状态进事件日志，bus 只做低延迟广播） -----------------
 
     def _record_event(
@@ -1148,6 +1160,12 @@ class WorkflowScheduler:
                 # 「窗口内没有后续迁移」而丢。
                 self._drain_item_frame()
                 self._fire_best_effort_deadlines()
+                # Resolve route-unselected branches while the graph is still
+                # driving.  Teardown-only resolution left downstream joins
+                # (e.g. the deliberation `out` collect node) waiting forever on
+                # a pending branch that would only become `skipped` after the
+                # loop had already converged.
+                self._resolve_live_skipped_nodes()
                 ready = self._ready_nodes()
                 dispatched = 0
                 if ready:
@@ -1613,7 +1631,49 @@ class WorkflowScheduler:
             upstream = self._states.get(edge.source)
             if upstream is None or upstream.status not in TERMINAL_NODE_STATUSES:
                 return False
+            # A skipped branch is a benign terminal only for joins: a collect
+            # aggregate (such as deliberation `out`) may continue after a
+            # route-unselected arm was skipped.  Non-aggregate consumers must
+            # still treat a skipped data dependency as missing input (they
+            # remain pending/blocked rather than running on absent data).
+            if upstream.status == "skipped" and state.node.kind != "aggregate":
+                return False
         return True
+
+    def _resolve_live_skipped_nodes(self) -> int:
+        """Mark route-unselected pending nodes as skipped during the drive loop.
+
+        A node is skipped only when ``_is_skipped`` is true and all of its
+        upstreams have settled (upstream-first semantics, same as teardown).
+        Resolving this live lets join nodes observe the skipped terminal state
+        and execute normally instead of stalling until teardown.
+        """
+        resolved = 0
+        pending = [s for s in self._states.values() if s.status == "pending"]
+        while pending:
+            progressed = False
+            for state in list(pending):
+                if not self._upstreams_resolved(state):
+                    continue
+                if not self._is_skipped(state):
+                    continue
+                state.status = "skipped"
+                state.reason = "route did not select this branch"
+                state.finished_at = time.time()
+                self._record_event(
+                    "node_terminal",
+                    node_id=state.node.id,
+                    status="skipped",
+                    summary=state.reason,
+                    terminal=True,
+                )
+                self._emit_graph_snapshot()
+                pending.remove(state)
+                progressed = True
+                resolved += 1
+            if not progressed:
+                break
+        return resolved
 
     def _has_control_incoming(self, node_id: str) -> bool:
         plan = self._graph()

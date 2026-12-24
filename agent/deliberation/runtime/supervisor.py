@@ -263,6 +263,21 @@ class DeliberationSupervisor:
     def get_finalized(self, workflow_id: str) -> tuple[str, Any] | None:
         return self._finalized.get(workflow_id)
 
+    def release_workflow(self, workflow_id: str) -> None:
+        """Drop in-memory supervisor bookkeeping for a settled workflow (I2).
+
+        Persisted lease/final artifacts remain in the StateStoreFactory; this
+        prevents long-lived services from retaining run controllers, leases and
+        finalize caches for every completed deliberation.
+        """
+        hb = self._heartbeats.pop(workflow_id, None)
+        if hb is not None and hb is not asyncio.current_task():
+            hb.cancel()
+        self._managed.pop(workflow_id, None)
+        self._controllers.pop(workflow_id, None)
+        self._leases.pop(workflow_id, None)
+        self._finalized.pop(workflow_id, None)
+
     async def cancel_task(self, workflow_id: str) -> bool:
         managed = self._managed.get(workflow_id)
         if managed is None or managed.task.done():

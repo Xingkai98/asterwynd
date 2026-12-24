@@ -1017,7 +1017,7 @@ class ReadWorkflowResultTool(Tool):
         policy = getattr(self.manager, "workspace_policy", None) or WorkspacePolicy()
         return ArtifactResolver(
             policy.workspace_root,
-            workflow_store=lambda wid: self.manager.workflow_store(wid),
+            workflow_store=lambda wid: self.manager.workflow_store(wid, create=False),
         )
 
     async def execute(self, **kwargs) -> str:

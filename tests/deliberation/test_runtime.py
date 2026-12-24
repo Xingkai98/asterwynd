@@ -237,12 +237,14 @@ async def test_per_run_llm_routing_does_not_mutate_manager_root_llm(tmp_path, bu
         workflow_id="wf_route",
     )
     assert manager.llm is root_llm
+    state = service._runs["wf_route"]
     rh = await service.wait("wf_route")
     assert rh.completeness == "complete"
     assert manager.llm is root_llm
     assert root_llm.calls == 0  # root model never used by bound graph
+    # I2: terminal runs release their in-memory RunState.
+    assert "wf_route" not in service._runs
     # Every run built its own loop/llm and cost entry model matches binding.
-    state = service._runs["wf_route"]
     assert state.runner_error is None
     records = state.listener.records
     by_node = {rec["node_id"]: rec for rec in records.values()}
@@ -277,7 +279,7 @@ async def test_restricted_loop_mode_ceiling_whitelist_and_no_nested_spawn(tmp_pa
         input_roots=(tmp_path,),
         profile_dir=None,
         deployment_limits=DeliberationLimitsConfig(
-            max_participants=8, max_total_cost_usd=5.0, max_total_runs=10, max_wall_time_s=600, max_concurrent_deliberations=3
+            max_participants=8, max_total_cost_usd=5.0, max_total_runs=10, max_wall_time_s=7200, max_concurrent_deliberations=3
         ),
         models={
             "M_A": DeliberationModelConfig(key="M_A", provider="openai", model="gpt-4o-mini", family="family-a"),
@@ -438,6 +440,7 @@ async def test_read_side_isolation_for_bound_runs(tmp_path, builders):
         resolve_model=resolver,
         workflow_id="wf_read",
     )
+    sched = service._runs["wf_read"].scheduler
     await service.wait("wf_read")
     # Find restricted run records in the manager.
     runs = [run for session in manager._sessions.values() for run in session.runs]
@@ -469,7 +472,6 @@ async def test_read_side_isolation_for_bound_runs(tmp_path, builders):
             subagent_id=session.subagent_id, run_id=run.run_id, task=run.task
         )
     # Scheduler parent envelope and status contain safe summaries only.
-    sched = service._runs["wf_read"].scheduler
     for env in (sched.parent_envelope(), sched.status()):
         assert "RAW_ONLY_LIMITATION_MARKER" not in json.dumps(env)
         for node in env.get("nodes", []):
@@ -607,7 +609,7 @@ async def test_dynamic_n_layering_and_dry_run_has_no_side_effects(tmp_path, buil
             max_participants=12,
             max_total_cost_usd=10.0,
             max_total_runs=20,
-            max_wall_time_s=900,
+            max_wall_time_s=7200,
             max_concurrent_deliberations=3,
         ),
         models=max_models,
@@ -704,7 +706,7 @@ def test_request_and_limit_validation_failures_are_structured(tmp_path, builders
             max_participants=8,
             max_total_cost_usd=None,
             max_total_runs=10,
-            max_wall_time_s=600,
+            max_wall_time_s=7200,
             max_concurrent_deliberations=3,
         ),
     )
@@ -745,13 +747,14 @@ async def test_batch_deadline_cancels_pending_arms_with_exact_reason(tmp_path, b
         resolve_model=Resolver(factory),
         workflow_id="wf_deadline",
     )
+    sched = service._runs["wf_deadline"].scheduler
     rh = await service.wait("wf_deadline")
     elapsed = time.monotonic() - started
     assert elapsed < 3.0
     assert rh.completeness in ("partial", "insufficient")
     assert rh.completeness != "cancelled"
     state = service.store.read_artifact_json("wf_deadline", "delib.decisions")
-    plan_nodes = service._runs["wf_deadline"].scheduler.status()["nodes"]
+    plan_nodes = sched.status()["nodes"]
     pending_arms = [n for n in plan_nodes if n["id"] in ("p1", "p2")]
     assert pending_arms
     # No pending/blocked arm with a generic cancellation fallback reason.
@@ -858,8 +861,9 @@ async def test_idempotent_finalize_and_event_counts(tmp_path, builders):
     service = DeliberationService.from_config(builders.config(tmp_path), workspace=tmp_path)
     resolver, _ = _resolver()
     service.start(_code_request(bundle_name), resolve_model=resolver, workflow_id="wf_idem")
-    rh = await service.wait("wf_idem")
     state = service._runs["wf_idem"]
+    rh = await service.wait("wf_idem")
+    assert "wf_idem" not in service._runs
     manifest_before = service.store.read_artifact_json("wf_idem", "delib.manifest")
     events_before = len(service.store.workflow_store("wf_idem").read_events())
     result = finalize(
