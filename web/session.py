@@ -1951,6 +1951,20 @@ class SessionManager:
             sandbox=sandbox,
             cost_ledger=self.cost_ledger,
         )
+        if kind == KIND_CHAT:
+            try:
+                from agent.tools.builtin.deliberation import (
+                    attach_deliberation_tools_if_enabled,
+                )
+
+                attach_deliberation_tools_if_enabled(
+                    registry,
+                    config=self.config,
+                    manager=subagent_manager,
+                    workspace_root=session_workspace,
+                )
+            except Exception:  # noqa: BLE001 - entry default off; never break session
+                logger.debug("deliberation tools were not attached", exc_info=True)
         skill_runtime = SkillRuntime.from_roots(self.config.skills.roots)
 
         agent = AgentLoop(

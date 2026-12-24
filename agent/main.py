@@ -118,8 +118,7 @@ def build_llm(
             llm.enable_context_management = config.reasoning.context_management
             llm.enable_thinking_binding_controls = config.reasoning.thinking_binding_controls
         return llm
-    else:
-        # openai (default)
+    elif provider == "openai":
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             typer.echo("Error: OPENAI_API_KEY not set", err=True)
@@ -128,6 +127,9 @@ def build_llm(
         llm = OpenAILLM(api_key=api_key, base_url=base_url, **kwargs)
         llm.stream = _streaming_enabled()
         return llm
+    else:
+        typer.echo(f"Error: Unknown provider: {provider}", err=True)
+        raise SystemExit(1)
 
 
 def _streaming_enabled() -> bool:
@@ -311,6 +313,19 @@ def _build_agent_core(
         cost_ledger=cost_ledger,
         sandbox=sandbox,
     )
+    # Main-session-only deliberation tools: deployment/owner must explicitly
+    # enable them; ordinary/restricted subagents never receive these tools.
+    try:
+        from agent.tools.builtin.deliberation import attach_deliberation_tools_if_enabled
+
+        attach_deliberation_tools_if_enabled(
+            registry,
+            config=config,
+            manager=subagent_manager,
+            workspace_root=workspace_policy.workspace_root,
+        )
+    except Exception:  # noqa: BLE001 - entry disabled by default; don't break main loop
+        logger.debug("deliberation tools were not attached", exc_info=True)
     skill_runtime = SkillRuntime.from_roots(config.skills.roots)
 
     background_manager = BackgroundTaskManager(sandbox=sandbox)
@@ -701,6 +716,16 @@ def web(
     from web.debug_hook import debug_enabled
 
     config = _load_cli_config(config_path, mode=mode)
+    if host and getattr(config, "deliberation", None) is not None:
+        import dataclasses as _dataclasses
+
+        config = _dataclasses.replace(
+            config,
+            deliberation=_dataclasses.replace(
+                config.deliberation,
+                web=_dataclasses.replace(config.deliberation.web, host=host),
+            ),
+        )
     workspace_root = _resolve_workspace(workspace)
     normalized_mode = config.agent.default_mode.value
     debug_status = "enabled" if debug_enabled() else "disabled"
@@ -1385,6 +1410,337 @@ def benchmark_gate(
     typer.echo(verdict.report())
     if not verdict.ok:
         raise SystemExit(2)
+
+
+# ---------------------------------------------------------------------------
+# Deliberation (issue #357 P1) — read-only discussion / conclusion formation
+# ---------------------------------------------------------------------------
+
+deliberate_app = typer.Typer(
+    help="多 Agent 审议（只读快照 + 受信证据，不自动改代码/评论/合并 PR）"
+)
+app.add_typer(deliberate_app, name="deliberate")
+
+
+def _build_deliberation_service(
+    *,
+    app_config: Optional[Path],
+    workspace: Optional[str],
+    state_root: Optional[str],
+):
+    from agent.deliberation.runtime.scope import build_scope_from_config
+    from agent.deliberation.runtime.service import DeliberationService
+
+    try:
+        config = load_config(config_path=app_config)
+    except ConfigError as exc:
+        from agent.deliberation.runtime.errors import DeliberationError
+
+        raise DeliberationError("invalid_config", str(exc), exit_code=2) from exc
+    raw_ws = Path(workspace).expanduser() if workspace else Path.cwd()
+    if not raw_ws.is_absolute():
+        raw_ws = (Path.cwd() / raw_ws).resolve()
+    if not raw_ws.exists() or not raw_ws.is_dir():
+        from agent.deliberation.runtime.errors import DeliberationError
+
+        raise DeliberationError(
+            "workspace_not_found", f"workspace is not a directory: {raw_ws}", exit_code=2
+        )
+    scope = build_scope_from_config(
+        config, workspace=raw_ws, state_root=state_root
+    )
+    return DeliberationService(scope=scope, config=config)
+
+
+def _echo_deliberation_error(exc, *, as_json: bool = False) -> None:
+    from agent.deliberation.runtime.cli_helpers import error_code_for_exception, format_error
+
+    typer.echo(format_error(exc, as_json=as_json), err=True)
+    raise typer.Exit(code=error_code_for_exception(exc))
+
+
+@deliberate_app.command("list-profiles")
+def deliberate_list_profiles(
+    app_config: Optional[Path] = typer.Option(None, "--app-config", help="asterwynd 部署配置路径"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区（默认当前目录）"),
+    state_root: Optional[str] = typer.Option(None, "--state-root", help="受管状态根（可选）"),
+):
+    """列出可用审议 profile（内置 + 部署 profile_dir）。"""
+    import json as _json
+    from agent.deliberation.runtime.errors import DeliberationError
+
+    try:
+        service = _build_deliberation_service(
+            app_config=app_config, workspace=workspace, state_root=state_root
+        )
+        profiles = service.list_profiles()
+    except DeliberationError as exc:
+        _echo_deliberation_error(exc, as_json=False)
+    typer.echo(_json.dumps({"profiles": profiles}, ensure_ascii=False, sort_keys=True, indent=2))
+
+
+@deliberate_app.command("run")
+def deliberate_run(
+    config: Path = typer.Option(..., "--config", help="审议请求 YAML/JSON（profile + input + participants 等）"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅校验/预演，不调用模型、不落盘运行产物"),
+    as_json: bool = typer.Option(False, "--json", help="输出机器可读 JSON"),
+    app_config: Optional[Path] = typer.Option(None, "--app-config", help="asterwynd 部署配置路径"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区（默认当前目录，可相对路径）"),
+    state_root: Optional[str] = typer.Option(None, "--state-root", help="受管状态根（覆盖部署默认）"),
+    workflow_id: Optional[str] = typer.Option(None, "--workflow-id", help="受信调用方指定 workflow_id（测试/集成用）"),
+):
+    """启动一次审议并等待无模型结算；退出码 0/3/4/130 区分完整性，0 不表示审阅通过。"""
+    import asyncio
+    import json as _json
+    from agent.deliberation.runtime.cli_helpers import (
+        error_code_for_exception,
+        exit_code_for_completeness,
+        format_error,
+    )
+    from agent.deliberation.runtime.errors import DeliberationError
+    from agent.deliberation.runtime.request import load_request_file
+
+    try:
+        service = _build_deliberation_service(
+            app_config=app_config, workspace=workspace, state_root=state_root
+        )
+        # --config is a trusted local operator path; request-embedded
+        # input.bundle remains confined to deployment input_roots.
+        request = load_request_file(config)
+        if dry_run:
+            info = service.dry_run(request)
+            typer.echo(
+                _json.dumps(info, ensure_ascii=False, sort_keys=True, indent=2)
+                if as_json
+                else _json.dumps(info, ensure_ascii=False, sort_keys=True, indent=2)
+            )
+            raise typer.Exit(code=0)
+        async def _run():
+            handle = service.start(request, workflow_id=workflow_id)
+            try:
+                report_handle = await service.wait(handle.workflow_id)
+            finally:
+                await service.shutdown()
+            return handle, report_handle
+
+        handle, report_handle = asyncio.run(_run())
+        try:
+            detail = service.detail(report_handle.workflow_id)
+        except Exception:  # noqa: BLE001
+            detail = {}
+        payload = dict(report_handle.to_dict())
+        payload["deliberation_id"] = report_handle.workflow_id
+        payload["denominators"] = detail.get("denominators")
+        payload["accounting_status"] = detail.get("accounting_status")
+        if as_json:
+            typer.echo(_json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            typer.echo(
+                f"deliberation {payload['workflow_id']} {payload['completeness']} "
+                f"(workflow_status={payload['workflow_status']}) "
+                f"denominators={payload.get('denominators')}"
+            )
+            typer.echo(f"report_ref: {payload.get('report_ref')}")
+            typer.echo(f"manifest_ref: {payload.get('manifest_ref')}")
+        code = exit_code_for_completeness(report_handle.completeness)
+        raise typer.Exit(code=code)
+    except DeliberationError as exc:
+        _echo_deliberation_error(exc, as_json=as_json)
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        err = DeliberationError("internal_error", f"{type(exc).__name__}: {exc}", exit_code=4)
+        _echo_deliberation_error(err, as_json=as_json)
+
+
+@deliberate_app.command("show")
+def deliberate_show(
+    deliberation_id: str = typer.Argument(..., help="deliberation_id（一期等于 workflow_id）"),
+    view: str = typer.Option("report", "--view", help="report|conclusions|conflicts|evidence|cost|trace|assertion"),
+    section: Optional[str] = typer.Option(None, "--section", help="按 disposition/matter/来源层等筛选"),
+    conclusion: Optional[str] = typer.Option(None, "--conclusion", help="按结论 ID 过滤"),
+    evidence_id: Optional[str] = typer.Option(None, "--evidence", help="按证据 ID 过滤"),
+    offset: int = typer.Option(0, "--offset", help="分页 offset"),
+    limit: int = typer.Option(4000, "--limit", help="分页字符/条目上限"),
+    format: str = typer.Option("json", "--format", help="json|markdown（markdown 仅 report view）"),
+    app_config: Optional[Path] = typer.Option(None, "--app-config", help="asterwynd 部署配置路径"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区（默认当前目录）"),
+    state_root: Optional[str] = typer.Option(None, "--state-root", help="受管状态根"),
+):
+    """读取落盘报告 / 证据 / 冲突 / trace / 成本（跨进程安全投影）。"""
+    import json as _json
+    from agent.deliberation.runtime.cli_helpers import exit_code_for_completeness
+    from agent.deliberation.runtime.errors import DeliberationError
+    from agent.deliberation.runtime.views import sanitize_external
+
+    try:
+        if format not in ("json", "markdown"):
+            raise DeliberationError(
+                "invalid_view_option", "--format must be json|markdown", exit_code=2
+            )
+        if format == "markdown" and view != "report":
+            raise DeliberationError(
+                "invalid_view_option", "--format markdown is only supported for --view report", exit_code=2
+            )
+        service = _build_deliberation_service(
+            app_config=app_config, workspace=workspace, state_root=state_root
+        )
+        if format == "markdown" and view == "report":
+            state = service.detail(deliberation_id)
+            report_stored = service.store.read_artifact_json(deliberation_id, "delib.report")
+            if not isinstance(report_stored, dict):
+                raise DeliberationError(
+                    "report_not_available",
+                    f"delib.report.md is not available for {deliberation_id!r}",
+                    exit_code=4,
+                )
+            from agent.deliberation.runtime.report_md import render_report_markdown
+            from agent.deliberation.runtime.views import apply_report_revocations
+
+            revocations = service.store.read_artifact_json(
+                deliberation_id, "delib.group_revocations"
+            )
+            report_stored, _decisions = apply_report_revocations(
+                report_stored,
+                service.store.read_artifact_json(deliberation_id, "delib.decisions"),
+                revocations,
+            )
+            text = render_report_markdown(
+                sanitize_external(report_stored),
+                decisions=None,
+                accounting=report_stored.get("accounting_status"),
+                workflow_status=state.get("workflow_status"),
+            )
+            typer.echo(text)
+            completeness = state.get("completeness")
+            raise typer.Exit(code=exit_code_for_completeness(completeness))
+        if view == "report" and conclusion:
+            # Report view with conclusion filter is not meaningful; guide to conclusions.
+            raise DeliberationError(
+                "invalid_view_option", "--conclusion requires --view conclusions|trace|assertion", exit_code=2
+            )
+        data = service.report_view(
+            deliberation_id,
+            view=view,
+            offset=offset,
+            limit=limit,
+            section=section,
+            conclusion_id=conclusion,
+            evidence_id=evidence_id,
+        )
+        typer.echo(_json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2))
+        state = service.detail(deliberation_id)
+        completeness = state.get("completeness") if state.get("published") else state.get("status")
+        raise typer.Exit(code=exit_code_for_completeness(completeness))
+    except DeliberationError as exc:
+        # If the deliberation exists but is running, show detail rather than a
+        # raw error; still distinguish non-complete status with exit code 4.
+        if exc.code == "not_terminal":
+            try:
+                detail = service.detail(deliberation_id)
+                typer.echo(_json.dumps(detail, ensure_ascii=False, sort_keys=True, indent=2))
+                raise typer.Exit(code=4)
+            except typer.Exit:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+        _echo_deliberation_error(exc, as_json=(format == "json"))
+    except typer.Exit:
+        raise
+
+
+@deliberate_app.command("revoke")
+def deliberate_revoke(
+    deliberation_id: str = typer.Argument(..., help="deliberation_id（一期等于 workflow_id）"),
+    group_id: str = typer.Argument(..., help="可撤销 DisplayGroup id"),
+    reason: Optional[str] = typer.Option(None, "--reason", help="撤销理由（仅展示层）"),
+    as_json: bool = typer.Option(False, "--json", help="输出机器可读 JSON"),
+    app_config: Optional[Path] = typer.Option(None, "--app-config", help="asterwynd 部署配置路径"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="工作区（默认当前目录）"),
+    state_root: Optional[str] = typer.Option(None, "--state-root", help="受管状态根"),
+):
+    """撤销一个可撤销展示分组（仅展示层，不改核验/结论/原件）。"""
+    import json as _json
+    from agent.deliberation.runtime.errors import DeliberationError
+
+    try:
+        service = _build_deliberation_service(
+            app_config=app_config, workspace=workspace, state_root=state_root
+        )
+        result = service.revoke_group(deliberation_id, group_id, reason=reason)
+        if as_json:
+            typer.echo(_json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            typer.echo(
+                f"revoked group {result['group_id']} in deliberation {result['workflow_id']} "
+                f"(display-only; verification unchanged)"
+            )
+        raise typer.Exit(code=0)
+    except DeliberationError as exc:
+        _echo_deliberation_error(exc, as_json=as_json)
+    except typer.Exit:
+        raise
+
+
+@deliberate_app.command("replay")
+def deliberate_replay(
+    bundle: Path = typer.Option(..., "--bundle", help="冻结回放包 JSON（离线、无模型）"),
+    out: Optional[Path] = typer.Option(None, "--out", help="派生报告输出路径（可选）"),
+    format: str = typer.Option("json", "--format", help="json|markdown"),
+    profile_dir: Optional[Path] = typer.Option(None, "--profile-dir", help="额外可信 profile 目录（用于自定义 profile 离线校验）"),
+):
+    """离线回放一个冻结 ReplayBundle；不补跑模型、不发布为原运行结果。"""
+    import json as _json
+    from agent.deliberation.runtime.cli_helpers import (
+        exit_code_for_completeness,
+        load_replay_bundle,
+        replay_to_report,
+        write_replay_output,
+    )
+    from agent.deliberation.runtime.errors import DeliberationError
+
+    try:
+        if format not in ("json", "markdown"):
+            raise DeliberationError(
+                "invalid_view_option", "--format must be json|markdown", exit_code=2
+            )
+        parsed = load_replay_bundle(bundle)
+        report = replay_to_report(parsed, profile_dir=profile_dir)
+        written = write_replay_output(report, out, format=format)
+        if format == "markdown":
+            from agent.deliberation.runtime.report_md import render_report_markdown
+            from agent.deliberation.runtime.views import sanitize_external
+
+            text = render_report_markdown(
+                sanitize_external(report),
+                decisions=None,
+                accounting=report.get("accounting_status"),
+            )
+        else:
+            text = _json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2)
+        if out is None or written is None:
+            typer.echo(text)
+        else:
+            typer.echo(
+                _json.dumps(
+                    {
+                        "ok": True,
+                        "out": written,
+                        "completeness": report.get("completeness"),
+                        "offline_replay": report.get("offline_replay"),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+        raise typer.Exit(code=exit_code_for_completeness(report.get("completeness")))
+    except DeliberationError as exc:
+        _echo_deliberation_error(exc, as_json=(format == "json"))
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        err = DeliberationError("internal_error", f"{type(exc).__name__}: {exc}", exit_code=4)
+        _echo_deliberation_error(err, as_json=(format == "json"))
 
 
 session_app = typer.Typer(help="会话管理")

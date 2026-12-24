@@ -1,0 +1,36 @@
+schema_version: deliberation.profile.v1
+id: document_review
+version: "1.0.0"
+description: 逐条核查文档与给定规范的一致性（仅配置 + 通用检查器/模板样例）
+input_adapter: text_bundle_v1
+input_schema: text_bundle_v1
+roles: [consistency_reader, coverage_reader]
+analyst_role: generic_critic
+output_schema: claims_v1
+object_ref_schema: text_span_v1
+object_text_reader: text_span_reader_v1
+search_scope: text_search_scope_v1
+object_kinds: [paragraph, requirement, criterion]
+categories: [omission, contradiction, other]
+criteria: [explicit_requirements]
+impact_scale: [high, medium, low]
+dispositions: [must_fix, suggest_fix, human_decision, verified_ignorable, pending_verification]
+evidence_capabilities: [exact_excerpt, criteria_read]
+verification_rules: [exact_quote, required_literal]
+conflict_rules: [same_target_condition_opposite_stance_candidate]
+report_template: generic_decision_v1
+role_prompts:
+  consistency_reader: generic.participant.v1
+  coverage_reader: generic.participant.v1
+  generic_critic: generic.analyst.v1
+analyst_prompt: generic.analyst.v1
+defaults:
+  participants: 2
+  debate: false
+limits:
+  max_claims: 12
+  max_evidence_requests: 4
+  max_output_bytes: 65536
+  max_links: 24
+  max_group_members: 64
+decision_policy: evidence_first_v1

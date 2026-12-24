@@ -482,7 +482,7 @@ class SupervisorService:
                 }
         resolver = ArtifactResolver(
             self.workspace_root,
-            workflow_store=lambda wid: self.subagent_manager.workflow_store(wid),
+            workflow_store=lambda wid: self.subagent_manager.workflow_store(wid, create=False),
         )
         try:
             return resolver.read(ref, offset=offset, limit=limit)

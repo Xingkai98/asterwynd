@@ -46,6 +46,7 @@
 - **Personal Agent v1（Super-agent S2）**：持久 Bot 身份/会话/home 记忆 + 复用 `RoomLog` 的 Thread 元数据（goal/gate/budget.used/dedupe/subscriber_mode，只存摘要与 ref）+ 每请求构造的 `read_only` Supervisor Router（恰好 9 工具白名单、`supervisor.router_model`、不落 `router_state.json`）+ 复用 `SubAgentManager` 的单 Worker（忙时写有界 inbox、iteration 顶部 drain、`Message.source` 区分注入来源）+ Worker 结果 ≤100 字摘要 + trace 链接回写 Thread（详情走 `result_ref`）；Fast Path 覆盖 thread 命中/规则路由/去重/自激抑制/排队，CLI `asterwynd supervisor` 与 `/api/supervisor/*` 可用，默认 `supervisor.enabled=false` 回退。
 - **只读 Trigger（Super-agent S3）**：`agent/triggers/` 只读事件框架（bus/filter/有界队列/证据）+ `cron`（5 字段 UTC 表达式或 `every_seconds`，错过分钟补发 + pending ack/retry）与 `fs`（快照 diff + 单调变更序号 dedupe + 扫描错误保留 + SupervisorService 共享挂载的 Write/Edit self-write 抑制、跨进程持久化、事件证据）源，`benchmark/ci/im` 仅保留未实现接口；事件以 `Message(source="trigger")` 走 S2 Fast Path（thread/规则映射，不调 Router）或 Slow Path Router，支持 `(source, dedupe_key)` 去重、`actor_run_id` 自激抑制、Worker inbox 排队与下一轮 iteration 顶部注入；非 daemon 入口 `asterwynd supervisor triggers list|run-once`，`triggers.enabled` 默认 false 回退。
 - **Web UI Bots Tab（Supervisor v1 前端，紧凑版 v2）**：顶部导航新增 Bots Tab；桌面三栏（Bot 列表/新建 + Triggers 只读面板与 Run once；紧凑逐行 Chat transcript + Threads；右栏只读证据抽屉 Overview/Memory/Cost/Triggers/Trace）与 `<960px` 单栏折叠；复用 `/api/supervisor/*` 并补只读证据接口（`cost` / `triggers/status` + `triggers/run-once` / `traces` 列表与详情）、Thread `route` 与 Bot/Thread 活动派生字段；`message_queued` 显示「已排队 · 位置 N」、`queue_full` 保留输入，支持 inbox 提升后续 run 的轮询收敛。
+- **多 Agent 审议（Deliberation，issue #357 P1）**：`agent/deliberation/` 纯核心离线回放（严格契约、断言准入、证据分层/一次方向映射、议题/可撤销分组/冲突与少数派/待决/报告）；内置 `code_review`、`solution_design` 与仅配置样例 `document_review`；复用 Workflow DSL 的 `RunBinding`/受信 collect/受限只读 loop/逐 run 模型路由/预算预留/零隐藏聚合/受限写点与读取侧隔离/统一状态根，无模型 `finalize` 从 `CostLedger.entries()` 实际统计成本并阻断 `accounting_incomplete`；离线回放对外部 bundle 自报 `trusted_checker`/`verified_material` 观察按未核验来源 fail-closed 降级为 `user_supplied` 仅线索层级（不产生 `confirmed`/`must_fix`/`suggest_fix`，报告标注 `offline_replay` 未核验来源）；CLI `asterwynd deliberate run|show|list-profiles|replay`、主会话专属 Agent 工具与 Web `Deliberation` 标签页/API/WS 三入口共享服务与只读安全投影，默认关闭、不自动改代码或合并 PR。详见 [docs/deliberation.md](./docs/deliberation.md)。
 
 <p align="center">
   <img src="./docs/assets/readme/workflow-orchestration.svg" alt="Workflow 编排：声明 → 调度 → 预算/账本/可见" width="1000" />
@@ -174,6 +175,10 @@ cp .env.example .env
 uv run asterwynd run "Hello"          # CLI 单轮
 uv run asterwynd                       # CLI 交互模式
 uv run asterwynd web --port 8000       # Web UI
+uv run asterwynd deliberate list-profiles --app-config configs/deliberation/deployment.example.yaml
+uv run asterwynd deliberate run --config configs/deliberation/code-review.example.yaml \
+  --app-config configs/deliberation/deployment.example.yaml --workspace . --dry-run
+# 自包含输入 fixture：configs/deliberation/inputs/{pr-42.json,issue-357.json}
 uv run pytest -q                       # 跑测试
 
 # 本地 benchmark（fake runner smoke，确定性）

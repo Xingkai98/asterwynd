@@ -163,6 +163,7 @@ class AnthropicLLM(BaseLLM):
         messages: list[Message],
         tools: Optional[list[dict]] = None,
         model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         resolved_model = model or self.model
         mode = vision_mode(resolved_model)
@@ -170,7 +171,9 @@ class AnthropicLLM(BaseLLM):
         try_vision = mode == "try_vision" and has_images
         force_vision = try_vision or mode == "vision"
 
-        payload = self._build_payload(messages, tools, model, force_vision=force_vision)
+        payload = self._build_payload(
+            messages, tools, model, force_vision=force_vision, max_tokens=max_tokens
+        )
         try:
             if self.stream:
                 return await self._chat_stream(payload)
@@ -189,7 +192,9 @@ class AnthropicLLM(BaseLLM):
                 )
                 _reasoning_disabled.set(True)
                 payload = self._strip_cache_control(payload) if self._payload_has_cache_control(payload) else payload
-                payload = self._build_payload(messages, tools, model, force_vision=force_vision)
+                payload = self._build_payload(
+                    messages, tools, model, force_vision=force_vision, max_tokens=max_tokens
+                )
                 if self.stream:
                     return await self._chat_stream(payload)
                 else:
@@ -209,7 +214,9 @@ class AnthropicLLM(BaseLLM):
                 "First attempt with images failed (400) for model=%s, retrying without images",
                 resolved_model,
             )
-            payload = self._build_payload(messages, tools, model, force_vision=False)
+            payload = self._build_payload(
+                messages, tools, model, force_vision=False, max_tokens=max_tokens
+            )
             if self.stream:
                 return await self._chat_stream(payload)
             else:
@@ -241,6 +248,7 @@ class AnthropicLLM(BaseLLM):
         tools: Optional[list[dict]] = None,
         model: Optional[str] = None,
         force_vision: bool = True,
+        max_tokens: Optional[int] = None,
     ) -> dict:
         # 转换消息格式（流式/非流式共用）
         anthropic_messages = []
@@ -303,7 +311,7 @@ class AnthropicLLM(BaseLLM):
         payload: dict = {
             "model": resolved_model,
             "messages": anthropic_messages,
-            "max_tokens": self.max_tokens,
+            "max_tokens": int(max_tokens) if max_tokens is not None else self.max_tokens,
         }
         if system_content:
             payload["system"] = system_content

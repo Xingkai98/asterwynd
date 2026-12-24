@@ -19,7 +19,7 @@ _logger = logging.getLogger("asterwynd.cost_tracker")
 # Cache read = 0.1x fresh input, cache write = 1.25x fresh input (5-minute TTL),
 # matching Anthropic prompt-caching economics. deepseek-v4-flash is a
 # self-hosted near-zero-cost tier (all zeros -> reported as $0.00, not billed).
-PRICING_TABLE_VERSION = "2026-08-17"
+PRICING_TABLE_VERSION = "2026-12-24"
 
 MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
     "gpt-4o": (2.50, 0.25, 3.125, 10.00),
@@ -38,6 +38,10 @@ MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-haiku-4-5": (1.00, 0.10, 1.25, 5.00),
     "deepseek-chat": (0.27, 0.027, 0.3375, 1.10),
     "deepseek-reasoner": (0.55, 0.055, 0.6875, 2.19),
+    # Approximate public DeepSeek V4 API list prices aligned to the chat/reasoner
+    # tiers; used for cost accounting until invoices confirm exact rates.
+    "deepseek-flash": (0.27, 0.027, 0.3375, 1.10),
+    "deepseek-v4-pro": (0.55, 0.055, 0.6875, 2.19),
     "deepseek-v4-flash": (0.0, 0.0, 0.0, 0.0),
 }
 
@@ -356,6 +360,9 @@ class CostLedger:
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
         ts: str | None = None,
+        run_id: str | None = None,
+        participant_id: str | None = None,
+        usage_missing: bool = False,
     ) -> None:
         cost = compute_cost(model, input_tokens, output_tokens)
         # 四维归因的 cost 走 cache-aware 四档定价（Q12：否则 by_node/by_edge 与
@@ -380,6 +387,10 @@ class CostLedger:
             "node_id": node_id,
             "depth": depth,
             "edge": edge,
+            "run_id": run_id,
+            "participant_id": participant_id,
+            "usage_missing": bool(usage_missing),
+            "estimated": (not estimate.known) or bool(usage_missing),
             "ts": ts if ts is not None else self._now_datetime().isoformat(),
         }
         self._entries.append(entry)
@@ -713,6 +724,55 @@ class CostLedger:
         if active_day != day_key:
             return False
         return True
+
+    def entries(
+        self,
+        *,
+        workflow_id: str | None = None,
+        session_prefix: str | None = None,
+        phase: str | None = None,
+        workflow_id_is_none: bool | None = None,
+    ) -> list[dict]:
+        """Read-only detailed entries query (cache/usage/estimation fields intact)."""
+        self._refresh_from_disk()
+        result: list[dict] = []
+        for entry in self._entries:
+            if workflow_id is not None and entry.get("workflow_id") != workflow_id:
+                continue
+            if session_prefix is not None and not str(entry.get("session_id") or "").startswith(session_prefix):
+                continue
+            if phase is not None and entry.get("phase") != phase:
+                continue
+            if workflow_id_is_none is True and entry.get("workflow_id") is not None:
+                continue
+            if workflow_id_is_none is False and entry.get("workflow_id") is None:
+                continue
+            result.append(
+                {
+                    "model": entry.get("model"),
+                    "input_tokens": entry.get("input_tokens"),
+                    "output_tokens": entry.get("output_tokens"),
+                    "cache_read_tokens": entry.get("cache_read_tokens", 0),
+                    "cache_write_tokens": entry.get("cache_write_tokens", 0),
+                    "cost_known": bool(entry.get("cost_known", True)),
+                    "estimated": bool(entry.get("estimated", not entry.get("cost_known", True))),
+                    "usage_missing": bool(entry.get("usage_missing", False)),
+                    "cost": entry.get("cost"),
+                    "cost_cached": entry.get("cost_cached"),
+                    "session_id": entry.get("session_id"),
+                    "phase": entry.get("phase"),
+                    "tool_name": entry.get("tool_name"),
+                    "workflow_id": entry.get("workflow_id"),
+                    "node_id": entry.get("node_id"),
+                    "depth": entry.get("depth"),
+                    "edge": entry.get("edge"),
+                    "run_id": entry.get("run_id"),
+                    "participant_id": entry.get("participant_id"),
+                    "ts": entry.get("ts"),
+                    "seq": entry.get("seq"),
+                }
+            )
+        return result
 
     def bill(self, *, workflow_id: str | None = None) -> dict:
         """Return per-dimension aggregation.

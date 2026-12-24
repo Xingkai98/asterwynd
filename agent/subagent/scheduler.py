@@ -44,7 +44,7 @@ from agent.subagent.aggregation import (
     WorkflowAggregator,
     _distances_from_leaf,
 )
-from agent.context.summarizer import LLMSummarizer, Summarizer
+from agent.context.summarizer import LLMSummarizer, Summarizer, TruncationSummarizer
 from agent.subagent.bus import MessageBus
 from agent.subagent.context import (
     reset_bus,
@@ -68,6 +68,16 @@ from agent.subagent.workflow import (
     parse_route_ref,
 )
 from agent.subagent.workflow_budget import WorkflowBudget, WorkflowBudgetExceeded
+from agent.subagent.binding import (
+    CLOSED_ROUTE_LABELS,
+    ROUTE_STOP_LABEL,
+    BoundCollectHandler,
+    CollectInputs,
+    CollectResult,
+    ExpectedNode,
+    RunBinding,
+    RunInput,
+)
 from agent.subagent.workflow_store import WorkflowStore
 from agent.cost_tracker import DailyBudgetExceeded
 from agent.trace_recorder import count_failures
@@ -495,10 +505,32 @@ class WorkflowScheduler:
         bus: MessageBus | None = None,
         workflow_id: str | None = None,
         limit_ceiling: Mapping[str, int] | None = None,
+        bound: bool = False,
+        bindings: Mapping[str, RunBinding] | None = None,
+        collect_handlers: Mapping[str, BoundCollectHandler] | None = None,
+        expected_nodes: tuple[ExpectedNode, ...] | list[ExpectedNode] | None = None,
+        budget_config: object | None = None,
+        max_active_override: int | None = None,
+        dispatch_capacity_override: int | None = None,
     ) -> None:
         self.manager = manager
+        self._max_active_override = (
+            int(max_active_override) if max_active_override is not None else None
+        )
+        self._dispatch_capacity_override = (
+            int(dispatch_capacity_override)
+            if dispatch_capacity_override is not None
+            else None
+        )
         self.workflow_id = workflow_id or f"wf_{uuid.uuid4().hex[:8]}"
         self.bus = bus
+        self._bound = bool(bound)
+        self._bindings: dict[str, RunBinding] = dict(bindings or {})
+        self._collect_handlers: dict[str, BoundCollectHandler] = dict(
+            collect_handlers or {}
+        )
+        self._expected_nodes = tuple(expected_nodes or ())
+        self._budget_config_override = budget_config
         #: 结构闸的**读取处上限**（change ``workflow-asset-persistence``，Q8 方案 C）。
         #: 只有资产加载路径会传它（Q2=A：模型当轮声明路径行为逐字不变）。钳制不改写
         #: ``WorkflowSpec``，只在读取处取 ``min(declared, ceiling)``——这样
@@ -522,9 +554,17 @@ class WorkflowScheduler:
         self._root_result_ref: str | None = None
         #: workflow 级汇聚器（D5）：复用 summarizer 抽象做 bounded formatter。
         #: LLM 可用时用它做语义压缩，否则退回 TruncationSummarizer（仍有界）。
-        self._aggregator = WorkflowAggregator(
-            summarizer=self._build_summarizer()
-        )
+        if self._bound:
+            # Bound graphs never construct an LLMSummarizer: aggregate nodes are
+            # trusted no-model collect handlers and the fallback aggregator is
+            # explicitly truncation-only.
+            self._aggregator = WorkflowAggregator(
+                summarizer=TruncationSummarizer()
+            )
+        else:
+            self._aggregator = WorkflowAggregator(
+                summarizer=self._build_summarizer()
+            )
         self._cancelled = False
         self._cancel_event = asyncio.Event()
         self._progress = asyncio.Event()
@@ -580,8 +620,13 @@ class WorkflowScheduler:
         self._accepting = True
         #: 节点任务里抛出的图级闸门异常，由主循环冒泡成 envelope 诊断
         self._fatal_error: GraphRecursionError | None = None
+        self._persistence_error: Exception | None = None
         self._diagnostics: dict[str, Any] = {}
         self._cost_before = 0.0
+        if self._bound:
+            summarizer = self._aggregator.summarizer
+            if getattr(summarizer, "name", "") == "llm" or type(summarizer).__name__ == "LLMSummarizer":
+                raise RuntimeError("bound scheduler must not use an LLM summarizer")
         #: workflow 级四维度预算账本（D1/Q6 方案 B）：loop 层每次 LLM 调用累加
         #: token/cost，调度器在派发前预扣 runs 维度。``_budget_stop`` 是超限后的
         #: **粘性** stop_new 标志（D2）——``_accepting`` 今天不 gate 派发（决策 2），
@@ -643,10 +688,85 @@ class WorkflowScheduler:
         """Attach the parsed spec before ``StartWorkflow`` drives the graph (D1)."""
         self._spec = value
         self._plan = self._build_plan(value)
+        self._validate_bound_graph()
         self._states = {node.id: NodeState(node=node) for node in self._plan.nodes}
         self._expanded_nodes = len(self._plan.nodes)
         self._projected_expanded_nodes = len(self._plan.nodes)
         self._charged_expansions = {}
+
+    def _validate_bound_graph(self) -> None:
+        if not self._bound:
+            return
+        plan = self._plan
+        if plan is None:
+            raise ValueError("bound graph plan is missing")
+        if plan.inserted_nodes:
+            raise ValueError(
+                "bound graph must not rely on automatic aggregate layers; "
+                "compile explicit trusted collect layers"
+            )
+        node_ids = {node.id for node in plan.nodes}
+        if set(self._bindings) != node_ids:
+            missing = sorted(node_ids - set(self._bindings))
+            extra = sorted(set(self._bindings) - node_ids)
+            raise ValueError(
+                f"bound graph node/binding mismatch; missing={missing}, extra={extra}"
+            )
+        expected_kind = {"subagent": "subagent", "aggregate": "collect", "route": "route"}
+        for node in plan.nodes:
+            binding = self._bindings[node.id]
+            if binding.node_id != node.id:
+                raise ValueError(
+                    f"binding {binding.binding_id!r} node_id mismatch for node {node.id!r}"
+                )
+            if node.kind not in expected_kind:
+                raise ValueError(f"bound graph node kind {node.kind!r} is not supported")
+            if binding.kind != expected_kind[node.kind]:
+                raise ValueError(
+                    f"node {node.id!r} kind {node.kind!r} requires binding kind "
+                    f"{expected_kind[node.kind]!r}, got {binding.kind!r}"
+                )
+            if node.kind == "subagent":
+                if node.max_tokens is not None:
+                    raise ValueError(
+                        f"bound subagent node {node.id!r} must not declare max_tokens; "
+                        "run budget comes from RunBinding.limits"
+                    )
+            if node.kind == "aggregate":
+                if node.strategy == "llm":
+                    raise ValueError(
+                        f"bound aggregate node {node.id!r} uses strategy=llm; "
+                        "explicit trusted collect required"
+                    )
+                if binding.kind != "collect" or not binding.collect_handler_id:
+                    raise ValueError(f"node {node.id!r} missing collect binding/handler id")
+                handler = self._collect_handlers.get(node.id)
+                if handler is None:
+                    raise ValueError(
+                        f"node {node.id!r} missing trusted collect handler "
+                        f"({binding.collect_handler_id}@{binding.collect_handler_version})"
+                    )
+                h_id = getattr(handler, "handler_id", None)
+                h_version = getattr(handler, "handler_version", None)
+                if h_id is not None and h_id != binding.collect_handler_id:
+                    raise ValueError(
+                        f"node {node.id!r} collect handler id mismatch: "
+                        f"{h_id!r} != {binding.collect_handler_id!r}"
+                    )
+                if h_version is not None and h_version != binding.collect_handler_version:
+                    raise ValueError(
+                        f"node {node.id!r} collect handler version mismatch: "
+                        f"{h_version!r} != {binding.collect_handler_version!r}"
+                    )
+        if len(plan.terminal) != 1:
+            raise ValueError("bound graph requires exactly one terminal node")
+        terminal = plan.node(plan.terminal[0])
+        if terminal.kind != "aggregate":
+            raise ValueError("bound graph terminal must be a trusted collect node")
+        if self._aggregator is not None:
+            summarizer = self._aggregator.summarizer
+            if getattr(summarizer, "name", "") == "llm" or type(summarizer).__name__ == "LLMSummarizer":
+                raise ValueError("bound graph aggregator must not be LLM-backed")
 
     def _build_plan(self, spec: WorkflowSpec) -> ExecutionPlan:
         """按 ``subagents.workflow.aggregation`` 配置构建执行计划（D2/D6/Q4）。"""
@@ -682,6 +802,8 @@ class WorkflowScheduler:
 
     def _build_summarizer(self) -> Summarizer | None:
         """有 LLM 时用 ``LLMSummarizer``，否则 ``None`` 让 aggregator 用截断兜底。"""
+        if self._bound:
+            return None
         llm = getattr(self.manager, "llm", None)
         if llm is None:
             return None
@@ -705,6 +827,18 @@ class WorkflowScheduler:
         if self._store is None:
             self._store = self.manager.workflow_store(self.workflow_id)
         return self._store
+
+    def release_bound_resources(self) -> None:
+        """Drop heavy bound-only references after a bound workflow is terminal.
+
+        Collect handlers close over the frozen snapshot/policy/components.  The
+        service releases them when the run settles (I2) while keeping the small
+        scheduler state available for safe status/GetWorkflow projections.
+        """
+        if not self._bound:
+            return
+        self._collect_handlers.clear()
+        self._bindings.clear()
 
     # -- 事件（D4：权威状态进事件日志，bus 只做低延迟广播） -----------------
 
@@ -779,18 +913,28 @@ class WorkflowScheduler:
             },
         )
 
-    def cancel(self) -> dict:
-        """Q8：立即返回「取消已提交」envelope（不 gather 等 in-flight 停下）。"""
+    def cancel(self, reason: str | None = None, *, include_pending: bool = False) -> dict:
+        """Q8：立即返回「取消已提交」envelope（不 gather 等 in-flight 停下）。
+
+        ``reason`` lets the deliberation service preserve distinct causes (user
+        cancellation vs ``cancelled: batch deadline``).  ``include_pending`` marks
+        still-pending nodes as cancelled with that exact reason instead of letting
+        teardown turn them into ``blocked`` with a generic message.
+        """
         self._cancelled = True
         self._accepting = False
         self._cancel_event.set()
+        cancel_reason = reason or "cancelled: workflow cancelled"
         for state in self._states.values():
             if state.status in ("queued", "started"):
                 # 取消必须是**立即**的（Q8：不 gather 等 in-flight 停下）：
                 # 这里同步标终态并取消底层 run，不等节点协程收尾。
                 asyncio.ensure_future(self._cancel_node(state))
                 state.status = "cancelled"
-                state.reason = state.reason or "cancelled: workflow cancelled"
+                state.reason = state.reason or cancel_reason
+            elif include_pending and state.status == "pending":
+                state.status = "cancelled"
+                state.reason = cancel_reason
         # ``_status`` 只在图**真的跑过**时才落终态：``started`` property 就是
         # ``_status != "declared"``，而 C5 的 record 采集 / 指标投影（以及重连补发）
         # 都拿它当「这张图是否运行过」的判据。``DeclareWorkflow`` 的调度器停在
@@ -821,6 +965,7 @@ class WorkflowScheduler:
         # 自动兜底在 parse 之后插入节点，所以执行计划（而非原 spec）是运行期权威
         # （grill 决策 6）；原始 spec 保持不变，其 spec_hash 仍是 replay 锚点。
         self._plan = self._build_plan(spec)
+        self._validate_bound_graph()
         self._states = {node.id: NodeState(node=node) for node in self._plan.nodes}
         self._expanded_nodes = len(self._plan.nodes)
         self._projected_expanded_nodes = len(self._plan.nodes)
@@ -829,7 +974,11 @@ class WorkflowScheduler:
         self._started_at = time.time()
         self._cost_before = self._ledger_total()
         # 四维度预算账本（D1）：一个 workflow run 一份，挂钟从创建起算（Q6）。
-        self._budget = WorkflowBudget(_budget_config(self.manager.config))
+        self._budget = WorkflowBudget(
+            self._budget_config_override
+            if self._budget_config_override is not None
+            else _budget_config(self.manager.config)
+        )
         self._budget_stop = False
         self._budget_dimension = None
         self._budget_projected_runs = None
@@ -1011,6 +1160,12 @@ class WorkflowScheduler:
                 # 「窗口内没有后续迁移」而丢。
                 self._drain_item_frame()
                 self._fire_best_effort_deadlines()
+                # Resolve route-unselected branches while the graph is still
+                # driving.  Teardown-only resolution left downstream joins
+                # (e.g. the deliberation `out` collect node) waiting forever on
+                # a pending branch that would only become `skipped` after the
+                # loop had already converged.
+                self._resolve_live_skipped_nodes()
                 ready = self._ready_nodes()
                 dispatched = 0
                 if ready:
@@ -1118,6 +1273,17 @@ class WorkflowScheduler:
         """
         self._raise_if_budget_exceeded(now=time.time())
 
+    def reserve_llm_call(self, *, tokens: int, cost_usd: float) -> str | None:
+        """Reserve worst-case in-flight budget for one bound LLM call."""
+        if self._budget is None:
+            return None
+        return self._budget.reserve_call(tokens=tokens, cost_usd=cost_usd)
+
+    def release_llm_call(self, reservation_id: str | None) -> None:
+        if self._budget is None:
+            return
+        self._budget.release_call(reservation_id)
+
     @staticmethod
     def _is_daily_budget_reason(reason: object) -> bool:
         text = str(reason or "")
@@ -1160,11 +1326,15 @@ class WorkflowScheduler:
         checker_affordable = getattr(manager, "check_dispatch_affordable", None)
         try:
             if callable(checker_affordable):
-                checker_affordable(
-                    self._dispatch_estimate_task(state.node),
+                kwargs = dict(
+                    task=self._dispatch_estimate_task(state.node),
                     mode=state.node.mode,
                     label=label,
                 )
+                binding = self._bindings.get(state.node.id) if self._bound else None
+                if binding is not None and self._callable_accepts_keyword(checker_affordable, "binding"):
+                    kwargs["binding"] = binding
+                checker_affordable(**kwargs)
                 return True
             ledger = getattr(manager, "cost_ledger", None)
             checker = getattr(ledger, "check_daily_budget", None)
@@ -1461,7 +1631,49 @@ class WorkflowScheduler:
             upstream = self._states.get(edge.source)
             if upstream is None or upstream.status not in TERMINAL_NODE_STATUSES:
                 return False
+            # A skipped branch is a benign terminal only for joins: a collect
+            # aggregate (such as deliberation `out`) may continue after a
+            # route-unselected arm was skipped.  Non-aggregate consumers must
+            # still treat a skipped data dependency as missing input (they
+            # remain pending/blocked rather than running on absent data).
+            if upstream.status == "skipped" and state.node.kind != "aggregate":
+                return False
         return True
+
+    def _resolve_live_skipped_nodes(self) -> int:
+        """Mark route-unselected pending nodes as skipped during the drive loop.
+
+        A node is skipped only when ``_is_skipped`` is true and all of its
+        upstreams have settled (upstream-first semantics, same as teardown).
+        Resolving this live lets join nodes observe the skipped terminal state
+        and execute normally instead of stalling until teardown.
+        """
+        resolved = 0
+        pending = [s for s in self._states.values() if s.status == "pending"]
+        while pending:
+            progressed = False
+            for state in list(pending):
+                if not self._upstreams_resolved(state):
+                    continue
+                if not self._is_skipped(state):
+                    continue
+                state.status = "skipped"
+                state.reason = "route did not select this branch"
+                state.finished_at = time.time()
+                self._record_event(
+                    "node_terminal",
+                    node_id=state.node.id,
+                    status="skipped",
+                    summary=state.reason,
+                    terminal=True,
+                )
+                self._emit_graph_snapshot()
+                pending.remove(state)
+                progressed = True
+                resolved += 1
+            if not progressed:
+                break
+        return resolved
 
     def _has_control_incoming(self, node_id: str) -> bool:
         plan = self._graph()
@@ -1723,7 +1935,10 @@ class WorkflowScheduler:
         return bool(plan is not None and node_id in plan.entry)
 
     def _dispatch_capacity(self) -> int:
-        return self.manager.max_active + self.manager.max_queued_runs
+        manager_capacity = self.manager.max_active + self.manager.max_queued_runs
+        if self._dispatch_capacity_override is not None:
+            return min(manager_capacity, self._dispatch_capacity_override)
+        return manager_capacity
 
     def _run_cost(self, node: WorkflowNode) -> int:
         if node.kind == "subagent":
@@ -1769,6 +1984,12 @@ class WorkflowScheduler:
                 ),
             )
         if cost and self._in_flight_runs + cost > self._dispatch_capacity():
+            return False
+        if (
+            cost
+            and self._max_active_override is not None
+            and self._in_flight_runs + cost > self._max_active_override
+        ):
             return False
 
         if state.node.kind == "route":
@@ -1839,6 +2060,17 @@ class WorkflowScheduler:
             state.status = "failed"
             state.error = f"{type(exc).__name__}: {exc}"
             state.reason = state.reason or state.error
+            if type(exc).__name__ == "PersistenceError":
+                # Required artifact persistence failure is fatal for a bound
+                # deliberation: propagate to service/finalize, never publish.
+                self._persistence_error = exc
+                self._accepting = False
+                self._diagnostics["persistence_error"] = {
+                    "message": str(exc),
+                    "key": getattr(exc, "key", None),
+                    "path": getattr(exc, "path", None),
+                    "node_id": state.node.id,
+                }
         finally:
             if state.finished_at is None:
                 state.finished_at = time.time()
@@ -1920,11 +2152,13 @@ class WorkflowScheduler:
 
     async def _execute_subagent(self, state: NodeState) -> None:
         node = state.node
+        binding = self._bindings.get(node.id) if self._bound else None
         envelope = await self._launch_run(
             node=node,
             task=self._node_task_text(node),
             mode=node.mode,
             reuse_state=state,
+            binding=binding,
         )
         state.subagent_id = envelope.get("subagent_id") or None
         state.run_id = envelope.get("run_id") or None
@@ -1940,6 +2174,9 @@ class WorkflowScheduler:
 
     async def _execute_aggregate(self, state: NodeState) -> None:
         node = state.node
+        if self._bound:
+            await self._execute_bound_collect(state)
+            return
         contributions = self._collect_slots(state)
         state.slots.update(contributions)
         # 聚合节点的 ``outputs`` 声明「合并结果写到哪个槽」：单槽时所有上游贡献按
@@ -1978,6 +2215,137 @@ class WorkflowScheduler:
         state.subagent_id = None
         state.run_id = None
         state.status = "completed"
+
+    async def _execute_bound_collect(self, state: NodeState) -> None:
+        """Trusted no-model collect: call handler once, skip all merge stages."""
+        node = state.node
+        binding = self._bindings.get(node.id)
+        if binding is None or binding.kind != "collect":
+            raise RuntimeError(f"missing collect binding for node {node.id!r}")
+        handler = self._collect_handlers.get(node.id)
+        if handler is None:
+            raise RuntimeError(f"missing bound collect handler for node {node.id!r}")
+        inputs = self._collect_inputs(state.node.id)
+        try:
+            result = handler(inputs)
+        except Exception as exc:
+            # Persistence failures are surfaced to finalize; other handler errors
+            # become a closed STOP with a reason (never fall back to old collect).
+            if type(exc).__name__ == "PersistenceError":
+                raise
+            result = CollectResult(
+                first_line=ROUTE_STOP_LABEL,
+                result_text=f"{ROUTE_STOP_LABEL}\n| reason=handler_error: {type(exc).__name__}",
+                slots={"result": f"{ROUTE_STOP_LABEL}\n| reason=handler_error"},
+                reason=f"handler_error: {type(exc).__name__}",
+            )
+        if not isinstance(result, CollectResult):
+            result = CollectResult(
+                first_line=ROUTE_STOP_LABEL,
+                result_text=f"{ROUTE_STOP_LABEL}\n| reason=invalid_handler_result",
+                slots={"result": f"{ROUTE_STOP_LABEL}\n| reason=invalid_handler_result"},
+                reason="invalid_handler_result",
+            )
+        if result.first_line not in CLOSED_ROUTE_LABELS:
+            result = CollectResult(
+                first_line=ROUTE_STOP_LABEL,
+                result_text=f"{ROUTE_STOP_LABEL}\n| reason=invalid_route_label",
+                slots={"result": f"{ROUTE_STOP_LABEL}\n| reason=invalid_route_label"},
+                reason="invalid_route_label",
+            )
+        limit_chars = max(binding.limits.max_tokens, 1) * 4
+        if len(result.result_text) > limit_chars:
+            if node.id in (self._spec.terminal if self._spec is not None else ()):
+                raise RuntimeError("persistence_error: collect result too large")
+            result = CollectResult(
+                first_line=ROUTE_STOP_LABEL,
+                result_text=f"{ROUTE_STOP_LABEL}\n| reason=result_too_large",
+                slots={"result": f"{ROUTE_STOP_LABEL}\n| reason=result_too_large"},
+                reason="result_too_large",
+            )
+        # Bound collect slots are typed metadata (Mapping[str, Any]); NodeState
+        # slots/envelopes are bounded strings.  Serialize non-strings
+        # deterministically so status()/to_dict() never crash on metadata.
+        for slot, value in result.slots.items():
+            slot_name = str(slot)
+            if isinstance(value, str):
+                state.slots[slot_name] = value
+            else:
+                try:
+                    import json as _json
+
+                    state.slots[slot_name] = _json.dumps(
+                        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    )
+                except Exception:
+                    state.slots[slot_name] = str(value)
+        for slot in node.outputs:
+            state.slots[slot] = result.result_text
+        state.summary = result.result_text
+        state.reason = result.reason
+        state.subagent_id = None
+        state.run_id = None
+        state.status = "completed"
+
+    def _collect_inputs(self, node_id: str) -> CollectInputs:
+        completed: list[RunInput] = []
+        statuses: dict[str, str] = {}
+        for state in sorted(self._states.values(), key=lambda item: item.node.id):
+            if state.node.id == node_id:
+                continue
+            statuses[state.node.id] = state.status
+            if state.status not in TERMINAL_NODE_STATUSES:
+                continue
+            binding = self._bindings.get(state.node.id)
+            participant_id = (
+                binding.participant_id if binding is not None else None
+            )
+            result_ref = None
+            summary_meta: dict[str, Any] = {"node_kind": state.node.kind}
+            reason = state.reason
+            if state.node.kind == "subagent" and state.subagent_id and state.run_id:
+                run = self.manager.find_run(state.subagent_id, state.run_id)
+                if run is not None:
+                    participant_id = getattr(run, "participant_id", None) or participant_id
+                    result_ref = getattr(run, "protected_ref", None)
+                    summary_meta.update(
+                        {
+                            "restricted": bool(getattr(run, "restricted", False)),
+                            "usage": {
+                                "total_tokens": run.usage.total_tokens,
+                                "input_tokens": run.usage.input_tokens,
+                                "output_tokens": run.usage.output_tokens,
+                            },
+                        }
+                    )
+                    if getattr(run, "restricted", False):
+                        reason = run.reason
+            elif state.node.kind == "aggregate":
+                summary_meta["collect"] = True
+                summary_meta["handler_id"] = binding.collect_handler_id if binding else None
+            completed.append(
+                RunInput(
+                    node_id=state.node.id,
+                    run_id=state.run_id,
+                    participant_id=participant_id,
+                    status=state.status,
+                    result_ref=result_ref,
+                    summary_meta=summary_meta,
+                    reason=reason,
+                )
+            )
+        snapshot_handle = None
+        for binding in self._bindings.values():
+            if binding.snapshot_handle:
+                snapshot_handle = binding.snapshot_handle
+                break
+        return CollectInputs(
+            completed=tuple(completed),
+            expected=self._expected_nodes,
+            statuses=statuses,
+            snapshot_handle=snapshot_handle,
+            node_id=node_id,
+        )
 
     async def _execute_route(self, state: NodeState) -> None:
         """Q8：route 只匹配结构化标签/受限枚举，不执行任何模型生成代码。
@@ -2370,6 +2738,7 @@ class WorkflowScheduler:
         session: Any = None,
         mode: str | None = None,
         label: str | None = None,
+        binding: RunBinding | None = None,
     ):
         """Estimate + atomically reserve before creating a subagent session.
 
@@ -2379,10 +2748,16 @@ class WorkflowScheduler:
         manager = self.manager
         reserver = getattr(manager, "reserve_dispatch_budget", None)
         if callable(reserver):
-            return reserver(task, session=session, mode=mode, label=label)
+            kwargs = {"task": task, "session": session, "mode": mode, "label": label}
+            if binding is not None and self._callable_accepts_keyword(reserver, "binding"):
+                kwargs["binding"] = binding
+            return reserver(**kwargs)
         checker_affordable = getattr(manager, "check_dispatch_affordable", None)
         if callable(checker_affordable):
-            checker_affordable(task, session=session, mode=mode, label=label)
+            kwargs = {"task": task, "session": session, "mode": mode, "label": label}
+            if binding is not None and self._callable_accepts_keyword(checker_affordable, "binding"):
+                kwargs["binding"] = binding
+            checker_affordable(**kwargs)
             return None
         ledger = getattr(manager, "cost_ledger", None)
         checker = getattr(ledger, "check_daily_budget", None)
@@ -2428,6 +2803,7 @@ class WorkflowScheduler:
         mode: str | None,
         reuse_state: NodeState | _ItemRunSlot | None,
         session_name: str | None = None,
+        binding: RunBinding | None = None,
     ) -> dict:
         """在**入队上下文**里 set workflow/node/bus 身份后调用 ``run_subagent``。
 
@@ -2474,19 +2850,33 @@ class WorkflowScheduler:
                 sessions = getattr(manager, "_sessions", None)
                 if hasattr(sessions, "get"):
                     existing_session = sessions.get(existing_subagent_id)
+            reserve_kwargs: dict[str, Any] = {}
+            if binding is not None and self._callable_accepts_keyword(
+                manager.reserve_dispatch_budget, "binding"
+            ):
+                reserve_kwargs["binding"] = binding
             reservation = self._reserve_launch_budget(
                 task,
                 session=existing_session,
                 mode=effective_mode,
                 label=f"workflow:{self.workflow_id}:{node.id}",
+                **reserve_kwargs,
             )
             subagent_id = existing_subagent_id
             if subagent_id is None:
-                created = manager.create_subagent(
+                create_kwargs: dict[str, Any] = dict(
                     name=session_name or node.name or node.id,
                     description=node.description,
                     mode=mode,
                 )
+                if binding is not None:
+                    if self._callable_accepts_keyword(manager.create_subagent, "binding_id"):
+                        create_kwargs["binding_id"] = binding.binding_id
+                    if self._callable_accepts_keyword(manager.create_subagent, "participant_id"):
+                        create_kwargs["participant_id"] = binding.participant_id
+                    if self._callable_accepts_keyword(manager.create_subagent, "restricted"):
+                        create_kwargs["restricted"] = True
+                created = manager.create_subagent(**create_kwargs)
                 subagent_id = created["subagent_id"]
                 created_session = True
                 if reuse_state is not None:
@@ -2501,6 +2891,13 @@ class WorkflowScheduler:
                 # contextvar，推不出来）；foreach 展开项复用容器节点的数据入边。
                 edge=self._edge_for(node.id),
             )
+            if binding is not None:
+                if self._callable_accepts_keyword(manager.run_subagent, "binding_id"):
+                    run_kwargs["binding_id"] = binding.binding_id
+                if self._callable_accepts_keyword(manager.run_subagent, "binding"):
+                    run_kwargs["binding"] = binding
+                if self._callable_accepts_keyword(manager.run_subagent, "participant_id"):
+                    run_kwargs["participant_id"] = binding.participant_id
             if reservation is not None:
                 if self._callable_accepts_keyword(
                     manager.run_subagent, "budget_reservation"
@@ -2608,6 +3005,17 @@ class WorkflowScheduler:
         while True:
             run = manager.find_run(subagent_id, run_id)
             if run is not None and run.status in TERMINAL_RUN_STATUSES:
+                consumer = getattr(manager, "consume_restricted_persistence_error", None)
+                if callable(consumer):
+                    persisted_error = consumer(run_id)
+                    if persisted_error:
+                        from agent.state_store import PersistenceError
+
+                        raise PersistenceError(
+                            str(persisted_error.get("message") or "restricted artifact write failed"),
+                            key=persisted_error.get("key"),
+                            path=persisted_error.get("path"),
+                        )
                 self._refresh_peak()
                 # 内部消费：envelope 的 summary 会喂 state.summary → 下游聚合。
                 # 必须取全量——聚合器用 len(merged) 判断要不要调 summarizer 压缩，
@@ -3465,6 +3873,30 @@ class WorkflowScheduler:
         """
         plan = self._plan
         if plan is None:
+            return
+        if self._bound:
+            # Bound graphs: only the single trusted terminal collect node may
+            # contribute; never fall back to concatenating all node summaries.
+            text = ""
+            terminal_ids = list(plan.terminal)
+            if terminal_ids:
+                state = self._states.get(terminal_ids[-1])
+                if state is not None and state.status == "completed" and (state.summary or "").strip():
+                    text = state.summary
+                    self._mark_consumed(state)
+            if not text:
+                text = (
+                    "__DELIB_ROOT__\n"
+                    f"| root_status=terminal\n"
+                    f"| workflow_id={self.workflow_id}\n"
+                    f"| report_ref=artifact://workflow/{self.workflow_id}/delib.report\n"
+                    f"| manifest_ref=artifact://workflow/{self.workflow_id}/delib.manifest"
+                )
+            try:
+                self._root_result_ref = self._workflow_store().save_result("root", text)
+            except Exception:  # noqa: BLE001 - root is non-essential audit
+                self._diagnostics["root_missing"] = True
+                logger.warning("Failed to persist bound workflow root result", exc_info=True)
             return
         candidates = list(plan.terminal) or [node.id for node in plan.nodes]
         text = ""

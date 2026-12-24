@@ -53,7 +53,7 @@ from agent.memory.tool_result_policy import (
 )
 from agent.observability import ErrorCategory, ErrorClassifier, exception_error_type, resolve_phase
 from agent.planning import PlanStatus, PlanningManager
-from agent.subagent.context import reset_mode_ceiling, set_mode_ceiling
+from agent.subagent.context import current_run_id, reset_mode_ceiling, set_mode_ceiling
 from agent.subagent.manager import SubAgentManager
 from agent.run_config import AgentMode, AgentRunConfig, AgentRuntimeState
 from agent.run_identity import new_run_id
@@ -140,6 +140,22 @@ def _llm_exception_error_type(exc: Exception) -> str:
     return "model_error"
 
 
+class SingleAttemptRetry:
+    """Bound-loop replacement for RetryHook: one attempt, no backoff sleeps."""
+
+    async def execute_with_retry(self, tool_call: ToolCall, execute_fn):
+        try:
+            return await execute_fn(tool_call)
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(
+                text=f"[Error: {exc}]",
+                error_type=exception_error_type(exc),
+            )
+
+    async def before_tool_execute(self, tool_call: ToolCall) -> None: pass
+    async def after_tool_execute(self, tool_call, result, error_type=None) -> None: pass
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -170,8 +186,13 @@ class AgentLoop:
         session_kind: str = "chat",
         runtime_tool_defaults: bool = True,
         inbox_drainer: Optional[Callable[[], list]] = None,
+        manage_subagent_llm: bool = True,
+        restricted: bool = False,
+        enable_tool_retry: bool = True,
     ):
         self.llm = llm
+        self.restricted = bool(restricted)
+        self.manage_subagent_llm = bool(manage_subagent_llm)
         self.tool_registry = tool_registry
         self.cost_ledger = cost_ledger
         self.ledger_tool_name = ledger_tool_name
@@ -182,7 +203,8 @@ class AgentLoop:
         self.persistent_memory = persistent_memory
         self._planning = planning_manager or PlanningManager()
         self.subagent_manager = subagent_manager or SubAgentManager()
-        self.subagent_manager.configure_runtime(llm=llm)
+        if self.manage_subagent_llm:
+            self.subagent_manager.configure_runtime(llm=llm)
         # 默认 SubAgentManager 与 root loop 共享同一个成本账本（显式注入的
         # manager 若自带账本则尊重其配置，不覆盖）。
         if (
@@ -195,6 +217,11 @@ class AgentLoop:
         policy_state = getattr(self.tool_registry.mode_policy, "runtime_state", None)
         self.runtime_state = policy_state or AgentRuntimeState(self.run_config.mode)
         self.tool_registry.mode_policy.runtime_state = self.runtime_state
+        if self.restricted:
+            if self.runtime_state.current_mode is not AgentMode.READ_ONLY:
+                raise ValueError("restricted loop must start in read_only mode")
+            if self.tool_registry.mode_policy.mode is not AgentMode.READ_ONLY:
+                raise ValueError("restricted loop mode policy must be read_only")
         self.tool_result_display = tool_result_display or ToolResultDisplayConfig()
         self.skill_runtime = skill_runtime
         # Whether this loop injects the workflow-asset index (Q9: root only).
@@ -209,7 +236,9 @@ class AgentLoop:
         # 是否自动注册运行时附加工具（TodoWrite/Plan/Subagent/Question 等）。
         # Router（Supervisor S2）的 9 工具白名单必须保持精确，故传 False；
         # 默认 True 保持所有既有构造点行为不变。
-        self.runtime_tool_defaults = runtime_tool_defaults
+        self.runtime_tool_defaults = (
+            False if self.restricted else runtime_tool_defaults
+        )
         # Worker inbox 注入源（Supervisor S2）：仅允许在每轮 iteration 顶部调用，
         # 返回带 source 的条目并追加为 role=user 消息；绝不从 on_event 回调注入。
         self.inbox_drainer = inbox_drainer
@@ -257,7 +286,10 @@ class AgentLoop:
         self._execution_todos: list[PlanItem] = []
         self._todo_next_id = 1
         self._iteration = 0
-        self._retry = RetryHook(max_retries=3, base_delay=1.0)
+        if self.restricted or not enable_tool_retry:
+            self._retry = SingleAttemptRetry()
+        else:
+            self._retry = RetryHook(max_retries=3, base_delay=1.0)
         self._user_system_prompt = ""
         if self.runtime_tool_defaults:
             if self.runtime_state.current_mode is AgentMode.PLAN:
@@ -294,6 +326,31 @@ class AgentLoop:
         session_id: str | None = None,
         run_id: str | None = None,
     ) -> dict:
+        if self.restricted:
+            requested = mode if isinstance(mode, AgentMode) else parse_agent_mode(mode)
+            if requested is not AgentMode.READ_ONLY:
+                trace_sink = trace_recorder or self._active_trace_recorder
+                violation = {
+                    "old_mode": self.runtime_state.current_mode.value,
+                    "new_mode": requested.value,
+                    "source": source,
+                    "reason": "restricted loop cannot change mode",
+                    "error": "capability_violation",
+                }
+                if trace_sink:
+                    trace_sink.record("capability_violation", **violation)
+                event_sink = on_event or self._active_on_event
+                if event_sink:
+                    try:
+                        await event_sink("capability_violation", violation)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise PermissionError(
+                    "capability_violation: restricted loop cannot change mode"
+                )
+            return self.runtime_state.set_mode(
+                AgentMode.READ_ONLY, source=source, reason=reason
+            )
         transition = self.runtime_state.set_mode(mode, source=source, reason=reason)
         if self.runtime_state.current_mode is AgentMode.PLAN:
             self._ensure_plan_tools_registered()
@@ -922,6 +979,8 @@ class AgentLoop:
                     token_counters["cache_read"] += response.usage.cache_read_input_tokens
                     token_counters["cache_creation"] += response.usage.cache_creation_input_tokens
                     self._record_llm_cost(session_id, response)
+                elif self.restricted:
+                    self._record_missing_llm_usage(session_id)
             finally:
                 self._release_budget_reservation(budget_reservation)
                 budget_reservation = None
@@ -1475,7 +1534,12 @@ class AgentLoop:
             except Exception:  # noqa: BLE001
                 pass
         model = str(getattr(self.llm, "model", "unknown") or "unknown")
-        estimate = compute_cost_cached(model, prompt_tokens, 0, 0, 0).cost
+        output_cap = 0
+        if self.restricted:
+            output_cap = int(
+                getattr(self.llm, "per_call_output_tokens", 0) or 0
+            ) or 4096
+        estimate = compute_cost_cached(model, prompt_tokens, 0, 0, output_cap).cost
         extra = float(getattr(self.cost_ledger, "reserve_usd_per_call", 0.0) or 0.0)
         return max(estimate, 0.0) + extra
 
@@ -1530,6 +1594,8 @@ class AgentLoop:
                 edge=keys.get("edge"),
                 cache_read_tokens=usage.cache_read_input_tokens,
                 cache_write_tokens=usage.cache_creation_input_tokens,
+                run_id=keys.get("run_id") or current_run_id(),
+                participant_id=keys.get("participant_id"),
             )
         # workflow 级四维度预算（D1）：只在本上下文属于某个 workflow run 时累加。
         if manager is not None:
@@ -1543,6 +1609,39 @@ class AgentLoop:
                 )
             except Exception:  # noqa: BLE001 - 预算记账失败不能拖垮 LLM 循环
                 pass
+
+    def _record_missing_llm_usage(self, session_id: str | None) -> None:
+        """Record an explicit usage_unknown entry when a provider omits usage."""
+        ledger = self.cost_ledger
+        if ledger is None:
+            return
+        manager = self.subagent_manager
+        attribution = None
+        if manager is not None:
+            try:
+                attribution = manager.attribution_for(session_id or "")
+            except Exception:  # noqa: BLE001
+                attribution = None
+        keys = attribution or {}
+        model = str(getattr(self.llm, "model", "unknown") or "unknown")
+        self._missing_usage_records = getattr(self, "_missing_usage_records", 0) + 1
+        recorder = getattr(ledger, "record", None)
+        if callable(recorder):
+            recorder(
+                model=model,
+                input_tokens=0,
+                output_tokens=0,
+                session_id=session_id or "unknown",
+                phase=resolve_phase(self.runtime_state.current_mode.value),
+                tool_name=self.ledger_tool_name,
+                workflow_id=keys.get("workflow_id"),
+                node_id=keys.get("node_id"),
+                depth=keys.get("graph_distance"),
+                edge=keys.get("edge"),
+                run_id=keys.get("run_id") or current_run_id(),
+                participant_id=keys.get("participant_id"),
+                usage_missing=True,
+            )
 
     async def _call_llm(
         self,
@@ -1712,6 +1811,18 @@ class AgentLoop:
         await self.hooks.before_tool_execute(observed_tool_call)
         current_tool_call_id.set(tool_call.id)
         tool_start = time.time()
+        if self.restricted:
+            allowed = getattr(self.tool_registry, "_tools", {})
+            if tool_call.name not in allowed:
+                result = ToolResult(
+                    text=f"[Permission denied: restricted loop tool {tool_call.name!r} is not allowed]",
+                    error_type="capability_violation",
+                )
+                duration_ms = (time.time() - tool_start) * 1000
+                await self.hooks.after_tool_execute(
+                    observed_tool_call, result.text, error_type=result.error_type
+                )
+                return result.text, result.error_type, duration_ms
         if tool_call.name == "Bash":
             try:
                 result = await self.tool_registry.execute(
@@ -1844,6 +1955,8 @@ class AgentLoop:
         ``session_id``（benchmark 直跑，无 resume 场景）时回落到 ``run_id``，
         使 spill 仍可用而非退化为有损 ``[truncated]``。
         """
+        if self.restricted:
+            return None
         if self.artifact_scope_is_run:
             scope = run_id
         else:

@@ -198,6 +198,18 @@ uv run python run_infer.py \
 uv run python run_eval.py --run_id asterwynd-lite --dataset verified
 ```
 
+### 多 Agent 审议（Deliberation）
+
+详细配置、入口与安全边界见 [deliberation.md](./deliberation.md)。常用命令：
+
+```bash
+uv run asterwynd deliberate list-profiles
+uv run asterwynd deliberate run --config configs/deliberation/code-review.example.yaml --dry-run
+uv run asterwynd deliberate run --config review.yaml --workspace . --state-root /var/tmp/asterwynd-state
+uv run asterwynd deliberate show <workflow_id> --view report
+uv run asterwynd deliberate replay --bundle fixture.json
+```
+
 ## 环境变量
 
 | 环境变量 | 作用 |
