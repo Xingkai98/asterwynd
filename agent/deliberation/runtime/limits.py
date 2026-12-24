@@ -13,9 +13,12 @@ from agent.deliberation.runtime.models import resolve_model_entry
 from agent.deliberation.runtime.scope import DeliberationScope
 from agent.subagent.binding import BindingLimits
 
-DEFAULT_MAX_TOKENS = 24000
-DEFAULT_MAX_TIME_S = 120.0
-DEFAULT_MAX_CALLS = 3
+# Provisional generous defaults for real-model end-to-end runs (2026-12-24).
+# max_calls/per_call_output_tokens are intentionally large; calibrate back down
+# after real DeepSeek runs establish typical call/output usage.
+DEFAULT_MAX_TOKENS = 1_000_000
+DEFAULT_MAX_TIME_S = 600.0
+DEFAULT_MAX_CALLS = 50
 DEFAULT_FINALIZE_SLACK_S = 45.0
 DEFAULT_INDEX_SLACK_S = 15.0
 

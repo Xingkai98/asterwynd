@@ -682,12 +682,21 @@ def parse_analysis_output(raw: Any, path: str = "analysis") -> AnalysisOutput | 
             },
             required={"left", "right", "relation"},
         )
+        raw_link_relation = link_data["relation"]
+        if isinstance(raw_link_relation, str):
+            # Safe canonical aliases for relations used by the group enum but
+            # not by the narrower link enum; real models occasionally conflate
+            # them.  Only canonical enum values survive parsing.
+            raw_link_relation = {
+                "same_issue": "related",
+                "same_mechanism": "same_cause",
+            }.get(raw_link_relation, raw_link_relation)
         links.append(
             AnalysisLink(
                 left=expect_str(link_data["left"], f"{link_path}.left", non_empty=True),
                 right=expect_str(link_data["right"], f"{link_path}.right", non_empty=True),
                 relation=expect_enum(
-                    link_data["relation"],
+                    raw_link_relation,
                     f"{link_path}.relation",
                     ("same_cause", "related", "contradicts", "independent"),
                 ),

@@ -263,7 +263,7 @@ def test_bound_plan_validation_rejects_missing_binding_handler_and_bad_bindings(
         input_roots=(tmp_path,),
         profile_dir=None,
         deployment_limits=DeliberationLimitsConfig(
-            max_participants=8, max_total_cost_usd=5.0, max_total_runs=10, max_wall_time_s=600, max_concurrent_deliberations=3
+            max_participants=8, max_total_cost_usd=5.0, max_total_runs=10, max_wall_time_s=7200, max_concurrent_deliberations=3
         ),
         models={
             "M_A": DeliberationModelConfig(key="M_A", provider="openai", model="gpt-4o-mini", family="a"),

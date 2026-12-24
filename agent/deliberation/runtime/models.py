@@ -51,7 +51,7 @@ def create_llm_for_model(entry, *, env: Mapping[str, str] | None = None, stream:
             api_key=api_key,
             base_url=environment.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
             model=entry.model,
-            max_tokens=4096,
+            max_tokens=32768,
         )
         llm.stream = bool(stream)
         return llm

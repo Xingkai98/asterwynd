@@ -23,7 +23,8 @@ deliberation:
     - {key: M_C, provider: anthropic, model: MODEL_C, family: unknown, context_window: 200000, price_source: table_v1}
   limits:
     max_participants: 8
-    max_total_cost_usd: 3.0
+    max_total_cost_usd: 20.0
     max_total_runs: 8
-    max_wall_time_s: 600
+    # Provisional generous ceiling for real-model runs; calibrate later.
+    max_wall_time_s: 7200
     max_concurrent_deliberations: 2

@@ -66,8 +66,8 @@ option_extension_schema:
 defaults:
   participants: 2
   debate: false
-  participant_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
-  analyst_limits: {max_tokens: 24000, max_time_s: 120, max_calls: 3}
+  participant_limits: {max_tokens: 1000000, max_time_s: 600, max_calls: 50, per_call_output_tokens: 32768}
+  analyst_limits: {max_tokens: 1000000, max_time_s: 600, max_calls: 50, per_call_output_tokens: 32768}
 limits:
   max_claims: 12
   max_options: 4

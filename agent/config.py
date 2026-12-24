@@ -662,7 +662,7 @@ class DeliberationLimitsConfig:
     max_participants: int = 8
     max_total_cost_usd: float | None = None
     max_total_runs: int = 8
-    max_wall_time_s: float = 600.0
+    max_wall_time_s: float = 7200.0
     max_concurrent_deliberations: int = 2
     max_total_tokens: int | None = None
 

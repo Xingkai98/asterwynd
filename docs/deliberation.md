@@ -68,9 +68,11 @@ participants:
   - {id: p1, role: correctness, model_key: M_A, focus: [correctness, error_paths, acceptance]}
   - {id: p2, role: regression,  model_key: M_B, focus: [security, regression_tests, maintainability]}
 analyst: {id: a1, role: critic, model_key: M_C}
-limits: {max_total_cost_usd: 3.0, max_active: 2, max_queued_runs: 0, max_wall_time_s: 300}
+limits: {max_total_cost_usd: 10.0, max_active: 2, max_queued_runs: 0, max_wall_time_s: 3600}
 debate: {enabled: false}
 ```
+
+> 说明（2026-12-24）：为充分运行真实模型端到端测试，profile 默认与示例配置暂用宽松值（`max_calls=50`、`per_call_output_tokens=32768`、`max_tokens=1000000`、`max_time_s=600`），部署/请求的 wall time 与总 token 上限同步放大；真实 DeepSeek 跑通后应按典型调用量回收校准。
 
 ## 5. 报告与证据口径
 

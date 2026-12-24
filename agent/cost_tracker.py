@@ -19,7 +19,7 @@ _logger = logging.getLogger("asterwynd.cost_tracker")
 # Cache read = 0.1x fresh input, cache write = 1.25x fresh input (5-minute TTL),
 # matching Anthropic prompt-caching economics. deepseek-v4-flash is a
 # self-hosted near-zero-cost tier (all zeros -> reported as $0.00, not billed).
-PRICING_TABLE_VERSION = "2026-08-17"
+PRICING_TABLE_VERSION = "2026-12-24"
 
 MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
     "gpt-4o": (2.50, 0.25, 3.125, 10.00),
@@ -38,6 +38,10 @@ MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-haiku-4-5": (1.00, 0.10, 1.25, 5.00),
     "deepseek-chat": (0.27, 0.027, 0.3375, 1.10),
     "deepseek-reasoner": (0.55, 0.055, 0.6875, 2.19),
+    # Approximate public DeepSeek V4 API list prices aligned to the chat/reasoner
+    # tiers; used for cost accounting until invoices confirm exact rates.
+    "deepseek-flash": (0.27, 0.027, 0.3375, 1.10),
+    "deepseek-v4-pro": (0.55, 0.055, 0.6875, 2.19),
     "deepseek-v4-flash": (0.0, 0.0, 0.0, 0.0),
 }
 

@@ -120,7 +120,7 @@ limits: {max_total_cost_usd: 5.0}
     - {key: M_A, provider: openai, model: gpt-4o-mini, family: family-a}
     - {key: M_B, provider: anthropic, model: claude-haiku-test, family: family-b}
     - {key: M_C, provider: openai, model: gpt-4o-mini, family: family-a}
-  limits: {max_participants: 8, max_total_cost_usd: 5.0, max_total_runs: 10, max_wall_time_s: 600, max_concurrent_deliberations: 3}
+  limits: {max_participants: 8, max_total_cost_usd: 5.0, max_total_runs: 10, max_wall_time_s: 7200, max_concurrent_deliberations: 3}
 """,
         encoding="utf-8",
     )

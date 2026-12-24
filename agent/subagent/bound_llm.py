@@ -11,7 +11,8 @@ from agent.subagent.budget import BudgetExceededError
 
 logger = logging.getLogger("asterwynd.subagent.bound_llm")
 
-DEFAULT_CALL_OUTPUT_TOKENS = 4096
+# Provisional high per-call output cap for real DeepSeek end-to-end runs.
+DEFAULT_CALL_OUTPUT_TOKENS = 32768
 
 
 class BoundLLMWrapper:
