@@ -16,7 +16,7 @@
 | DESIGN-I1 | IMPORTANT | v8 §3.3；`multi-agent-collaboration/spec.md` | `Dissent` 缺 schema/派生/稳定 ID 规则 | `design.md` Contract Clarifications 明确其为 Conflict 侧的只读投影、稳定顺序与单案处理 |
 | DESIGN-I2 | IMPORTANT | v8 §9.2；`cli/spec.md`、`web-ui/spec.md` | DisplayGroup 撤销/CLI revoke 缺设计契约与授权/幂等/重放语义 | `design.md` 明确追加式覆盖层、授权/跨 workspace/幂等/replay 语义；更新 proposal CLI 列表 |
 | DESIGN-I3 | IMPORTANT | v8 §3.3/§4；`multi-agent-collaboration/spec.md` | completeness/coverage 派生规则未写清 | `design.md` 明确 required checks/analyst planned/合法空审阅/0/0 与降级规则 |
-| DESIGN-I4 | IMPORTANT | v8 §4.3/§9.1；`cli/spec.md` | 离线导入 ReplayBundle 的 `trusted_checker` 溯源缺失 | 登记为 OQ3；当前按受信操作者输入校验 profile/policy 并标 `offline_replay`，未降级自报来源 |
+| DESIGN-I4 | IMPORTANT | v8 §4.3/§9.1；`cli/spec.md` | 离线导入 ReplayBundle 的 `trusted_checker` 溯源缺失 | 登记为 OQ3；2026-12-24 主人裁决 I2 从严并按 fail-closed 修复：离线外部 bundle 自报 `trusted_checker`/`verified_material` 观察降级为 `user_supplied` 仅线索层级（清空 issuer，不产生 confirmed/must_fix/suggest_fix），报告标注未核验来源/`offline_replay`；仅在线运行时宿主内部 bundle 保留受信层级 |
 | DESIGN-I5 | IMPORTANT | v8 §5.2#6/§5.3 | 并发公平/跨进程 deployment cap 未定义 | 实现层使用共享 state_root live lease 同时约束 deployment/per-workspace；`design.md` 写明公平与跨 state_root 边界；全局/进程内语义见 OQ2 |
 | DESIGN-I6 | IMPORTANT | v8 §1/§10；`workspace-safety/spec.md` | CLI `--workspace/--state-root` 覆盖权限与“部署固定”表述冲突 | `workspace-safety/spec.md` 与 `design.md` 明确 CLI 受信根覆盖、工具/Web 不可覆盖、请求内 bundle 受限 |
 | DESIGN-I7 | IMPORTANT | v8 §10.3；`web/deliberation.py` | 回环反向代理可绕过非回环鉴权；token/WS 契约缺失 | 实现增加 Host/X-Forwarded-Host/X-Forwarded-For 外部流量检测强制 token；`design.md` 记录 token/fail-closed/WS 契约 |

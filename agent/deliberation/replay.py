@@ -62,7 +62,7 @@ from agent.deliberation.normalize import (
     ParticipantQuestion,
     build_corpus,
 )
-from agent.deliberation.policy import ResolvedPolicy
+from agent.deliberation.policy import ResolvedPolicy, parse_decision_policy
 from agent.deliberation.parsing import SchemaError
 
 _ALLOWED_CORE_VERSION_KEYS = {
@@ -1283,6 +1283,7 @@ def replay(
     elif resolved_profile_spec is not None:
         # ProfileSpec-only callers (offline fixtures) still get strict checks for
         # every declarative field carried by the spec itself.
+        spec_limits = dict(getattr(resolved_profile_spec, "limits", {}) or {})
         spec_checks = {
             "profile_id": getattr(resolved_profile_spec, "id", None),
             "profile_version": getattr(resolved_profile_spec, "version", None),
@@ -1298,7 +1299,10 @@ def replay(
             "verified_material_sources": list(
                 getattr(resolved_profile_spec, "verified_material_sources", ()) or ()
             ),
-            "profile_limits": dict(getattr(resolved_profile_spec, "limits", {}) or {}),
+            "profile_limits": spec_limits,
+            "max_links": int(spec_limits.get("max_links", 24)),
+            "max_group_members": int(spec_limits.get("max_group_members", 64)),
+            "exact_key_experiment": False,
         }
         bundle_data = policy.to_dict()
         for field, expected in spec_checks.items():
@@ -1311,6 +1315,56 @@ def replay(
         aliases = getattr(resolved_profile_spec, "object_aliases", None)
         if aliases is not None and canonical_json(policy.object_aliases) != canonical_json(dict(aliases)):
             raise ValueError("replay bundle policy field 'object_aliases' does not match profile spec")
+        # ProfileSpec-only callers must not accept a tampered decision policy
+        # (e.g. a dangerous fallback/grant) that the ResolvedProfile branch
+        # would reject.
+        spec_decision_policy = getattr(resolved_profile_spec, "decision_policy", None)
+        if isinstance(spec_decision_policy, Mapping):
+            try:
+                expected_decision_policy = parse_decision_policy(
+                    spec_decision_policy, path="profile.decision_policy"
+                ).to_dict()
+            except Exception as exc:  # noqa: BLE001 - malformed spec fails closed
+                raise ValueError(
+                    f"profile spec decision_policy is invalid: {exc}"
+                ) from exc
+            if canonical_json(bundle_data.get("decision_policy")) != canonical_json(
+                expected_decision_policy
+            ):
+                raise ValueError(
+                    "replay bundle policy field 'decision_policy' does not match profile spec"
+                )
+        elif isinstance(spec_decision_policy, str) and spec_decision_policy:
+            # A string component reference cannot be resolved from a
+            # ProfileSpec alone; fail closed rather than trusting self-declared
+            # grants/fallback in an external bundle.
+            raise ValueError(
+                "replay bundle policy field 'decision_policy' references string component "
+                f"{spec_decision_policy!r}; pass a ResolvedProfile to verify the resolved "
+                "decision policy"
+            )
+        capabilities = {
+            str(item)
+            for item in (
+                getattr(resolved_profile_spec, "evidence_capabilities", ()) or ()
+            )
+        }
+        if capabilities:
+            bundle_check_ids = {
+                str(item.get("check_id"))
+                for item in (bundle_data.get("checkers") or [])
+                if isinstance(item, Mapping) and item.get("check_id")
+            }
+            if bundle_check_ids != capabilities:
+                raise ValueError(
+                    "replay bundle policy field 'checkers' does not match profile spec"
+                )
+        expected_digest = getattr(resolved_profile_spec, "digest", None)
+        if isinstance(expected_digest, str) and expected_digest:
+            if not policy.profile_digest or policy.profile_digest != expected_digest:
+                raise ValueError(
+                    "replay bundle policy field 'profile_digest' does not match profile spec"
+                )
     profile_spec = resolved_profile_spec
     input_hash = snapshot.input_hash
     diagnostics: dict[str, Any] = {}

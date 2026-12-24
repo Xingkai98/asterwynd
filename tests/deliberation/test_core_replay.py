@@ -449,7 +449,18 @@ def test_direction_mapping_once_and_likely_false_safety(tmp_path, builders):
         observations=[obs_indirect_support],
         policy=policy,
     )
-    dec4, rep4 = _run(builders, b4, tmp_path)
+    from dataclasses import replace as _replace
+    from agent.deliberation.policy import parse_resolved_policy as _parse_resolved_policy
+
+    unsafe_policy = _parse_resolved_policy(policy)
+    unsafe_profile = _replace(builders.profile("code_review"), policy=unsafe_policy)
+    parsed4 = parse_replay_bundle(b4)
+    dec4 = replay(
+        parsed4,
+        profile_spec=unsafe_profile,
+        observation_provenance="host_internal",
+    )
+    rep4 = render(dec4, unsafe_policy)
     c4 = rep4.conclusions[0]
     assert c4.verification == "likely_false"
     assert c4.display_status == "likely"

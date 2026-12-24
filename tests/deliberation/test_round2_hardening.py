@@ -391,7 +391,21 @@ def test_disposition_safety_unsubstantiated_and_likely_false_real(tmp_path, buil
         builders, tmp_path, pass_outputs={"p1": out}, observations=[obs_indirect], policy=policy2
     )
     parsed2 = parse_replay_bundle(b2)
-    rep2 = render(_host_replay(parsed2, profile_spec=builders.profile("code_review").spec), parsed2.policy)
+    # ProfileSpec-only replay must reject a bundle whose decision policy was
+    # tampered away from the trusted profile.
+    with pytest.raises(ValueError, match="decision_policy"):
+        replay(parsed2, profile_spec=builders.profile("code_review").spec)
+    # Render still refuses to route a real likely_false conclusion to must_fix
+    # when a constructed policy (matching an explicitly supplied profile) tries
+    # to grant/fallback it there.
+    from agent.deliberation.policy import parse_resolved_policy as _parse_resolved_policy
+
+    unsafe_policy2 = _parse_resolved_policy(policy2)
+    unsafe_profile2 = _replace(
+        builders.profile("code_review"), policy=unsafe_policy2
+    )
+    dec2 = _host_replay(parsed2, profile_spec=unsafe_profile2)
+    rep2 = render(dec2, unsafe_policy2)
     c2 = rep2.conclusions[0]
     assert c2.verification == "likely_false"
     assert c2.disposition not in ("must_fix", "verified_ignorable")

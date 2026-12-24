@@ -16,7 +16,7 @@
 
 Round 5 最终修复验证（head `5d1593c4`）确认：所有代码批次项（B1/P1 evidence/I1–I3/M1–M4/N1–N2）已修复并验证；随后发现的低风险边界（`session_id` 前缀碰撞、锁文件位置）也在 `5d1593c4` 修复并复验。
 
-**独立于代码审阅的人工/流程 gate（未由 worker 伪造）**：本 change 未在实现前执行独立零记忆 grill/adversarial 与用户 Open Question 停轮；`reviews/grill-design.md` 与 `reviews/grill-adversarial.md` 为收尾阶段诚实记录，不冒充实现前证据。收尾设计审阅提出的 OQ1–OQ3 与 `design.md` 的 Residual Human Decisions 尚待主人明确裁决/waiver；按仓库流程在归档/合入前需要主人处理。代码/证据批次 PASS 不等同于人工流程 gate 已满足。
+**独立于代码审阅的人工/流程 gate（未由 worker 伪造）**：本 change 未在实现前执行独立零记忆 grill/adversarial 与用户 Open Question 停轮；`reviews/grill-design.md` 与 `reviews/grill-adversarial.md` 为收尾阶段诚实记录，不冒充实现前证据。收尾设计审阅提出的 OQ3 已由主人于 2026-12-24 裁决按 I2 从严并修复；OQ1/OQ2 与 `design.md` 的其余 Residual Human Decisions 尚待主人明确裁决/waiver；按仓库流程在归档/合入前需要主人处理。代码/证据批次 PASS 不等同于人工流程 gate 已满足。
 
 ## Review Rounds
 
@@ -31,7 +31,7 @@ Round 5 最终修复验证（head `5d1593c4`）确认：所有代码批次项（
 ## Round 5 Batch Verification（最终修复验证）
 
 - **B1 共享账本 `accounting_incomplete` — RESOLVED**：`compute_accounting` 只对 deliberation 可归因未归因条目（`session_id == workflow:<wf>` 或 `workflow:<wf>:...`，或窗口内 `phase == workflow_aggregation`）阻断，普通主会话/会话调用不误伤，隐藏聚合仍阻断；`tests/deliberation/test_round5_hardening.py` 验证前缀精确匹配（`wf_1` vs `wf_10` 不碰撞）。
-- **P1 流程/设计证据 — 记录诚实但人工 gate 未满足**：`grill-design.md` 移除“无未决 Open Question”虚假表述，Open Questions/User Confirmation 明示 OQ1–OQ3/Residual Human Decisions 未确认；`grill-adversarial.md` 为收尾独立设计审阅并给出 OQ2/OQ3 具体场景；`design.md` 登记残余人工裁决。**实现前 grill/adversarial 与用户停轮缺失是独立人工/流程 gate，需主人 waiver/裁决。**
+- **P1 流程/设计证据 — 记录诚实但人工 gate 未满足**：`grill-design.md` 移除“无未决 Open Question”虚假表述，Open Questions/User Confirmation 明示 OQ1/OQ2 与其余 Residual Human Decisions 未确认（OQ3 已由主人于 2026-12-24 裁决按 I2 从严并修复）；`grill-adversarial.md` 为收尾独立设计审阅并给出 OQ2/OQ3 具体场景；`design.md` 登记残余人工裁决。**实现前 grill/adversarial 与用户停轮缺失是独立人工/流程 gate，需主人 waiver/裁决。**
 - **I1 跨进程并发 — RESOLVED**：非 dry-run `start` 持有进程 `RLock` + `exclusive_file_lock(state_root/.deliberation-start.lock)` 覆盖“检查→lease 写入”；`start_task` 失败将 lease 置 `failed`；同进程跨服务/跨 workspace 与跨进程锁均有实现/测试。
 - **I2 标记转义膨胀 — RESOLVED**：`_wrap_untrusted` 对转义后的 payload 重新限长到 `_MAX_TOOL_JSON_CHARS`，保持有效 JSON 与唯一标记对；最坏用例回归通过。
 - **I3 真实预算耗尽 — RESOLVED**：`finalize` 从 `run_index.records`/`node_states` 的 `budget_exceeded` 识别真实 per-run `max_calls`/token 耗尽；真实运行时回归通过。
@@ -51,7 +51,7 @@ Round 5 最终修复验证（head `5d1593c4`）确认：所有代码批次项（
 | 5.3 benchmark smoke | 通过 | 单任务 `asterwynd-readme-title` 临时副本 + fake runner：1 passed（`/tmp/delib-smoke-final/2026-12-23T19-55-03`）；路由/权限已由测试覆盖；未跑真实模型基准实验 |
 | 5.4 OpenSpec strict validate | 通过 | `validate --all --strict` 通过（归档前后复跑） |
 | 5.5 瘦项目规则 checker | 通过 | `scripts/check_openspec_artifacts.py --base-ref 81658a5b --require-base` exit 0（归档后复跑） |
-| 5.6 独立审阅闭环 | 通过（代码/证据）；人工 gate 单列 | 5 轮独立零记忆审阅 + Round 5 修复验证 PASS；过程偏差与 OQ1–OQ3 记录在案 |
+| 5.6 独立审阅闭环 | 通过（代码/证据）；人工 gate 单列 | 5 轮独立零记忆审阅 + Round 5 修复验证 PASS；过程偏差与 OQ1/OQ2 及已裁决 OQ3 记录在案 |
 | 5.7 归档/backlog/主 spec/manifest | 本收尾提交完成 | `openspec/changes/archive/2026-12-24-add-multi-agent-deliberation/`、backlog 移除、10 个主 spec 同步、三份 witnessloop manifest |
 | 5.8 关闭 issue #357 | `(post-merge)` | 任务约束禁止 push/PR/评论 GitHub；合入后由人工关闭 |
 
@@ -73,7 +73,7 @@ Round 5 最终修复验证（head `5d1593c4`）确认：所有代码批次项（
 - **流程偏差（人工/流程 gate）**：实现前未执行独立零记忆 grill/adversarial 与用户 Open Question 停轮；`reviews/grill-*.md` 为收尾诚实记录，不冒充实现前证据。归档/合入前需主人明确 waiver 或重跑流程。
 - **OQ1**：共享账本 `accounting_incomplete` 当前按推荐默认收窄为 deliberation 可归因条目（仍阻断隐藏聚合）；需主人确认是否维持或改回字面全局窗口。
 - **OQ2**：`max_concurrent_deliberations` 当前在共享 `state_root` 上经 live lease + 文件锁全局执行；需主人确认全局语义。
-- **OQ3**：离线 `ReplayBundle` 当前作为受信操作者输入校验 profile/policy 并标 `offline_replay`；是否要求 manifest/签名溯源或降级自报 `trusted_checker`，需主人确认。
+- **OQ3（已裁决并修复，2026-12-24）**：主人选择 I2 从严。离线 `replay` 对外部 bundle 自报 `trusted_checker`/`verified_material` 观察按未核验来源 fail-closed 降级为 `user_supplied` 仅线索层级（清空 issuer，不满足必需检查，不产生 `confirmed`/`must_fix`/`suggest_fix`），报告头部与 `offline_replay` 元数据标注未核验来源/限制；在线运行时 `finalize` 由宿主受控状态构造并重签观察的 bundle 显式保留受信层级；不实现自证式“假校验”。回归测试见 `tests/deliberation/test_pr358_followup_fixes.py`。
 - **P1b 评估/外部 Schema 冻结/真实模型 2×2 实验**：本 worker 环境仅 fake LLM 验证；真实模型成本/延迟校准、评估报告与外部 schema 冻结需人工 waiver 或后续任务。
 - **设计审阅残余 MINOR/DEFERRED**：同步 checker 超时框架未新增（按批 deadline/节点超时边界记录）；会话聊天中的 Deliberation 可点击卡片（M5 的 chat card 子项）未实现，标签页入口完整；Playwright 浏览器真实运行因环境未安装仅 skip；7 个既有环境测试失败（browser/MCP）。
 - **人工裁决**：最终审批/合并仍由人决定；不自动改代码、不评论/合并 PR；issue #357 保持 `(post-merge)` 关闭。

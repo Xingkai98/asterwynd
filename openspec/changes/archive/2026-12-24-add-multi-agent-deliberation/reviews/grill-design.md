@@ -15,7 +15,7 @@
 
 - 本 change 的实现开始于 v8 设计基线；实现前未在本 worker 会话内另行执行独立零记忆 grill 与用户 Open Question 停轮。
 - 本记录在实现收尾阶段依据 issue #357 v8 终稿与 `design.md` 整理，**不是实现前 grill 的伪装或合规声明**；流程偏差需要人工 waiver 或按仓库流程重新执行。
-- 每条决策的 `来源` 行可回溯到 v8 设计终稿与 `design.md`；收尾设计审阅提出的 OQ1–OQ3 与 Residual Human Decisions 尚待主人确认，见下文 Open Questions/User Confirmation。
+- 每条决策的 `来源` 行可回溯到 v8 设计终稿与 `design.md`；收尾设计审阅提出的 OQ1–OQ3 中，OQ3 已由主人于 2026-12-24 裁决按 I2 从严（fail-closed 降级，见 `## User Confirmation`），OQ1/OQ2 与 Residual Human Decisions 尚待主人确认，见下文 Open Questions/User Confirmation。
 
 ## Open Questions
 

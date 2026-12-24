@@ -724,11 +724,22 @@ def test_document_review_third_profile_loads_config_only_and_runs_offline(tmp_pa
         policy=profile.policy.to_dict(),
     )
     parsed = parse_replay_bundle(replay_bundle)
-    dec = _host_replay(parsed, profile_spec=profile.spec)
+    dec = _host_replay(parsed, profile_spec=profile)
     rep = render(dec, parsed.policy)
     assert rep.completeness in ("partial", "complete")
     assert rep.profile["id"] == "document_review"
     assert any(c.verification == "verified_true" for c in rep.conclusions)
+
+    # A string-referenced decision_policy cannot be verified from ProfileSpec
+    # alone; tampered fallback is rejected (ResolvedProfile still checks full policy).
+    tampered = copy.deepcopy(replay_bundle)
+    tampered["policy"] = copy.deepcopy(profile.policy.to_dict())
+    tampered["policy"]["decision_policy"]["fallback"] = "must_fix"
+    tampered_parsed = parse_replay_bundle(tampered)
+    with pytest.raises(ValueError, match="ResolvedProfile"):
+        replay(tampered_parsed, profile_spec=profile.spec)
+    with pytest.raises(ValueError):
+        replay(tampered_parsed, profile_spec=profile)
 
 
 def test_core_purity_no_domain_literals_or_runtime_imports():

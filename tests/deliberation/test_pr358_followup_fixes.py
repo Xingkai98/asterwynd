@@ -14,7 +14,7 @@ from agent.deliberation.replay import replay
 from agent.deliberation.runtime.cli_helpers import replay_to_report
 from agent.deliberation.runtime.report_md import render_report_markdown
 from agent.deliberation.runtime.service import DeliberationService
-from agent.redaction import redact_text, redact_text_or_json
+from agent.redaction import redact_text, redact_text_or_json, redact_value
 from tests.deliberation.conftest import Resolver
 from tests.deliberation.test_runtime import (
     ANALYSIS_PAYLOAD,
@@ -37,7 +37,7 @@ def test_redact_text_or_json_preserves_json_structure_and_records_paths():
     assert mode == "json"
     parsed = strict_json_loads(redacted)
     assert parsed["note"] == "debug token=[REDACTED_SECRET]"
-    assert parsed["nested"]["detail"] == "password:[REDACTED_SECRET]"
+    assert parsed["nested"]["detail"] == 'password:"[REDACTED_SECRET]"'
     assert "abcdef123456" not in redacted
     assert "hunter2" not in redacted
     assert {"path": "$.note", "reason": "credential_pattern"} in redactions
@@ -62,6 +62,285 @@ def test_redact_text_or_json_non_json_fallback_records_text_mode():
     assert "hunter2secret" not in redacted
     assert "password:[REDACTED_SECRET]" in redacted
     assert redactions == [{"path": "$", "reason": "credential_pattern"}]
+
+
+def test_redaction_handles_quotes_keys_duplicates_and_surrogates():
+    # Quoted credential forms preserve balanced quotes.
+    quoted, changed = redact_text(
+        "password: 'hunter2secret' and api_key=\"abcdef123456\""
+    )
+    assert changed is True
+    assert quoted == (
+        "password:'[REDACTED_SECRET]' and api_key=\"[REDACTED_SECRET]\""
+    )
+
+    # Credential-like object keys are redacted without leaking into metadata.
+    secret_key = "token=abcdef123456"
+    redacted, mode, redactions = redact_text_or_json(
+        json.dumps({secret_key: "note"})
+    )
+    assert mode == "json"
+    parsed = strict_json_loads(redacted)
+    assert parsed == {"token=[REDACTED_SECRET]": "note"}
+    assert secret_key not in redacted
+    assert {
+        "path": "$.<redacted-key>",
+        "reason": "credential_pattern",
+    } in redactions
+    assert secret_key not in json.dumps(redactions)
+
+    # Sensitive key-name values (including non-strings and prefixed names) are redacted.
+    redacted2, mode2, redactions2 = redact_text_or_json(
+        json.dumps(
+            {
+                "password": "hunter2secret",
+                "token": 123456,
+                "openai_api_key": "openai-api-value-123456",
+                "AWS_SECRET_ACCESS_KEY": "aws-secret-value",
+                "db_password": "db-password-value",
+                "jwt_secret": "jwt-secret-value",
+            }
+        )
+    )
+    assert mode2 == "json"
+    parsed2 = strict_json_loads(redacted2)
+    assert parsed2["password"] == "[REDACTED_SECRET]"
+    assert parsed2["token"] == "[REDACTED_SECRET]"
+    for key in (
+        "openai_api_key",
+        "AWS_SECRET_ACCESS_KEY",
+        "db_password",
+        "jwt_secret",
+    ):
+        assert parsed2[key] == "[REDACTED_SECRET]"
+        assert {"path": f"$.{key}", "reason": "credential_key"} in redactions2
+    assert "hunter2secret" not in redacted2
+    assert "aws-secret-value" not in redacted2
+    # Non-credential schema tokens are not over-redacted.
+    preserved, preserved_redactions = redact_value(
+        {
+            "mechanism_token": "same_call",
+            "effect_token": "crash",
+            "secretary": "alice",
+            "passwordless": True,
+        }
+    )
+    assert preserved == {
+        "mechanism_token": "same_call",
+        "effect_token": "crash",
+        "secretary": "alice",
+        "passwordless": True,
+    }
+    assert preserved_redactions == []
+
+    # Duplicate keys fall back to text mode instead of collapsing claims, and
+    # quoted-key credentials are still masked in that fallback.
+    duplicate = (
+        '{"claims": [{"id": "c1", "password": "hunter2secret"}], '
+        '"claims": [{"id": "c2", "note": "token=abcdef123456"}]}'
+    )
+    redacted3, mode3, redactions3 = redact_text_or_json(duplicate)
+    assert mode3 == "text"
+    assert redacted3.count('"claims"') == 2
+    assert "hunter2secret" not in redacted3
+    assert "abcdef123456" not in redacted3
+    assert "password" in redacted3
+    assert redactions3 == [{"path": "$", "reason": "credential_pattern"}]
+
+    # Lone surrogates survive serialization/UTF-8 encoding without crashing.
+    redacted4, mode4, redactions4 = redact_text_or_json(
+        '{"note": "\\ud800 token=abcdef123456"}'
+    )
+    assert mode4 == "json"
+    assert redactions4
+    redacted4.encode("utf-8")
+    assert "abcdef123456" not in redacted4
+    assert strict_json_loads(redacted4)["note"].endswith(
+        "token=[REDACTED_SECRET]"
+    )
+
+    # Non-finite overflow numbers do not produce Infinity in json mode.
+    overflow, mode5, redactions5 = redact_text_or_json(
+        '{"n": 1e309, "note": "token=abcdef123456"}'
+    )
+    assert mode5 == "text"
+    assert "abcdef123456" not in overflow
+    assert redactions5 == [{"path": "$", "reason": "credential_pattern"}]
+
+
+def test_text_fallback_preserves_syntax_and_sensitive_key_boundaries():
+    # JSON/JS punctuation is preserved; redacted values remain quoted strings.
+    json_like, changed = redact_text('{"token": 12345678, "ok": true}')
+    assert changed is True
+    assert json_like == '{"token": "[REDACTED_SECRET]", "ok": true}'
+    assert strict_json_loads(json_like) == {
+        "token": "[REDACTED_SECRET]",
+        "ok": True,
+    }
+    js_like, changed = redact_text('const x = {"token": 12345678};')
+    assert changed is True
+    assert js_like == 'const x = {"token": "[REDACTED_SECRET]"};'
+
+    # Non-credential schema tokens are not redacted in the text fallback either.
+    preserved, changed = redact_text(
+        '{"mechanism_token": "parse-stack", "effect_token": "crash"}'
+    )
+    assert changed is False
+    assert preserved == (
+        '{"mechanism_token": "parse-stack", "effect_token": "crash"}'
+    )
+
+    # Object/list values under sensitive keys and single-quoted JS-like forms
+    # are fully masked, including in duplicate-key fallback text.
+    duplicate_objects = (
+        '{"claims": [{"id": "c1"}], "claims": [{"id": "c2"}], '
+        '"password": {"value": "hunter2secret"}}'
+    )
+    redacted, mode, redactions = redact_text_or_json(duplicate_objects)
+    assert mode == "text"
+    assert "hunter2secret" not in redacted
+    assert redacted.count('"claims"') == 2
+    assert redactions == [{"path": "$", "reason": "credential_pattern"}]
+
+    credentials_list, changed = redact_text('{"credentials": ["user:hunter2secret"]}')
+    assert changed is True
+    assert "hunter2secret" not in credentials_list
+    assert credentials_list == '{"credentials": "[REDACTED_SECRET]"}'
+
+    single_quoted, changed = redact_text("{'password': 'hunter2secret'}")
+    assert changed is True
+    assert single_quoted == "{'password': '[REDACTED_SECRET]'}"
+
+    # Common camelCase/prefixed/suffixed sensitive key shapes are classified.
+    for key in (
+        "OpenAIAPIKey",
+        "passphrase",
+        "access_token_value",
+        "AWS_SECRET_ACCESS_KEY",
+        "db_password",
+    ):
+        payload = json.dumps({key: "sensitive-value"})
+        out, mode, redactions = redact_text_or_json(payload)
+        assert mode == "json"
+        assert strict_json_loads(out)[key] == "[REDACTED_SECRET]"
+        assert any(
+            item["path"] == f"$.{key}" and item["reason"] == "credential_key"
+            for item in redactions
+        )
+
+    # Code-like text (annotations, calls, f-strings, prose) is not corrupted by
+    # the text fallback scanner.
+    for source in (
+        "def verify(password: str, token: str) -> bool:",
+        'cfg = {"password": get_secret(), "token": os.environ["TOKEN"]}',
+        'header = {"Authorization": f"Bearer {token}", "X-Api-Key": api_key}',
+        "secretary: alice",
+        "passwordless: true",
+    ):
+        assert redact_text(source) == (source, False)
+    header, changed = redact_text(
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz"
+    )
+    assert changed is True
+    assert header == "Authorization: Bearer [REDACTED_TOKEN]"
+
+    # Contractions/unmatched quotes before a quoted sensitive key do not
+    # disable scanning for the remainder of the text.
+    for source, prefix in (
+        (
+            '# Don\'t commit secrets\nDEFAULTS = {"password": "hunter2secret"}',
+            "Don't",
+        ),
+        (
+            'Note: it\'s configured with {"password": "hunter2secret"}',
+            "it's",
+        ),
+    ):
+        out, changed = redact_text(source)
+        assert changed is True
+        assert prefix in out
+        assert "hunter2secret" not in out
+        assert '"password": "[REDACTED_SECRET]"' in out
+
+    # Unquoted nested literals (JS/YAML-style config) are masked too.
+    for source in (
+        'password: {"value": "hunter2secret"}',
+        '{ password: { value: "hunter2secret" } }',
+        'password: ["hunter2secret"]',
+    ):
+        out, changed = redact_text(source)
+        assert changed is True
+        assert "hunter2secret" not in out
+        assert "[REDACTED_SECRET]" in out
+
+    # Unquoted sensitive keys with quoted multi-word values (YAML/JS style)
+    # and bare multi-word YAML values are masked without leaking tail words.
+    for source, secret_fragment in (
+        ('password: "correct horse battery staple"', "correct horse"),
+        ("password: 'correct horse battery staple'", "correct horse"),
+        ('{ password: "hello world secret" }', "hello world"),
+        ('admin_password: "correct horse battery staple"', "correct horse"),
+        ('TOKEN: "abc def ghi"', "abc def"),
+        ("password: correct horse battery staple", "correct horse"),
+    ):
+        out, changed = redact_text(source)
+        assert changed is True
+        assert secret_fragment not in out
+        assert "[REDACTED_SECRET]" in out
+    # TypeScript/type-annotation object literals remain untouched.
+    ts_type = "interface X { password: { value: string } }"
+    assert redact_text(ts_type) == (ts_type, False)
+
+    # Prefixed unquoted keys with bare single-word values, indented YAML, YAML
+    # list items, and inline comments are masked.
+    for source, secret_fragment in (
+        ("admin_password: hunter2secret", "hunter2secret"),
+        ("db_password: abcdef1234567890", "abcdef1234567890"),
+        ("jwt_secret: hunter2secret", "hunter2secret"),
+        ("my_access_token: abcdef1234567890", "abcdef1234567890"),
+        ("openai_api_key: abcdef1234567890", "abcdef1234567890"),
+        ("config:\n  db_password: hunter2secret", "hunter2secret"),
+        ("admin_password: hunter2secret # db config", "hunter2secret"),
+        ("password: correct horse battery staple # comment", "battery staple"),
+        ('- password: "my secret pass"', "my secret pass"),
+        ("- db_password: hunter2secret", "hunter2secret"),
+    ):
+        out, changed = redact_text(source)
+        assert changed is True
+        assert secret_fragment not in out
+        assert "[REDACTED_SECRET]" in out
+    commented = redact_text("admin_password: hunter2secret # db config")[0]
+    assert "# db config" in commented
+
+    # Short alphabetic/hyphenated single-token passwords under prefixed keys
+    # are masked too, while type-like annotations remain untouched.
+    for source, secret_fragment in (
+        ("admin_password: mysecretvalue", "mysecretvalue"),
+        ("db_password: correcthorse", "correcthorse"),
+        ("jwt_secret: supersecret", "supersecret"),
+        ("POSTGRES_PASSWORD: postgres", "postgres"),
+        ("admin_password: my-secret-pass", "my-secret-pass"),
+        ("admin_password: p@ssword", "p@ssword"),
+        ("admin_password: mysecretvalue # db config", "mysecretvalue"),
+    ):
+        out, changed = redact_text(source)
+        assert changed is True
+        assert secret_fragment not in out
+        assert "[REDACTED_SECRET]" in out
+    for annotation in (
+        "password: str",
+        "db_password: string",
+        "db_password: Optional",
+        "db_password: LongAnnotationTypeNameHere",
+    ):
+        assert redact_text(annotation) == (annotation, False)
+
+    # Escaped JSON embedded in a double-quoted source string is also masked.
+    escaped_json = r'CONFIG = "{\"password\": \"hunter2secret\"}"'
+    out, changed = redact_text(escaped_json)
+    assert changed is True
+    assert "hunter2secret" not in out
+    assert r'\"password\": \"[REDACTED_SECRET]\"' in out
 
 
 @pytest.mark.asyncio
@@ -351,6 +630,18 @@ def test_offline_replay_downgrades_self_reported_trusted_observations(tmp_path, 
     assert "provenance notice" in header
     assert "trusted_observations_downgraded=2" in header
 
+    # The written Markdown output also carries the unverified provenance notice.
+    from agent.deliberation.runtime.cli_helpers import write_replay_output
+
+    out_path = tmp_path / "offline-report.md"
+    written = write_replay_output(offline_report, out_path, format="markdown")
+    assert written == str(out_path)
+    written_text = out_path.read_text(encoding="utf-8")
+    written_header = written_text.split("## Matters", 1)[0]
+    assert "offline_replay" in written_header
+    assert "provenance notice" in written_header
+    assert "trusted_observations_downgraded=2" in written_header
+
 
 def test_offline_replay_downgrade_is_deterministic(tmp_path, builders):
     _, bundle = _grant_bundle(builders, tmp_path)
@@ -359,6 +650,36 @@ def test_offline_replay_downgrade_is_deterministic(tmp_path, builders):
     first = replay(parsed, profile_spec=profile.spec)
     second = replay(parse_replay_bundle(bundle), profile_spec=profile.spec)
     assert first.to_dict() == second.to_dict()
+
+
+def test_profile_spec_policy_field_tampering_is_rejected(tmp_path, builders):
+    import copy
+
+    _, bundle = _grant_bundle(builders, tmp_path)
+    profile = builders.profile("code_review")
+
+    tampered = copy.deepcopy(bundle)
+    tampered["policy"]["max_links"] = 999
+    with pytest.raises(ValueError, match="max_links"):
+        replay(parse_replay_bundle(tampered), profile_spec=profile.spec)
+
+    tampered = copy.deepcopy(bundle)
+    tampered["policy"]["exact_key_experiment"] = True
+    with pytest.raises(ValueError, match="exact_key_experiment"):
+        replay(parse_replay_bundle(tampered), profile_spec=profile.spec)
+
+    tampered = copy.deepcopy(bundle)
+    checker = copy.deepcopy(tampered["policy"]["checkers"][0])
+    checker["check_id"] = "evil_checker"
+    tampered["policy"]["checkers"].append(checker)
+    with pytest.raises(ValueError, match="checkers"):
+        replay(parse_replay_bundle(tampered), profile_spec=profile.spec)
+
+    tampered = copy.deepcopy(bundle)
+    tampered["policy"]["profile_digest"] = ""
+    tampered["policy"].pop("profile", None)
+    with pytest.raises(ValueError, match="profile_digest"):
+        replay(parse_replay_bundle(tampered), profile_spec=profile.spec)
 
 
 def test_redaction_preserves_real_deepseek_output_parsing(tmp_path, builders):
