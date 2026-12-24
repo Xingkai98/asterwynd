@@ -61,7 +61,7 @@ CLI、Agent 工具、Web API/WS 均复用 `DeliberationService` 与 `views` 模�
 - **CLI 根权限**：CLI `--workspace`/`--state-root`/`--config` 是受信操作者本地入口；工具/Web 请求不可覆盖部署根；请求内 `input.bundle` 始终受 `input_roots` 限制。
 - **Web 鉴权**：默认仅回环；非回环配置或实际绑定地址非回环、或反向代理 `Host`/`X-Forwarded-Host`/`X-Forwarded-For` 指示外部流量时强制 token 鉴权；token 来自 `auth_token_env`（常量时间比较），缺失/错误 fail-closed；WS 使用同一鉴权路径。
 - **调用输出上限**：`per_call_output_tokens` 缺省 4096，支持时按调用传给 provider 并计入最坏预留与调用日志；manifest 记录有效 caps。
-- **离线回放来源与信任边界（OQ3 / I2 从严）**：离线 `replay(bundle)` 默认按 `unverified` provenance 处理，不采信外部 bundle 自报的 `trusted_checker` / `verified_material` 观察；缺少可验证签名或 manifest 摘要链时（当前不实现自证式“假校验”），这些观察降级为 `user_supplied` 仅线索层级并清空 `issuer`，不得满足必需检查、不得产生 `verified_true`/`confirmed` 或 `must_fix`/`suggest_fix`；`offline_replay` 报告元数据与 Markdown 头部标注未核验来源、降级数量与限制。仅在线运行时 `finalize` 由宿主受控状态构造并重签观察的 bundle 可显式传 `observation_provenance=host_internal` 保留受信层级。未来若引入签名 manifest，需另立可验证格式与失败降级规则。
+- **离线回放来源与信任边界（OQ3 / I2 从严）**：离线 `replay(bundle)` 默认按 `unverified` provenance 处理，不采信外部 bundle 自报的 `trusted_checker` / `verified_material` 观察；缺少可验证签名或 manifest 摘要链时（当前不实现自证式“假校验”），这些观察降级为 `user_supplied` 仅线索层级并清空 `issuer`，不得满足必需检查、不得产生 `verified_true`/`confirmed` 或 `must_fix`/`suggest_fix`；`offline_replay` 报告元数据与 Markdown 头部标注未核验来源、降级数量与限制。仅在线运行时 `finalize` 由宿主受控状态构造并重签观察的 bundle 可显式传 `observation_provenance=host_internal` 保留受信层级。未来若引入签名 manifest，需另立可验证格式与失败降级规则。离线库调用（ProfileSpec-only）同时校验 `decision_policy`/`profile_digest`/`checkers`（`check_id` 集合）/`max_links`/`max_group_members`/`exact_key_experiment`；字符串引用 `decision_policy` 必须显式传 `ResolvedProfile`，否则 fail-closed 拒绝；checker 版本/谓词 schema 的完整比对仅在 `ResolvedProfile` 路径执行（列为残余风险）。
 
 ### Residual Human Decisions（未在实现前停轮确认）
 

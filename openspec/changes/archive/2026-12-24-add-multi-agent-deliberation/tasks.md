@@ -40,3 +40,11 @@
 - [x] 5.6 运行独立零记忆 subagent 审阅闭环（≤5 轮）并记录 `reviews/building-review.md`（Round 1 CHANGES_REQUESTED→cdbe67d1；Round 2 CHANGES_REQUESTED→84b8327f；Round 3 CHANGES_REQUESTED→5eb304d6/f8266554；Round 4 CHANGES_REQUESTED→ed059ae2；Round 5 CHANGES_REQUESTED→24bb95f5/5d1593c4，Round 5 修复验证代码/证据批次 PASS；实现前 grill/人工裁决 gate 见报告）。
 - [x] 5.7 归档 change 到 `openspec/changes/archive/2026-12-24-add-multi-agent-deliberation/`、从 backlog 移除、同步主 spec 并重建 witnessloop 形态三阶段 manifest。
 - [ ] 5.8 (post-merge) 合入实现 PR 后关闭关联 issue #357。
+
+## 6. PR #358 跟进修复（2026-12-24）
+
+- [x] 6.1 修复 I1：受保护原件 JSON 结构化脱敏（含键位/敏感键名、多词引号值、YAML 列表/缩进/注释、重复键/非有限数/代理项安全回退）、`redaction_mode` 与 path+reason `redactions`、`output_hash` 绑定；补回归测试。
+- [x] 6.2 修复 I2（从严）：离线 `replay` 外部 bundle 自报 `trusted_checker`/`verified_material` 观察降级为 `user_supplied` 仅线索层级（清空 issuer，不满足必需检查，不产生 `confirmed`/`must_fix`/`suggest_fix`），报告头与 `offline_replay` 元数据标注未核验来源与降级数量；ProfileSpec-only 校验 `decision_policy`/`profile_digest`/`checkers`/limits，字符串引用 `decision_policy` 需 `ResolvedProfile`（fail-closed）；在线 `finalize` 宿主内部 bundle 显式保留受信层级；同步 design/主 spec/README/README_EN/docs 的 OQ3 表述。
+- [x] 6.3 运行受影响测试与真实 DeepSeek 输出 fixture 回归（本环境无真实模型 API 凭据，使用 fixture + fake runtime 验证 I1；I2 使用离线 fixture 覆盖）。
+- [x] 6.4 独立零上下文 DeepSeek Flash max 审阅本轮改动（多轮 CHANGES_REQUESTED → 修复 → 最终验证 PASS），记录见 `reviews/building-review.md` Round 6。
+- [x] 6.5 重绑三份 witnessloop manifest（归档目录名、base `81658a5b`）并复跑 witnessloop check、OpenSpec strict validate、瘦项目规则 checker 与相关测试。
