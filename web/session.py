@@ -1952,6 +1952,16 @@ class SessionManager:
             cost_ledger=self.cost_ledger,
         )
         skill_runtime = SkillRuntime.from_roots(self.config.skills.roots)
+        playbook = None
+        playbook_max_chars = None
+        if self.config.rsi.enabled:
+            from agent.rsi.context import load_active_playbook
+
+            playbook = load_active_playbook(
+                session_workspace,
+                config=self.config.rsi,
+            )
+            playbook_max_chars = self.config.rsi.max_total_chars
 
         agent = AgentLoop(
             llm=llm,
@@ -1970,6 +1980,8 @@ class SessionManager:
             persistent_memory=persona_memory,
             expose_question_tool=expose_question_tool,
             session_kind=kind,
+            playbook=playbook,
+            playbook_max_chars=playbook_max_chars,
             cost_ledger=self.cost_ledger,
         )
         session = AgentSession(

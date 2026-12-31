@@ -31,6 +31,7 @@ messages -> LLM -> tool_calls -> execute tools -> append results -> repeat
 | MemoryManager | `agent/memory/manager.py` | 消息历史、token 阈值 AutoCompact、可插拔 Summarizer；四字段摘要（已完成事项/待办事项/疑难点与决策/当前进行中）、tool_call pending 标记、L1/L2 层级压缩、增量 token 计数；组合持有 `ToolResultSpiller`，并保留单条阈判定 `is_oversized_result`（供可观测账本有界化复用） |
 | ToolResultSpiller | `agent/memory/tool_result_spiller.py` | 有界工具结果生命周期（spill）的单一深模块：`mark` / `reset` / `spill` 三方法，隐藏剪枝判据调用、迭代消费状态与 `_tokens` 失效；只产 `PruneStats`，事件/trace 发射由 AgentLoop 编排。判据纯函数在 `agent/memory/tool_result_policy.py` |
 | ContextBuilder | `agent/context/` | 上下文注入管线：ASTER.md、记忆索引、技能、计划、待办等 ContextSource 统一编排；静态源缓存 + cache 感知分层注入（`build_blocks`，P0/P1/P2 稳定前缀） |
+| RSI Playbook Evolution | `agent/rsi/` | 有边界递归自改进：经验挖掘、证据绑定 Reflector（Heuristic/LLM）、确定性 Curator/MutationGuard、内容哈希档案与谱系、Pareto + 子代反向加权父代采样、train/gate/sealed 隔离评估与任务树快照哈希、配对统计门禁、promote/rollback 原子状态与审计事件、P2 PlaybookSource 运行时注入、`asterwynd rsi` CLI |
 | PlanningManager | `agent/planning/` | 当前运行的结构化计划状态 |
 | AgentRuntimeState | `agent/run_config.py` | 交互式 session 的当前 mode 和运行时 mode transition |
 | McpManager | `agent/mcp/` | MCP server 连接、discovery、tools/prompts/resources 调用和本地权限包装 |
@@ -44,6 +45,19 @@ messages -> LLM -> tool_calls -> execute tools -> append results -> repeat
 | ErrorClassifier | `agent/observability.py` | 结构化错误分类（4 类业务 + `unknown` 兜底） |
 | SlashCommandRegistry | `agent/commands/` | 斜杠命令注册、分发和 `/init` 生成 ASTER.md |
 | BrowserService | `agent/browser/` | 受控只读浏览器：导航、截图、内容提取、标签页管理，含安全策略约束 |
+
+## RSI Playbook 自演进
+
+`agent/rsi/` 提供一条**有边界、可审计、可回滚**的递归自改进（RSI）闭环：
+
+- **改进面**：只演进结构化 `Playbook` 数据工件（固定 section + 有界 bullet entries + `evidence_ids`），不修改模型权重、源码、测试或 evaluator；root 含两条 pinned safety 条目，`safety` section 只读。
+- **经验挖掘**（`mining.py`）：从 benchmark `result.json` / `trace.json` 提取有界、脱敏（先脱敏后截断）的 `ExperienceRecord`，不跟随 symlink，限制文件大小与递归深度，按 signature 合并 occurrences / task_ids / evidence。
+- **反射与 Curator**（`reflector.py` / `guard.py`）：`HeuristicReflector` 离线确定性映射 failmode 模板；`LLMReflector` 复用 `LLM` Protocol，严格要求 JSON、经验内容视为不可信数据、非法输出显式 `ReflectionError`。`MutationGuard` 顺序应用 ADD/UPDATE/REMOVE，校验权威 input 经验集合、pinned/safety、体积/数量/remove 上限、Unicode+CJK tokenizer 近重复与分句级否定作用域反奖励黑客扫描。
+- **档案与选择**（`store.py` / `selection.py`）：内容哈希 candidate id（`pb-<16hex>`）+ 谱系；Pareto 前沿（success↑、cost↓、p95↓、size↓）与 DGM 式 `(0.1 + success) / (1 + child_count)` 确定性父代采样；gate/sealed 拒绝候选不进入父代池。
+- **三段隔离与门禁**（`suite.py` / `evaluation.py` / `gate.py`）：`train` / `gate` / `sealed` 非空且严格不相交；任务目录树快照哈希在评估前后重算，篡改抛 `EvaluatorTamperError` 且不缓存不改 active；outcome task id 集合严格校验，invalid outcome fail-closed；paired comparison 复用 `mcnemar_exact` / `bootstrap_ci`；gate 零回归+严格提升（可选显著性），gate 失败不跑 sealed，sealed 零回归且不劣化才 `eligible`。
+- **持久化与回滚**（`store.py`）：项目作用域（worktree 共享）或显式 store_dir；schema 版本校验；candidate 先写、state.json 最后写唯一提交点；events.append-only + seq 连续校验 + 末尾半行安全截断；默认人工 promote，`rollback` 支持 previous / `--to`。
+- **运行时注入**（`context.py` / `agent/loop.py`）：`PlaybookSource` 为 P2/cacheable/static，注册在 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前，保持 cacheable 前缀连续；`rsi.enabled` 默认 false 零行为变化；Web session 为构造期快照；benchmark CLI 不自动加载 active，仅 RSI 评估器显式注入 `AsterwyndRunner(playbook=...)`；Playbook 仅对经过根 AgentLoop 的 `workflow_mode=None`/`dynamic-record` 生效，`template`/`dynamic-replay` 无效。
+- **边界声明**：`suite_hash` 冻结任务目录文件快照而非全部 evaluator 代码；heuristic 安全扫描是纵深防御非唯一边界；synthetic 后端仅作离线 wiring smoke，不代表真实模型质量。
 
 ## 多 Agent 编排
 

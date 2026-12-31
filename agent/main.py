@@ -324,6 +324,17 @@ def _build_agent_core(
     else:
         question_handler_instance = FailClosedQH()
 
+    playbook = None
+    playbook_max_chars = None
+    if config.rsi.enabled:
+        from agent.rsi.context import load_active_playbook
+
+        playbook = load_active_playbook(
+            workspace_policy.workspace_root,
+            config=config.rsi,
+        )
+        playbook_max_chars = config.rsi.max_total_chars
+
     return AgentLoop(
         llm=llm,
         tool_registry=registry,
@@ -341,6 +352,8 @@ def _build_agent_core(
         background_manager=background_manager,
         session_store=session_store,
         cost_ledger=cost_ledger,
+        playbook=playbook,
+        playbook_max_chars=playbook_max_chars,
     )
 
 
@@ -1675,6 +1688,10 @@ def supervisor_triggers_run_once(
     typer.echo(_json.dumps(result, ensure_ascii=False))
     if result.get("status") == "error":
         raise SystemExit(1)
+
+from agent.rsi.cli import rsi_app  # noqa: E402 - mounted after main app exists
+
+app.add_typer(rsi_app, name="rsi")
 
 
 def _get_session_store(config: AsterwyndConfig | None = None,

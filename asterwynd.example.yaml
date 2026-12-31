@@ -192,3 +192,14 @@ triggers:
   #     bot_id: b0123456789ab
   #     thread_id: t0123456789ab
   rules: []
+
+rsi:
+  # 有边界递归自改进（RSI）Playbook 配置。默认关闭，不影响现有上下文与 Prompt Cache。
+  enabled: false
+  # 可选：覆盖项目级 store（~/.asterwynd/projects/<hash>/rsi）；相对路径基于本配置文件目录解析。
+  store_dir: null
+  max_entries: 40
+  max_entry_chars: 400
+  max_total_chars: 6000
+  default_generations: 3
+  gate_require_significance: false
