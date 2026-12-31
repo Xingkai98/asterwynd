@@ -293,27 +293,38 @@ async def test_reconnect_after_answer_does_not_replay_decided_request(web_server
 
 
 @pytest.mark.asyncio
-async def test_run_in_progress_error_only_reaches_initiator(web_server):
-    """run 占用错误只回发起连接（M3）：另一个 tab 不该看到这条错误。"""
-    ws1, session_id, _ = await _open_run_until_approval(web_server)
+async def test_run_in_progress_error_only_reaches_initiator(tmp_path):
+    """run 占用错误只回发起连接（M3）：另一个 tab 不该看到这条错误。
 
-    async with connect(f"{web_server.ws_url}/ws/{session_id}") as ws2:
-        head = await _recv_types(ws2, 3)
-        assert [e["type"] for e in head] == [
-            "session_resumed",
-            "session_history",
-            "approval_request",
-        ]
-        await ws2.send(json.dumps({"type": "chat", "content": "another message"}))
-        rejection = await _recv_until(ws2, {"error"}, limit=20)
-        error = next(e for e in rejection if e["type"] == "error")
-        assert error["data"]["code"] == "run_in_progress"
+    Default-enabled followup queueing is covered in
+    ``test_supervisor_s0_seams.py``; this pins the disabled fallback.
+    """
+    app = create_app(
+        _approval_llm(),
+        workspace_root=tmp_path,
+        config=AsterwyndConfig(web=WebConfig(followup_queue_enabled=False)),
+    )
+    for server in _run_server(app):
+        ws1, session_id, _ = await _open_run_until_approval(server)
 
-        # 第一条连接不该收到这条错误。
-        await ws1.send(json.dumps({"type": "ping"}))
-        assert await _recv(ws1) == {"type": "pong"}
-        await _no_event(ws1)
-    await ws1.close()
+        async with connect(f"{server.ws_url}/ws/{session_id}") as ws2:
+            head = await _recv_types(ws2, 3)
+            assert [e["type"] for e in head] == [
+                "session_resumed",
+                "session_history",
+                "approval_request",
+            ]
+            await ws2.send(json.dumps({"type": "chat", "content": "another message"}))
+            rejection = await _recv_until(ws2, {"error"}, limit=20)
+            error = next(e for e in rejection if e["type"] == "error")
+            assert error["data"]["code"] == "run_in_progress"
+
+            # 第一条连接不该收到这条错误。
+            await ws1.send(json.dumps({"type": "ping"}))
+            assert await _recv(ws1) == {"type": "pong"}
+            await _no_event(ws1)
+        await ws1.close()
+        break
 
 
 @pytest.mark.asyncio

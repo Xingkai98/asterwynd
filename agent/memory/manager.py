@@ -110,8 +110,10 @@ class MemoryManager:
         compaction_gap: int = 5,
         compact_trigger_tokens: int | None = None,
         l2_trigger_tokens: int = 6_000,
+        cost_ledger=None,
     ):
         self.messages: list["Message"] = []
+        self.cost_ledger = cost_ledger
         self.max_tokens = max_tokens
         self.recent_window = recent_window
         self.llm = llm
@@ -148,7 +150,13 @@ class MemoryManager:
             return self._summarizer
         if self.llm is not None:
             from agent.context.summarizer import LLMSummarizer
-            self._summarizer = LLMSummarizer(self.llm)
+            self._summarizer = LLMSummarizer(
+                self.llm,
+                cost_ledger=self.cost_ledger,
+                session_id="memory-compaction",
+                phase="context_compaction",
+                tool_name="ContextSummarizer",
+            )
         else:
             from agent.context.summarizer import TruncationSummarizer
             self._summarizer = TruncationSummarizer()

@@ -143,6 +143,16 @@ class ReasoningBlock:
 
 # ── Message ───────────────────────────────────────────────────────────
 
+#: Message provenance values (issue #339 S2 irreversible point #1).
+#: Default ``user`` preserves every legacy caller; injected worker inbox,
+#: trigger and watchdog messages must carry their own source so they remain
+#: distinguishable from real user input after persistence/resume.
+MESSAGE_SOURCE_USER = "user"
+MESSAGE_SOURCE_INBOX = "inbox"
+MESSAGE_SOURCE_TRIGGER = "trigger"
+MESSAGE_SOURCE_WATCHDOG = "watchdog"
+
+
 @dataclass
 class Message:
     """代表一条对话消息"""
@@ -151,6 +161,9 @@ class Message:
     tool_call_id: Optional[str] = None
     reasoning: list[ReasoningBlock] = field(default_factory=list)
     tool_calls: list = field(default_factory=list)
+    #: 消息来源（默认 ``user``；S2/S3 注入面使用 ``inbox``/``trigger``/``watchdog``）。
+    #: 持久化进 session snapshot，resume 时原样恢复，避免注入指令与真人输入混同。
+    source: str = MESSAGE_SOURCE_USER
     # 非序列化 token 计数缓存（增量计数用；to_dict/from_dict 不包含）
     _tokens: Optional[int] = field(default=None, repr=False, compare=False)
 
@@ -167,6 +180,8 @@ class Message:
             d["content"] = [content_block_to_dict(b) for b in self.content]
         if self.tool_call_id is not None:
             d["tool_call_id"] = self.tool_call_id
+        if self.source != MESSAGE_SOURCE_USER:
+            d["source"] = self.source
         if self.reasoning:
             d["reasoning"] = [block.to_dict() for block in self.reasoning]
         if self.tool_calls:
@@ -196,12 +211,19 @@ class Message:
         if not reasoning and data.get("reasoning_content"):
             # 旧会话兼容（Q1：旧字段只读，读入即包成单段；新写入只写 reasoning）
             reasoning = [ReasoningBlock(text=data["reasoning_content"])]
+        raw_source = data.get("source", MESSAGE_SOURCE_USER)
+        source = (
+            raw_source.strip()
+            if isinstance(raw_source, str) and raw_source.strip()
+            else MESSAGE_SOURCE_USER
+        )
         return cls(
             role=data["role"],
             content=content,
             tool_call_id=data.get("tool_call_id"),
             reasoning=reasoning,
             tool_calls=tool_calls,
+            source=source,
         )
 
 

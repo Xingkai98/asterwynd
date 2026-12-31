@@ -327,7 +327,13 @@ class PublishBusMessageTool(Tool):
         try:
             from agent.context.summarizer import LLMSummarizer
 
-            summarizer = LLMSummarizer(llm)
+            summarizer = LLMSummarizer(
+                llm,
+                cost_ledger=getattr(self.manager, "cost_ledger", None),
+                session_id="summarize-bus",
+                phase="bus_summarize",
+                tool_name="SummarizeBus",
+            )
             summary = await summarizer.summarize(
                 [Message(role="user", content=content)],
                 budget=max_tokens,

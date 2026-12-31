@@ -78,6 +78,7 @@ class EditTool(Tool):
         new_content = content.replace(old_string, new_string)
         try:
             resolved.write_text(new_content, errors="replace", encoding="utf-8")
+            self.policy.record_write(resolved, tool="Edit")
         except Exception as exc:
             return f"Error writing file: {exc}"
 

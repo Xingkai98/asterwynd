@@ -3956,6 +3956,6 @@ uv run asterwynd benchmark benchmarks/tasks \
 ### 7. 运行时注入、配置与 CLI
 
 - `PlaybookSource`（`agent/rsi/context.py:18`）：P2 / cacheable / static；构造时校验 `max_total_chars >= playbook.min_render_chars()`（空 Playbook 为 0）；`load_active_playbook`（`:63`）区分 store 缺失（debug）与损坏/版本/悬空（warning + None）。
-- `AgentLoop.__init__` 新增可选 `playbook` / `playbook_max_chars`（`agent/loop.py:192-193`）；`_make_default_context_builder` 在 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前注册（`agent/loop.py:1741`），保证 `_compute_cache_plan` 的最后一个 cacheable block 不覆盖动态源。
-- `agent/main.py:324` 与 `web/session.py:1882`：仅 `config.rsi.enabled` 时加载 active playbook；`benchmarks/runner.py:208` `run_all(task_ids=...)` 支持按 split 子集执行；`benchmarks/agent_runner.py:306` `AsterwyndRunner(playbook=...)` 透传。
+- `AgentLoop.__init__` 新增可选 `playbook` / `playbook_max_chars`（`agent/loop.py:174-175`）；`_make_default_context_builder` 在 MemoryIndex 之后、WorkflowAssetIndex/Todo 之前注册（`agent/loop.py:1986`），保证 `_compute_cache_plan` 的最后一个 cacheable block 不覆盖动态源。
+- `agent/main.py:327` 与 `web/session.py:1955`：仅 `config.rsi.enabled` 时加载 active playbook；`benchmarks/runner.py:208` `run_all(task_ids=...)` 支持按 split 子集执行；`benchmarks/agent_runner.py:306` `AsterwyndRunner(playbook=...)` 透传。
 - CLI（`agent/rsi/cli.py`）：`status/mine/evolve/list/show/promote/rollback`，统一 `--config/--workspace/--store-dir/--json`，成功/错误 JSON 契约 + 非零退出码；`agent/main.py` 挂载 `rsi` 子命令组。

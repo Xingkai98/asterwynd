@@ -11,6 +11,7 @@ import logging
 from typing import Protocol, runtime_checkable, TYPE_CHECKING
 
 from agent.message import Message, TextBlock, ImageBlock
+from agent.llm_budget import call_chat_with_budget
 
 if TYPE_CHECKING:
     from agent.llm import LLM
@@ -152,8 +153,20 @@ class LLMSummarizer:
 
     name = "llm"
 
-    def __init__(self, llm: "LLM") -> None:
+    def __init__(
+        self,
+        llm: "LLM",
+        *,
+        cost_ledger=None,
+        session_id: str = "memory-compaction",
+        phase: str = "context_compaction",
+        tool_name: str = "ContextSummarizer",
+    ) -> None:
         self._llm = llm
+        self._cost_ledger = cost_ledger
+        self._session_id = session_id
+        self._phase = phase
+        self._tool_name = tool_name
 
     async def summarize(self, messages: list[Message], budget: int = 0) -> str:
         if not messages:
@@ -166,7 +179,8 @@ class LLMSummarizer:
             else ""
         )
         try:
-            response = await self._llm.chat(
+            response = await call_chat_with_budget(
+                self._llm,
                 messages=[
                     Message(role="system", content=_LLM_SUMMARY_SYSTEM_PROMPT),
                     Message(
@@ -175,6 +189,10 @@ class LLMSummarizer:
                     ),
                 ],
                 tools=None,
+                cost_ledger=self._cost_ledger,
+                session_id=self._session_id,
+                phase=self._phase,
+                tool_name=self._tool_name,
             )
         except Exception:
             logger.warning("LLMSummarizer: LLM call failed", exc_info=True)
@@ -199,12 +217,17 @@ class LLMSummarizer:
         )
 
         try:
-            response = await self._llm.chat(
+            response = await call_chat_with_budget(
+                self._llm,
                 messages=[
                     Message(role="system", content=_MERGE_SYSTEM_PROMPT),
                     Message(role="user", content=user_text + budget_hint),
                 ],
                 tools=None,
+                cost_ledger=self._cost_ledger,
+                session_id=self._session_id,
+                phase=self._phase,
+                tool_name=self._tool_name,
             )
         except Exception:
             logger.warning("LLMSummarizer: merge LLM call failed", exc_info=True)
@@ -230,12 +253,17 @@ class LLMSummarizer:
             else ""
         )
         try:
-            response = await self._llm.chat(
+            response = await call_chat_with_budget(
+                self._llm,
                 messages=[
                     Message(role="system", content=_LLM_L2_COMPRESS_SYSTEM_PROMPT),
                     Message(role="user", content=body + budget_hint),
                 ],
                 tools=None,
+                cost_ledger=self._cost_ledger,
+                session_id=self._session_id,
+                phase=self._phase,
+                tool_name=self._tool_name,
             )
         except Exception:
             logger.warning("LLMSummarizer: L2 compress call failed", exc_info=True)

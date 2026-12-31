@@ -22,16 +22,24 @@ KIND_CHAT = "chat"
 KIND_PERSONA_CHAT = "persona_chat"
 #: (人设, 群) 群内会话（内部会话）。
 KIND_ROOM_MEMBER = "room_member"
+#: Bot 级持久会话（Super-agent S2）：与项目 run 会话分离，归 Bot 身份所有。
+KIND_BOT_CHAT = "bot_chat"
 
 #: 内部会话的 id 前缀——**钉死的取值**。hub 过滤与生命周期保护判定退化为纯字符串
 #: 比较，不依赖读会话快照（``list_sessions()`` 的 damaged 分支只回目录名）。
 PERSONA_SESSION_PREFIX = "persona-"
 ROOM_SESSION_PREFIX = "room-"
-INTERNAL_SESSION_PREFIXES = (PERSONA_SESSION_PREFIX, ROOM_SESSION_PREFIX)
+BOT_SESSION_PREFIX = "bot-"
+INTERNAL_SESSION_PREFIXES = (
+    PERSONA_SESSION_PREFIX,
+    ROOM_SESSION_PREFIX,
+    BOT_SESSION_PREFIX,
+)
 
 _PREFIX_BY_KIND = {
     KIND_PERSONA_CHAT: PERSONA_SESSION_PREFIX,
     KIND_ROOM_MEMBER: ROOM_SESSION_PREFIX,
+    KIND_BOT_CHAT: BOT_SESSION_PREFIX,
 }
 
 

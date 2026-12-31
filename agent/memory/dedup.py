@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from agent.memory.model import MemoryHit
+from agent.llm_budget import call_chat_with_budget
 
 if TYPE_CHECKING:
     from agent.llm import LLM
@@ -77,10 +78,19 @@ class MemoryDedupJudge:
         model: str | None = None,
         recall_threshold: float = 0.5,
         on_usage=None,
+        cost_ledger=None,
+        *,
+        session_id: str = "memory-review",
+        phase: str = "memory_review",
+        tool_name: str = "MemoryDedupJudge",
     ) -> None:
         self._llm = llm
         self._model = model
         self._recall_threshold = recall_threshold
+        self._cost_ledger = cost_ledger
+        self._session_id = session_id
+        self._phase = phase
+        self._tool_name = tool_name
         #: 每次真正发起的模型调用的用量回调（(model, usage)）。loop 内的调用由
         #: ``AgentLoop`` 记账，但记忆 review 在 loop 之外调用判官——那条路径要靠
         #: 这个回调计入 ``CostLedger``（change ``web-agent-group-chat`` Decision 17
@@ -104,7 +114,8 @@ class MemoryDedupJudge:
         from agent.message import Message
 
         try:
-            response = await self._llm.chat(
+            response = await call_chat_with_budget(
+                self._llm,
                 messages=[
                     Message(role="system", content=_SYSTEM_PROMPT),
                     Message(
@@ -117,6 +128,10 @@ class MemoryDedupJudge:
                 ],
                 tools=None,
                 model=self._model,
+                cost_ledger=self._cost_ledger,
+                session_id=self._session_id,
+                phase=self._phase,
+                tool_name=self._tool_name,
             )
         except Exception:
             logger.warning("MemoryDedupJudge: LLM call failed, falling back to new", exc_info=True)

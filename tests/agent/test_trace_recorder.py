@@ -146,3 +146,27 @@ def test_trace_recorder_sanitizes_image_blocks():
     assert isinstance(observation, str)
     assert "[image: /tmp/img.png]" in observation
     assert "VERYLONGBASE64STRING" not in observation
+
+
+def test_trace_recorder_records_user_message_bounded():
+    recorder = TraceRecorder(task_id="task-1")
+    recorder.record_user_message("hello", 2)
+    data = recorder.to_dict()
+    assert data["schema_version"] == "1.1"
+    step = data["steps"][0]
+    assert step["type"] == "user_message"
+    assert step["data"]["content"] == "hello"
+    assert step["data"]["image_count"] == 2
+
+
+def test_trace_recorder_user_message_bounds_unless_full_trace():
+    long_text = "x" * 5000
+    bounded = TraceRecorder(task_id="task-1")
+    bounded.record_user_message(long_text)
+    content = bounded.to_dict()["steps"][0]["data"]["content"]
+    assert content.endswith("…[truncated]")
+    assert len(content) < 5000
+
+    full = TraceRecorder(task_id="task-1", full_trace=True)
+    full.record_user_message(long_text)
+    assert full.to_dict()["steps"][0]["data"]["content"] == long_text

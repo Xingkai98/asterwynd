@@ -160,7 +160,7 @@ def _wire_governance(
         registry.set_quality(store)
 
 
-def _build_memory_dedup_judge(llm, memory_config=None):
+def _build_memory_dedup_judge(llm, memory_config=None, cost_ledger=None):
     """Build the write-time memory dedup judge, or None when no LLM is wired."""
     if llm is None:
         return None
@@ -170,6 +170,7 @@ def _build_memory_dedup_judge(llm, memory_config=None):
     return MemoryDedupJudge(
         llm=llm,
         recall_threshold=config.dedup_recall_threshold,
+        cost_ledger=cost_ledger,
     )
 
 
@@ -206,6 +207,7 @@ def build_default_tool_registry(
     read_output_config: ReadOutputConfig | None = None,
     llm=None,
     sandbox: "ExecutionBackend | None" = None,
+    cost_ledger=None,
 ) -> ToolRegistry:
     registry = ToolRegistry(mode_policy=mode_policy)
     default_tools = tools or get_default_tools(
@@ -219,6 +221,7 @@ def build_default_tool_registry(
         read_output_config=read_output_config,
         llm=llm,
         sandbox=sandbox,
+        cost_ledger=cost_ledger,
     )
     if tools is not None:
         _apply_sandbox_to_tools(tools, sandbox)
@@ -252,6 +255,7 @@ def build_coding_tool_registry(
     read_output_config: ReadOutputConfig | None = None,
     llm=None,
     sandbox: "ExecutionBackend | None" = None,
+    cost_ledger=None,
 ) -> ToolRegistry:
     registry = ToolRegistry(mode_policy=mode_policy)
     for tool in [
@@ -265,6 +269,7 @@ def build_coding_tool_registry(
         read_output_config=read_output_config,
         llm=llm,
         sandbox=sandbox,
+        cost_ledger=cost_ledger,
         ),
         *_build_mcp_tools(mcp_manager),
     ]:
@@ -312,6 +317,7 @@ def get_default_tools(
     read_output_config: ReadOutputConfig | None = None,
     llm=None,
     sandbox: ExecutionBackend | None = None,
+    cost_ledger=None,
 ) -> list[Tool]:
     policy = policy or WorkspacePolicy()
     config = memory_config or MemoryConfig()
@@ -326,7 +332,7 @@ def get_default_tools(
         decay_threshold=config.decay_threshold,
     )
     lsp_manager = _build_lsp_manager(policy, code_intelligence_config)
-    judge = _build_memory_dedup_judge(llm, memory_config)
+    judge = _build_memory_dedup_judge(llm, memory_config, cost_ledger)
     tools: list[Tool] = [
         ReadTool(policy=policy, max_lines=read_output.max_lines, max_bytes=read_output.max_bytes),
         ReadDocTool(policy=policy),
@@ -418,6 +424,7 @@ def get_coding_tools(
     read_output_config: ReadOutputConfig | None = None,
     llm=None,
     sandbox: ExecutionBackend | None = None,
+    cost_ledger=None,
 ) -> list[Tool]:
     policy = policy or WorkspacePolicy()
     config = memory_config or MemoryConfig()
@@ -432,7 +439,7 @@ def get_coding_tools(
         decay_threshold=config.decay_threshold,
     )
     lsp_manager = _build_lsp_manager(policy, code_intelligence_config)
-    judge = _build_memory_dedup_judge(llm, memory_config)
+    judge = _build_memory_dedup_judge(llm, memory_config, cost_ledger)
     tools: list[Tool] = [
         ReadTool(policy=policy, max_lines=read_output.max_lines, max_bytes=read_output.max_bytes),
         ReadDocTool(policy=policy),

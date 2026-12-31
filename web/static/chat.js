@@ -299,6 +299,25 @@ function showView(viewName) {
   if (viewName === 'group' && window.AsterwyndGroup) {
     window.AsterwyndGroup.render();
   }
+  const appEl = document.getElementById('app');
+  if (appEl) appEl.classList.toggle('bots-active', viewName === 'bots');
+  const botsViewEl = document.getElementById('bots-view');
+  if (botsViewEl) botsViewEl.classList.toggle('active', viewName === 'bots');
+  if (modeSelectEl && modeApplyBtn) {
+    const botsMode = viewName === 'bots';
+    modeSelectEl.disabled = botsMode;
+    modeApplyBtn.disabled = botsMode;
+    const modeTitle = botsMode
+      ? 'mode 仅作用于 Chat 会话；Bots 使用 Supervisor 配置模式'
+      : '';
+    modeSelectEl.title = modeTitle;
+    modeApplyBtn.title = modeTitle;
+  }
+  if (viewName === 'bots' && window.AsterwyndBots) {
+    window.AsterwyndBots.render();
+  } else if (viewName !== 'bots' && window.AsterwyndBots && window.AsterwyndBots.onHide) {
+    window.AsterwyndBots.onHide();
+  }
   const workflowViewEl = document.getElementById('workflow-view');
   if (workflowViewEl) workflowViewEl.classList.toggle('active', viewName === 'workflow');
   document.getElementById('debug-view').classList.toggle('active', viewName === 'debug');
@@ -669,11 +688,17 @@ function handleEvent(event) {
       }
       break;
 
-    case 'error':
+    case 'error': {
+      const data = event.data || {};
+      if (isNonTerminalChatError(data)) {
+        addMessage('error', readableErrorMessage(data));
+        break;
+      }
       currentAssistantMsg = null;
       settleOrphanToolRows();
       addMessage('error', readableErrorMessage(event.data));
       break;
+    }
 
     case 'debug':
       debugEvents.push(event);
@@ -729,7 +754,20 @@ function handleEvent(event) {
 // 服务端带 ``code`` 字段时按 code 映射，未知 code 回退到原始 message。
 const ERROR_MESSAGES = {
   run_in_progress: '上一条消息仍在执行中，请稍候再发送。',
+  queue_full: '待处理消息队列已满，请等当前任务结束后再试。',
 };
+
+// Non-terminal errors (follow-up queue full / busy-run rejection) must not be
+// treated as the end of the active run: they only show a readable error and
+// keep streaming / tool-row / send-button state untouched (change
+// supervisor-s0-seams).
+function isQueueFullError(data) {
+  return Boolean(data && data.code === 'queue_full');
+}
+
+function isNonTerminalChatError(data) {
+  return isQueueFullError(data) || Boolean(data && data.code === 'run_in_progress');
+}
 
 function readableErrorMessage(data) {
   const payload = data || {};
@@ -2117,7 +2155,8 @@ function applySlashSuggestion(index) {
 const origHandleEvent = handleEvent;
 handleEvent = function(event) {
   origHandleEvent(event);
-  if (event.type === 'done' || event.type === 'error') {
+  const nonTerminalError = event.type === 'error' && isNonTerminalChatError(event.data);
+  if (event.type === 'done' || (event.type === 'error' && !nonTerminalError)) {
     sendInFlight = false;
     sendBtn.disabled = !shouldReconnect;
     statusEl.textContent = shouldReconnect ? 'connected' : 'ended';
@@ -2125,8 +2164,41 @@ handleEvent = function(event) {
 };
 
 // --- Hub view (issue #117) ---
-function applyWorkspaceOptions(workspaces) {
+function storedSharedWorkspace() {
+  try {
+    return localStorage.getItem('asterwynd.bots_workspace') || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function setSharedWorkspace(workspace, source) {
+  const value = String(workspace || '');
+  if (!value) return;
+  for (const select of [hubWorkspaceSelect, hubNewWorkspace]) {
+    if (!select) continue;
+    if (Array.from(select.options).some(o => o.value === value)) {
+      select.value = value;
+    }
+  }
+  try {
+    localStorage.setItem('asterwynd.bots_workspace', value);
+  } catch (e) { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+    detail: { workspace: value, source: source || '' },
+  }));
+}
+
+window.AsterwyndWorkspace = {
+  get: () => (hubWorkspaceSelect ? hubWorkspaceSelect.value : ''),
+  set: setSharedWorkspace,
+};
+
+function applyWorkspaceOptions(workspaces, preferredWorkspace) {
   const list = Array.isArray(workspaces) ? workspaces : [];
+  const previous = (preferredWorkspace != null && preferredWorkspace !== '')
+    ? String(preferredWorkspace)
+    : (hubWorkspaceSelect.value || storedSharedWorkspace());
   const options = list.map(w => {
     const opt = document.createElement('option');
     opt.value = w.path;
@@ -2138,6 +2210,13 @@ function applyWorkspaceOptions(workspaces) {
   for (const opt of options) {
     hubWorkspaceSelect.appendChild(opt.cloneNode(true));
     hubNewWorkspace.appendChild(opt.cloneNode(true));
+  }
+  if (previous && options.some(opt => opt.value === previous)) {
+    hubWorkspaceSelect.value = previous;
+    hubNewWorkspace.value = previous;
+  } else if (options.length > 0) {
+    hubWorkspaceSelect.value = options[0].value;
+    hubNewWorkspace.value = options[0].value;
   }
 }
 
@@ -2273,12 +2352,27 @@ async function submitWorkspace() {
   applyWorkspaceOptions(data.workspaces);
   hubWorkspaceSelect.value = data.workspace;
   hubNewWorkspace.value = data.workspace;
+  try {
+    localStorage.setItem('asterwynd.bots_workspace', data.workspace);
+  } catch (e) { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+    detail: { workspace: data.workspace, source: 'hub' },
+  }));
   await renderSessionList();
   setWorkspaceFormVisible(false);
 }
 
 function setupHub() {
-  hubWorkspaceSelect.addEventListener('change', renderSessionList);
+  hubWorkspaceSelect.addEventListener('change', () => {
+    const workspace = hubWorkspaceSelect.value;
+    try {
+      localStorage.setItem('asterwynd.bots_workspace', workspace);
+    } catch (e) { /* ignore */ }
+    window.dispatchEvent(new CustomEvent('asterwynd:workspace-changed', {
+      detail: { workspace, source: 'hub' },
+    }));
+    renderSessionList();
+  });
   hubWorkspaceAdd.addEventListener('click', () => setWorkspaceFormVisible(hubWorkspaceForm.hidden));
   hubWorkspaceCancel.addEventListener('click', () => setWorkspaceFormVisible(false));
   hubWorkspaceForm.addEventListener('submit', (event) => {
