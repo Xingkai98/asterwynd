@@ -4,11 +4,11 @@
   "stage": "building",
   "reviewer_run_id": "building-review-rsi-playbook-evolution-2026-12-15",
   "author_run_id": "main-rsi-playbook-evolution-2026-12-15",
-  "base_sha": "ac3d4648b3dff6475937e8d7718330cfe36746c3",
-  "head_sha": "b208473ae52522e06bf7e73d43b898fc2f75538e",
+  "base_sha": "81658a5b66bce4bdd67a38ceff9d7cc4e296ac5e",
+  "head_sha": "86f9b50ce61efeb2cc71b6f6ac6c0f3c917b80b3",
   "tasks_hash": "4d8b3b238138e135425ea6ec7d26361219136f9edc184d7eeaf5b7d80789fa56",
   "spec_hash": "8be3f9434b7af867833141e6f16a8724de8041acaea71745d937d717713f28c1",
-  "diff_hash": "26605cefc08dcfbb42731258e4e57615f4fc121c9b315e2a94b97d3e73d0291c",
+  "diff_hash": "e31353831d1bb6d847bc0c347192b5d370ef6064cc63786a63ff3b7b9484e8f6",
   "report_hash": "827b9aa2c0575cc3fda04ae81653a177618d1589c58c018fc77c35182adc2949",
   "report_path": "reviews/building-review.md"
 }
